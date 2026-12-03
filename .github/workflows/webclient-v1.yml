@@ -146,15 +146,15 @@ jobs:
         options: >-
           --health-cmd="pg_isready -h 127.0.0.1 -U migration_test -d rustdesk_migration_test"
           --health-interval=5s --health-timeout=5s --health-retries=20
-    env:
-      RUSTDESK_TEST_MYSQL_DSN: 'migration_test:test-password@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/rustdesk_migration_test?charset=utf8mb4&parseTime=true'
-      RUSTDESK_TEST_POSTGRES_DSN: 'host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=migration_test password=test-password dbname=rustdesk_migration_test sslmode=disable'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23.10'
       - run: go test -mod=mod -count=1 -v ./cmd -run '^TestMigrationAcrossDatabases$'
+        env:
+          RUSTDESK_TEST_MYSQL_DSN: "migration_test:test-password@tcp(127.0.0.1:${{ job.services.mysql.ports['3306'] }})/rustdesk_migration_test?charset=utf8mb4&parseTime=true"
+          RUSTDESK_TEST_POSTGRES_DSN: "host=127.0.0.1 port=${{ job.services.postgres.ports['5432'] }} user=migration_test password=test-password dbname=rustdesk_migration_test sslmode=disable"
 
   build:
     name: Build twice and compare
