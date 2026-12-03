@@ -16,6 +16,13 @@ type PeerForm struct {
 	Alias    string `json:"alias"`
 }
 
+type PeerOwnerForm struct {
+	Id           string `json:"id"`
+	Uuid         string `json:"uuid"`
+	CurrentOwner *uint  `json:"current_user_id"`
+	NewOwner     *uint  `json:"new_user_id"`
+}
+
 type PeerBatchDeleteForm struct {
 	RowIds []uint `json:"row_ids" validate:"required"`
 }

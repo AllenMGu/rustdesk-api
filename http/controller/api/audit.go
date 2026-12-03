@@ -1,16 +1,56 @@
 package api
 
 import (
+	"errors"
+	"strings"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
+	"github.com/lejianwen/rustdesk-api/v2/global"
 	request "github.com/lejianwen/rustdesk-api/v2/http/request/api"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
-	"time"
+	"gorm.io/gorm"
 )
 
 type Audit struct {
+}
+
+// Audit POST responses retain the desktop client's acknowledgement. The drop
+// counters record failures separately because the client has no retry contract.
+func auditRequest(c *gin.Context, endpoint string, form any, identity func() (string, string), write func() string) {
+	limits := global.Config.Telemetry.WithDefaults()
+	if !global.RateLimiter.Allow("audit-ip:"+c.ClientIP(), limits.AuditPerIP, time.Minute) {
+		global.RecordTelemetryDrop(endpoint, "ip_limit")
+		return
+	}
+	if err := c.ShouldBindBodyWith(form, binding.JSON); err != nil {
+		global.RecordTelemetryDrop(endpoint, "invalid_body")
+		return
+	}
+	id, uuid := identity()
+	if request.ValidatePeerIdentity(id, uuid) != nil || uuid == "" {
+		global.RecordTelemetryDrop(endpoint, "invalid_identity")
+		return
+	}
+	valid, err := service.AllService.PeerService.CheckDeviceIdentity(id, uuid)
+	if err != nil {
+		global.RecordTelemetryDrop(endpoint, "identity_lookup_failed")
+		return
+	}
+	if !valid {
+		global.RecordTelemetryDrop(endpoint, "invalid_identity")
+		return
+	}
+	if !global.DeviceRateLimiter.Allow("audit-device:"+id, limits.AuditPerDevice, time.Minute) {
+		global.RecordTelemetryDrop(endpoint, "device_limit")
+		return
+	}
+	if reason := write(); reason != "" {
+		global.RecordTelemetryDrop(endpoint, reason)
+	}
 }
 
 // AuditConn
@@ -24,38 +64,48 @@ type Audit struct {
 // @Failure 500 {object} response.Response
 // @Router /audit/conn [post]
 func (a *Audit) AuditConn(c *gin.Context) {
-	af := &request.AuditConnForm{}
-	err := c.ShouldBindBodyWith(af, binding.JSON)
-	if err != nil {
-		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
-		return
-	}
-	/*ttt := &gin.H{}
-	c.ShouldBindBodyWith(ttt, binding.JSON)
-	fmt.Println(ttt)*/
-	ac := af.ToAuditConn()
-	if af.Action == model.AuditActionNew {
-		service.AllService.AuditService.CreateAuditConn(ac)
-	} else if af.Action == model.AuditActionClose {
-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
-		if ex.Id != 0 {
-			ex.CloseTime = time.Now().Unix()
-			service.AllService.AuditService.UpdateAuditConn(ex)
-		}
-	} else if af.Action == "" {
-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
-		if ex.Id != 0 {
-			up := &model.AuditConn{
-				IdModel:   model.IdModel{Id: ex.Id},
-				FromPeer:  ac.FromPeer,
-				FromName:  ac.FromName,
-				SessionId: ac.SessionId,
-				Type:      ac.Type,
-			}
-			service.AllService.AuditService.UpdateAuditConn(up)
-		}
-	}
+	var form request.AuditConnForm
+	auditRequest(c, "audit_conn", &form, func() (string, string) {
+		form.Id, form.Uuid = strings.TrimSpace(form.Id), strings.TrimSpace(form.Uuid)
+		return form.Id, form.Uuid
+	}, func() string {
+		return storeAuditConn(&form)
+	})
 	response.Success(c, "")
+}
+
+func storeAuditConn(form *request.AuditConnForm) string {
+	audits := service.AllService.AuditService
+	if form.Action == model.AuditActionNew {
+		if err := audits.CreateAuditConn(form.ToAuditConn()); err != nil {
+			return "db_write_failed"
+		}
+		return ""
+	}
+	if form.Action != model.AuditActionClose && form.Action != "" {
+		return "invalid_action"
+	}
+	connection, err := audits.InfoByPeerIdAndConnId(form.Id, form.ConnId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "connection_missing"
+	}
+	if err != nil {
+		return "db_lookup_failed"
+	}
+	update := &model.AuditConn{IdModel: model.IdModel{Id: connection.Id}}
+	if form.Action == model.AuditActionClose {
+		update.CloseTime = time.Now().Unix()
+	} else {
+		audit := form.ToAuditConn()
+		update.FromPeer = audit.FromPeer
+		update.FromName = audit.FromName
+		update.SessionId = audit.SessionId
+		update.Type = audit.Type
+	}
+	if err := audits.UpdateAuditConn(update); err != nil {
+		return "db_write_failed"
+	}
+	return ""
 }
 
 // AuditFile
@@ -69,16 +119,15 @@ func (a *Audit) AuditConn(c *gin.Context) {
 // @Failure 500 {object} response.Response
 // @Router /audit/file [post]
 func (a *Audit) AuditFile(c *gin.Context) {
-	aff := &request.AuditFileForm{}
-	err := c.ShouldBindBodyWith(aff, binding.JSON)
-	if err != nil {
-		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
-		return
-	}
-	//ttt := &gin.H{}
-	//c.ShouldBindBodyWith(ttt, binding.JSON)
-	//fmt.Println(ttt)
-	af := aff.ToAuditFile()
-	service.AllService.AuditService.CreateAuditFile(af)
+	var form request.AuditFileForm
+	auditRequest(c, "audit_file", &form, func() (string, string) {
+		form.Id, form.Uuid = strings.TrimSpace(form.Id), strings.TrimSpace(form.Uuid)
+		return form.Id, form.Uuid
+	}, func() string {
+		if err := service.AllService.AuditService.CreateAuditFile(form.ToAuditFile()); err != nil {
+			return "db_write_failed"
+		}
+		return ""
+	})
 	response.Success(c, "")
 }

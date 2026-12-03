@@ -4,10 +4,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
+	requestapi "github.com/lejianwen/rustdesk-api/v2/http/request/api"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -154,6 +156,37 @@ func (ct *Peer) Update(c *gin.Context) {
 		return
 	}
 	response.Success(c, nil)
+}
+
+// TransferOwner assigns, transfers or releases a device from the admin API.
+func (ct *Peer) TransferOwner(c *gin.Context) {
+	var form admin.PeerOwnerForm
+	if err := c.ShouldBindJSON(&form); err != nil || form.CurrentOwner == nil || form.NewOwner == nil ||
+		strings.TrimSpace(form.Uuid) == "" || requestapi.ValidatePeerIdentity(form.Id, form.Uuid) != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	actor := service.AllService.UserService.CurUser(c)
+	changed, err := service.AllService.PeerService.TransferDeviceOwner(actor, form.Id, form.Uuid, *form.CurrentOwner, *form.NewOwner)
+	if err != nil || !changed {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed"))
+		return
+	}
+	response.Success(c, nil)
+}
+
+func (ct *Peer) OwnershipAudit(c *gin.Context) {
+	var query admin.PageQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	result, err := service.AllService.PeerService.OwnershipAudit(query.Page, query.PageSize)
+	if err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed"))
+		return
+	}
+	response.Success(c, result)
 }
 
 // Delete 删除

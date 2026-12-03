@@ -2,8 +2,12 @@ package api
 
 import (
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
+	"github.com/lejianwen/rustdesk-api/v2/global"
 	requstform "github.com/lejianwen/rustdesk-api/v2/http/request/api"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	"github.com/lejianwen/rustdesk-api/v2/service"
@@ -24,31 +28,67 @@ type Peer struct {
 // @Failure 500 {object} response.ErrorResponse
 // @Router /sysinfo [post]
 func (p *Peer) SysInfo(c *gin.Context) {
-	f := &requstform.PeerForm{}
-	err := c.ShouldBindBodyWith(f, binding.JSON)
-	if err != nil {
+	clientIP := c.ClientIP()
+	limits := global.Config.Telemetry.WithDefaults()
+	if !global.RateLimiter.Allow("sysinfo-ip:"+clientIP, limits.SysInfoPerIP, time.Minute) {
+		sysInfoThrottled(c, "ip_limit")
+		return
+	}
+	var form requstform.PeerForm
+	if err := c.ShouldBindBodyWith(&form, binding.JSON); err != nil {
+		global.RecordTelemetryDrop("sysinfo", "invalid_body")
 		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
 		return
 	}
-	fpe := f.ToPeer()
-	pe := service.AllService.PeerService.FindById(f.Id)
-	if pe.RowId == 0 {
-		pe = f.ToPeer()
-		pe.UserId = service.AllService.UserService.FindLatestUserIdFromLoginLogByUuid(pe.Uuid, pe.Id)
-		err = service.AllService.PeerService.Create(pe)
-		if err != nil {
-			response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
+	form.Id, form.Uuid = strings.TrimSpace(form.Id), strings.TrimSpace(form.Uuid)
+	if err := requstform.ValidatePeerIdentity(form.Id, form.Uuid); err != nil {
+		global.RecordTelemetryDrop("sysinfo", "invalid_identity")
+		response.Error(c, response.TranslateMsg(c, "ParamsError")+" "+err.Error())
+		return
+	}
+	peers := service.AllService.PeerService
+	peer, err := peers.LookupDevice(form.Id)
+	if err != nil {
+		global.RecordTelemetryDrop("sysinfo", "identity_lookup_failed")
+		response.Error(c, response.TranslateMsg(c, "OperationFailed"))
+		return
+	}
+	if form.Uuid == "" || (peer != nil && (peer.Id != form.Id || (peer.Uuid != "" && peer.Uuid != form.Uuid))) {
+		global.RecordTelemetryDrop("sysinfo", "invalid_identity")
+		c.String(http.StatusForbidden, "UNAUTHORIZED")
+		return
+	}
+	if peer == nil || peer.Uuid == "" {
+		if !global.RateLimiter.Allow("sysinfo-register:"+clientIP, limits.SysInfoRegistrationPerIP, time.Minute) {
+			sysInfoThrottled(c, "registration_limit")
 			return
 		}
+	} else if !global.DeviceRateLimiter.Allow("sysinfo-device:"+peer.Id, limits.SysInfoPerDevice, time.Minute) {
+		sysInfoThrottled(c, "device_limit")
+		return
+	}
+
+	update := form.ToPeer()
+	if peer == nil {
+		err = peers.Create(update)
 	} else {
-		if pe.UserId == 0 {
-			pe.UserId = service.AllService.UserService.FindLatestUserIdFromLoginLogByUuid(pe.Uuid, pe.Id)
+		if peer.Uuid == "" && !peers.BindLegacyDeviceIdentity(peer.RowId, form.Uuid) {
+			global.RecordTelemetryDrop("sysinfo", "legacy_bind_failed")
+			c.String(http.StatusForbidden, "UNAUTHORIZED")
+			return
 		}
-		fpe.RowId = pe.RowId
-		fpe.UserId = pe.UserId
-		err = service.AllService.PeerService.Update(fpe)
-		if err != nil {
-			response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		update.RowId = peer.RowId
+		err = peers.UpdateSystemInfo(update)
+	}
+	if err != nil {
+		global.RecordTelemetryDrop("sysinfo", "db_write_failed")
+		response.Error(c, response.TranslateMsg(c, "OperationFailed"))
+		return
+	}
+	if peer == nil || (peer.UserId == 0 && !peer.InitialClaimClosed && peer.AllowsSelfClaim()) {
+		if err := peers.FinalizeInitialDeviceClaim(form.Id, form.Uuid); err != nil {
+			global.RecordTelemetryDrop("sysinfo", "pending_claim_failed")
+			response.Error(c, response.TranslateMsg(c, "OperationFailed"))
 			return
 		}
 	}
@@ -56,6 +96,12 @@ func (p *Peer) SysInfo(c *gin.Context) {
 	//ID_NOT_FOUND 下次心跳会上传
 	//直接响应文本
 	c.String(http.StatusOK, "SYSINFO_UPDATED")
+}
+
+func sysInfoThrottled(c *gin.Context, reason string) {
+	global.RecordTelemetryDrop("sysinfo", reason)
+	c.Header("Retry-After", "60")
+	response.Error(c, response.TranslateMsg(c, "TooManyRequests"))
 }
 
 // SysInfoVer

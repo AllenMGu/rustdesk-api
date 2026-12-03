@@ -1,6 +1,8 @@
 package service
 
 import (
+	crand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"math/rand"
 	"strconv"
@@ -94,31 +96,67 @@ func (us *UserService) InfoByAccessToken(token string) (*model.User, *model.User
 	return u, ut
 }
 
-// GenerateToken 生成token
-func (us *UserService) GenerateToken(u *model.User) string {
+// GenerateToken 生成token。
+// 失败关闭：生成失败时返回 error，调用方必须拒绝登录；
+// 绝不返回空 token（空 token 行会污染 token 表，且“空 token 无法解析”
+// 只是事后失效，不是登录失败的正确语义）。
+func (us *UserService) GenerateToken(u *model.User) (string, error) {
 	if len(Jwt.Key) > 0 {
-		return Jwt.GenerateToken(u.Id)
+		token := Jwt.GenerateToken(u.Id)
+		if token == "" {
+			return "", errors.New("jwt token generation failed")
+		}
+		return token, nil
 	}
-	return utils.Md5(u.Username + time.Now().String())
+	// No JWT key configured: issue an opaque access token with 256 bits of
+	// entropy from a CSPRNG. Tokens must never be derived from user-controlled
+	// or time-based input (the previous MD5(username + time) fallback was
+	// predictable and not collision-resistant).
+	tokenBytes := make([]byte, 32)
+	if _, err := crand.Read(tokenBytes); err != nil {
+		// A CSPRNG failure indicates a broken system; refuse to issue a token
+		// instead of falling back to a predictable value.
+		Logger.Errorf("crypto/rand failed while generating access token: %v", err)
+		return "", err
+	}
+	return hex.EncodeToString(tokenBytes), nil
 }
 
-// Login 登录
-func (us *UserService) Login(u *model.User, llog *model.LoginLog) *model.UserToken {
-	token := us.GenerateToken(u)
+// Login stores the session, login log, and any initial device claim together.
+// An existing device owner is preserved independently of login success.
+func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserToken, error) {
+	token, err := us.GenerateToken(u)
+	if err != nil {
+		return nil, err
+	}
 	ut := &model.UserToken{
 		UserId:     u.Id,
 		Token:      token,
-		DeviceUuid: llog.Uuid,
-		DeviceId:   llog.DeviceId,
+		DeviceUuid: strings.TrimSpace(llog.Uuid),
+		DeviceId:   strings.TrimSpace(llog.DeviceId),
 		ExpiredAt:  us.UserTokenExpireTimestamp(),
 	}
-	DB.Create(ut)
-	llog.UserTokenId = ut.UserId
-	DB.Create(llog)
-	if llog.Uuid != "" {
-		AllService.PeerService.UuidBindUserId(llog.DeviceId, llog.Uuid, u.Id)
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := claimDeviceOnLogin(tx, ut); err != nil {
+			return err
+		}
+		if err := tx.Create(ut).Error; err != nil {
+			return err
+		}
+		llog.UserTokenId = ut.Id
+		return tx.Create(llog).Error
+	})
+	if err != nil {
+		return nil, err
 	}
-	return ut
+	if ut.PendingClaimUntil > 0 {
+		// Run after commit so simultaneous registration and login cannot both
+		// miss each other's committed write. Sysinfo can retry on a transient error.
+		if err := AllService.PeerService.FinalizeInitialDeviceClaim(ut.DeviceId, ut.DeviceUuid); err != nil {
+			Logger.WithError(err).Warn("initial device claim could not be completed after login")
+		}
+	}
+	return ut, nil
 }
 
 // CurUser 获取当前用户
@@ -202,17 +240,9 @@ func (us *UserService) GetUuidByToken(u *model.User, token string) string {
 	return ut.DeviceUuid
 }
 
-// Logout 退出登录 -> 删除token, 解绑uuid
+// Logout revokes the matched session. Device ownership outlives sessions.
 func (us *UserService) Logout(u *model.User, token string) error {
-	uuid := us.GetUuidByToken(u, token)
-	err := DB.Where("user_id = ? and token = ?", u.Id, token).Delete(&model.UserToken{}).Error
-	if err != nil {
-		return err
-	}
-	if uuid != "" {
-		AllService.PeerService.UuidUnbindUserId(uuid, u.Id)
-	}
-	return nil
+	return DB.Where("user_id = ? AND token = ?", u.Id, token).Delete(&model.UserToken{}).Error
 }
 
 // Delete 删除用户和oauth信息
@@ -404,13 +434,6 @@ func (us *UserService) UserThirdInfo(userId uint, op string) *model.UserThird {
 	return ut
 }
 
-// FindLatestUserIdFromLoginLogByUuid 根据uuid和设备id查找最后登录的用户id
-func (us *UserService) FindLatestUserIdFromLoginLogByUuid(uuid string, deviceId string) uint {
-	llog := &model.LoginLog{}
-	DB.Where("uuid = ? and device_id = ?", uuid, deviceId).Order("id desc").First(llog)
-	return llog.UserId
-}
-
 // IsPasswordEmptyById 根据用户id判断密码是否为空，主要用于第三方登录的自动注册
 func (us *UserService) IsPasswordEmptyById(id uint) bool {
 	u := &model.User{}
@@ -500,7 +523,7 @@ func (us *UserService) UserTokenExpireTimestamp() int64 {
 	exp := Config.App.TokenExpire
 	if exp == 0 {
 		//默认七天
-		exp = 604800
+		exp = 7 * 24 * time.Hour
 	}
 	return time.Now().Add(exp).Unix()
 }

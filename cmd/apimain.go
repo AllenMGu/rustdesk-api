@@ -21,9 +21,13 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"github.com/spf13/cobra"
+	"gorm.io/gorm"
 )
 
-const DatabaseVersion = 265
+// Preserve administrator release decisions independently of initial-claim state.
+const DatabaseVersion = 269
+const deviceReleasePolicyVersion = 269
+const peersUniqueIndexVersion = 266
 
 // @title 管理系统API
 // @version 1.0
@@ -204,12 +208,21 @@ func InitGlobal() {
 	service.New(&global.Config, global.DB, global.Logger, global.Jwt, global.Lock)
 
 	global.LoginLimiter = utils.NewLoginLimiter(utils.SecurityPolicy{
-		CaptchaThreshold: global.Config.App.CaptchaThreshold,
-		BanThreshold:     global.Config.App.BanThreshold,
-		AttemptsWindow:   10 * time.Minute,
-		BanDuration:      30 * time.Minute,
+		CaptchaThreshold:      global.Config.App.CaptchaThreshold,
+		BanThreshold:          global.Config.App.BanThreshold,
+		AccountFailThreshold:  global.Config.App.AccountFailThreshold,
+		AccountBanDuration:    global.Config.App.AccountBanDuration,
+		LoginRequestsPerIP:    global.Config.App.LoginRequestsPerIP,
+		UsernameFailThreshold: global.Config.App.UsernameFailThreshold,
+		AuthConcurrency:       global.Config.App.AuthConcurrency,
+		AttemptsWindow:        10 * time.Minute,
+		BanDuration:           30 * time.Minute,
 	})
 	global.LoginLimiter.RegisterProvider(utils.B64StringCaptchaProvider{})
+
+	// 匿名遥测端点（sysinfo/audit）限流器
+	global.RateLimiter = utils.NewRateLimiter()
+	global.DeviceRateLimiter = utils.NewRateLimiter()
 	DatabaseAutoUpdate()
 }
 
@@ -302,6 +315,7 @@ func Migrate(version uint) {
 		&model.ShareRecord{},
 		&model.AuditConn{},
 		&model.AuditFile{},
+		&model.PeerOwnershipAudit{},
 		&model.AddressBookCollection{},
 		&model.AddressBookCollectionRule{},
 		&model.ServerCmd{},
@@ -309,8 +323,23 @@ func Migrate(version uint) {
 	)
 	if err != nil {
 		global.Logger.Error("migrate err :=>", err)
+		return
 	}
-	global.DB.Create(&model.Version{Version: version})
+	// Record the version only after the device ID constraint is verified.
+	if version >= peersUniqueIndexVersion && !ensurePeersIdUniqueIndex() {
+		return
+	}
+	if err := global.DB.Transaction(func(tx *gorm.DB) error {
+		if version >= deviceReleasePolicyVersion {
+			if err := migrateDeviceReleasePolicy(tx); err != nil {
+				return fmt.Errorf("migrate device release policy: %w", err)
+			}
+		}
+		return tx.Create(&model.Version{Version: version}).Error
+	}); err != nil {
+		global.Logger.Error("save database version failed: ", err)
+		return
+	}
 	//如果是初次则创建一个默认用户
 	var vc int64
 	global.DB.Model(&model.Version{}).Count(&vc)
@@ -354,4 +383,74 @@ func Migrate(version uint) {
 		global.DB.Create(admin)
 	}
 
+}
+
+// Backfill v268 releases by the exact device ID recorded in the audit. Only an
+// unowned record with a latest successful release needs administrator assignment.
+// A nil policy remains closed to self-claim until this transaction commits.
+func migrateDeviceReleasePolicy(tx *gorm.DB) error {
+	later := tx.Table("peer_ownership_audits AS later").Select("1").
+		Where("later.device_id = released.device_id AND later.id > released.id AND later.result = ?", "success")
+	released := tx.Table("peer_ownership_audits AS released").Select("1").
+		Where("released.device_id = peers.id AND released.action = ? AND released.result = ?", "release", "success")
+	if tx.Dialector.Name() == "mysql" {
+		later = later.Where("CAST(later.device_id AS BINARY) = CAST(released.device_id AS BINARY)")
+		released = released.Where("CAST(released.device_id AS BINARY) = CAST(peers.id AS BINARY)")
+	}
+	if err := tx.Model(&model.Peer{}).Where("user_id = 0 AND self_claim_allowed IS NULL").
+		Where("EXISTS (?)", released.Where("NOT EXISTS (?)", later)).
+		UpdateColumn("self_claim_allowed", false).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.Peer{}).Where("self_claim_allowed IS NULL").UpdateColumn("self_claim_allowed", true).Error
+}
+
+// AutoMigrate can skip an existing index by name. Verify the actual constraint
+// before recording the database version, so an operator can repair and retry.
+func ensurePeersIdUniqueIndex() bool {
+	var duplicates int64
+	if err := global.DB.Raw(`SELECT COUNT(*) FROM (
+		SELECT id FROM peers GROUP BY id HAVING COUNT(*) > 1
+	) AS duplicate_ids`).Scan(&duplicates).Error; err != nil {
+		global.Logger.WithError(err).Error("peers.id duplicate check failed")
+		return false
+	}
+	if duplicates != 0 {
+		global.Logger.WithField("duplicate_groups", duplicates).Error("resolve duplicate peers.id values and restart to retry migration")
+		return false
+	}
+
+	const indexName = "idx_peers_id_unique"
+	var matches int64
+	var query string
+	switch global.DB.Dialector.Name() {
+	case "mysql":
+		query = `SELECT COUNT(*) FROM information_schema.statistics
+			WHERE table_schema = DATABASE() AND table_name = 'peers' AND index_name = ?
+			HAVING COUNT(*) = 1 AND SUM(CASE WHEN non_unique = 0 AND column_name = 'id'
+				AND sub_part IS NULL THEN 1 ELSE 0 END) = 1`
+	case "postgres":
+		query = `SELECT COUNT(*) FROM pg_index i
+			JOIN pg_class ic ON ic.oid = i.indexrelid
+			JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+			WHERE i.indrelid = to_regclass('peers') AND ic.relname = ?
+				AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
+				AND i.indpred IS NULL AND i.indnatts = 1 AND a.attname = 'id'`
+	case "sqlite":
+		query = `SELECT COUNT(*) FROM pragma_index_list('peers') AS i
+			JOIN pragma_index_xinfo(i.name) AS x ON x."key" = 1
+			WHERE i.name = ? AND i."unique" = 1 AND i.partial = 0
+			HAVING COUNT(*) = 1 AND SUM(CASE WHEN x.cid >= 0 AND x.name = 'id' THEN 1 ELSE 0 END) = 1`
+	}
+	if query != "" {
+		if err := global.DB.Raw(query, indexName).Scan(&matches).Error; err != nil {
+			global.Logger.WithError(err).Error("peers.id unique index check failed")
+			return false
+		}
+	}
+	if matches != 1 {
+		global.Logger.WithField("index", indexName).Error("repair the peers.id unique index and restart to retry migration")
+		return false
+	}
+	return true
 }

@@ -1,0 +1,464 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lejianwen/rustdesk-api/v2/config"
+	"github.com/lejianwen/rustdesk-api/v2/global"
+	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/lejianwen/rustdesk-api/v2/service"
+	"github.com/nicksnyder/go-i18n/v2/i18n"
+	"github.com/sirupsen/logrus"
+	"golang.org/x/text/language"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// setupMigrateTestEnv 初始化 Migrate() 所需的全局依赖（in-memory sqlite、
+// 静默日志、空 bundle localizer），测试结束恢复原值。
+// dsn 必须每个测试唯一：cache=shared 的内存库在进程内按名字共享，
+// 复用同名会导致测试间互相污染。
+func setupMigrateTestEnv(t *testing.T, dsn string) *gorm.DB {
+	t.Helper()
+	return setupMigrationDatabase(t, sqlite.Open(dsn), config.TypeSqlite)
+}
+
+func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(dialector, &gorm.Config{
+		DisableForeignKeyConstraintWhenMigrating: true,
+		Logger:                                   gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open %s: %v", dbType, err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db handle: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+
+	prevDB, prevConfig, prevLogger, prevLocalizer := global.DB, global.Config, global.Logger, global.Localizer
+	prevServiceDB, prevAllService, prevServiceLogger := service.DB, service.AllService, service.Logger
+	global.DB = db
+	service.DB = db
+	global.Config = config.Config{Gorm: config.Gorm{Type: dbType}}
+	lg := logrus.New()
+	var migrationErrors bytes.Buffer
+	lg.SetLevel(logrus.ErrorLevel)
+	lg.SetOutput(&migrationErrors)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(migrationErrors.String())
+		}
+	})
+	global.Logger, service.Logger = lg, lg
+	global.Localizer = func(lang string) *i18n.Localizer {
+		return i18n.NewLocalizer(i18n.NewBundle(language.English), "en")
+	}
+	service.AllService = &service.Service{}
+	t.Cleanup(func() {
+		global.DB, global.Config, global.Logger, global.Localizer = prevDB, prevConfig, prevLogger, prevLocalizer
+		service.DB, service.AllService, service.Logger = prevServiceDB, prevAllService, prevServiceLogger
+		_ = sqlDB.Close()
+	})
+	return db
+}
+
+func maxVersion(t *testing.T, db *gorm.DB) uint {
+	t.Helper()
+	var v model.Version
+	if err := db.Order("version DESC").First(&v).Error; err != nil {
+		t.Fatalf("versions table must have a row: %v", err)
+	}
+	return v.Version
+}
+
+// TestMigrate266FailsClosedOnDuplicatePeers 按"旧库存在重复 peers.id"的
+// 真实迁移场景验证 v266 的失败语义：
+//
+//	重复 ID 存在 → Migrate(266) 建唯一索引失败 → versions 不得出现 266
+//	清理重复 ID → 再次 Migrate(266) → 索引建成 → versions = 266
+//
+// 修复前 Migrate() 在 AutoMigrate 失败后仍写入版本号，会把环境永久
+// 标记为"迁移成功"（假迁移成功）；修复后失败保持 265，下次启动重试。
+func TestMigrate266FailsClosedOnDuplicatePeers(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate_guard_dup?mode=memory&cache=shared")
+
+	// 基线：按 265 完成迁移（等价于"266 之前的旧部署"）
+	Migrate(265)
+	if got := maxVersion(t, db); got != 265 {
+		t.Fatalf("baseline version should be 265, got %d", got)
+	}
+	// 模拟旧库状态：当时还没有唯一索引，且历史上存在重复 id 行
+	if err := db.Exec("DROP INDEX IF EXISTS idx_peers_id_unique").Error; err != nil {
+		t.Fatalf("drop unique index: %v", err)
+	}
+	if err := db.Exec("INSERT INTO peers (id, uuid) VALUES ('dup-1',''),('dup-1','')").Error; err != nil {
+		t.Fatalf("insert duplicate-id rows: %v", err)
+	}
+	var dupCount int64
+	db.Model(&model.Peer{}).Where("id = ?", "dup-1").Count(&dupCount)
+	if dupCount != 2 {
+		t.Fatalf("expected 2 rows for dup-1, got %d", dupCount)
+	}
+
+	// 第一次迁移 266：唯一索引创建必须失败，且不得记录 266
+	Migrate(266)
+	if got := maxVersion(t, db); got != 265 {
+		t.Fatalf("failed migration must NOT record version 266, versions max = %d", got)
+	}
+	var idxCount int64
+	db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_peers_id_unique'").Scan(&idxCount)
+	if idxCount != 0 {
+		t.Fatal("unique index must not exist after failed migration")
+	}
+	// 重复行仍在（服务未中断，数据未被破坏）
+	db.Model(&model.Peer{}).Where("id = ?", "dup-1").Count(&dupCount)
+	if dupCount != 2 {
+		t.Fatalf("duplicate rows must remain intact, got %d", dupCount)
+	}
+
+	// 管理员清理重复数据（保留一行）后，再次迁移必须成功
+	if err := db.Exec("DELETE FROM peers WHERE id = 'dup-1' AND row_id <> (SELECT MIN(row_id) FROM peers WHERE id = 'dup-1')").Error; err != nil {
+		t.Fatalf("dedupe: %v", err)
+	}
+	Migrate(266)
+	if got := maxVersion(t, db); got != 266 {
+		t.Fatalf("successful retry must record version 266, versions max = %d", got)
+	}
+	db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_peers_id_unique'").Scan(&idxCount)
+	if idxCount != 1 {
+		t.Fatal("unique index must exist after successful migration")
+	}
+	var idxSQL string
+	db.Raw("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_peers_id_unique'").Scan(&idxSQL)
+	if idxSQL == "" || !strings.Contains(strings.ToUpper(idxSQL), "UNIQUE INDEX") {
+		t.Fatalf("index must be a UNIQUE index, got %q", idxSQL)
+	}
+}
+
+// TestMigrate266GuardRejectsWrongColumnIndex 第四轮复审 P2 回归：
+// "假迁移成功"的另一类来源——旧库/手工改库中已存在同名、且是 UNIQUE
+// 的索引，但建在错误的列上（如 row_id）。AutoMigrate 对同名索引会
+// 静默跳过，若守卫只查"索引名 + UNIQUE"就会把 266 记为成功。
+// 守卫必须确认索引列恰好是单列 id，否则拒绝记录版本号。
+func TestMigrate266GuardRejectsWrongColumnIndex(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate_guard_wrongcol?mode=memory&cache=shared")
+
+	Migrate(265)
+	if got := maxVersion(t, db); got != 265 {
+		t.Fatalf("baseline version should be 265, got %d", got)
+	}
+	// 模拟手工改库：同名唯一索引存在，但列是 row_id
+	// （Migrate(265) 的 AutoMigrate 已按 model 标签建好正确的索引，先删掉）
+	if err := db.Exec("DROP INDEX IF EXISTS idx_peers_id_unique").Error; err != nil {
+		t.Fatalf("drop auto-created index: %v", err)
+	}
+	if err := db.Exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (row_id)").Error; err != nil {
+		t.Fatalf("create wrong-column unique index: %v", err)
+	}
+
+	Migrate(266)
+	if got := maxVersion(t, db); got != 265 {
+		t.Fatalf("wrong-column unique index must NOT be counted as successful migration, versions max = %d", got)
+	}
+
+	// 管理员把索引建到正确的列后，重试必须成功
+	if err := db.Exec("DROP INDEX idx_peers_id_unique").Error; err != nil {
+		t.Fatalf("drop wrong index: %v", err)
+	}
+	if err := db.Exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id)").Error; err != nil {
+		t.Fatalf("create correct index: %v", err)
+	}
+	Migrate(266)
+	if got := maxVersion(t, db); got != 266 {
+		t.Fatalf("retry with correct single-column index must record 266, got %d", got)
+	}
+}
+
+// TestEnsurePeersIdUniqueIndexColumnChecks 守卫的列级校验矩阵：
+// 无索引 / 错列唯一索引 / 复合列唯一索引 / 非唯一索引 都必须拒绝，
+// 只有"peers 表 + UNIQUE + 恰好单列 id"才通过。
+func TestEnsurePeersIdUniqueIndexColumnChecks(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate_guard_cols?mode=memory&cache=shared")
+	Migrate(265)
+
+	exec := func(sql string) {
+		t.Helper()
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	exec("DROP INDEX IF EXISTS idx_peers_id_unique")
+	if ensurePeersIdUniqueIndex() {
+		t.Fatal("no index: guard must reject")
+	}
+
+	exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (row_id)")
+	if ensurePeersIdUniqueIndex() {
+		t.Fatal("unique index on wrong column (row_id): guard must reject")
+	}
+
+	exec("DROP INDEX idx_peers_id_unique")
+	exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id, uuid)")
+	if ensurePeersIdUniqueIndex() {
+		t.Fatal("composite-column unique index (id, uuid): guard must reject")
+	}
+
+	exec("DROP INDEX idx_peers_id_unique")
+	exec("CREATE INDEX idx_peers_id_unique ON peers (id)")
+	if ensurePeersIdUniqueIndex() {
+		t.Fatal("non-unique index on id: guard must reject")
+	}
+
+	exec("DROP INDEX idx_peers_id_unique")
+	exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id)")
+	if !ensurePeersIdUniqueIndex() {
+		t.Fatal("unique single-column index on id: guard must accept")
+	}
+}
+
+func TestMigrationAcrossDatabases(t *testing.T) {
+	for _, engine := range []struct {
+		name       string
+		dsnEnv     string
+		open       func(string) gorm.Dialector
+		badIndexes []string
+	}{
+		{config.TypeSqlite, "", sqlite.Open, []string{
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id) WHERE id <> ''`,
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (lower(id))`,
+		}},
+		{config.TypeMysql, "RUSTDESK_TEST_MYSQL_DSN", func(dsn string) gorm.Dialector {
+			return mysql.New(mysql.Config{DSN: dsn, DefaultStringSize: 256})
+		}, []string{`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id(8))`}},
+		{config.TypePostgresql, "RUSTDESK_TEST_POSTGRES_DSN", postgres.Open, []string{
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id) WHERE id <> ''`,
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (lower(id))`,
+		}},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := "file:migration_matrix?mode=memory&cache=shared"
+			if engine.dsnEnv != "" {
+				dsn = os.Getenv(engine.dsnEnv)
+				if dsn == "" {
+					t.Skipf("%s is unset", engine.dsnEnv)
+				}
+			}
+			db := setupMigrationDatabase(t, engine.open(dsn), engine.name)
+			if db.Migrator().HasTable(&model.Version{}) || db.Migrator().HasTable(&model.Peer{}) {
+				t.Fatal("an empty migration test database is required")
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const index = "idx_peers_id_unique"
+			checkVersion := func(want uint) {
+				t.Helper()
+				if version := maxVersion(t, db); version != want {
+					t.Fatalf("migration version = %d, want %d", version, want)
+				}
+			}
+
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			var defaultAdmins int64
+			must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&defaultAdmins).Error)
+			if defaultAdmins != 1 || !ensurePeersIdUniqueIndex() {
+				t.Fatal("fresh install did not create its administrator and device ID index")
+			}
+
+			must(db.Migrator().DropIndex(&model.Peer{}, index))
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 265).Error)
+			first, second := model.Peer{Id: "sample-peer"}, model.Peer{Id: "sample-peer"}
+			must(db.Create(&first).Error)
+			must(db.Create(&second).Error)
+			DatabaseAutoUpdate()
+			checkVersion(265)
+			var duplicates int64
+			must(db.Model(&model.Peer{}).Where("id = ?", first.Id).Count(&duplicates).Error)
+			if duplicates != 2 {
+				t.Fatal("failed migration modified duplicate data")
+			}
+			if engine.name == config.TypePostgresql {
+				if err := db.Exec("CREATE UNIQUE INDEX CONCURRENTLY idx_peers_id_unique ON peers (id)").Error; err == nil {
+					t.Fatal("expected concurrent index creation to fail for duplicate data")
+				}
+			}
+			must(db.Delete(&second).Error)
+			if engine.name == config.TypePostgresql {
+				if !db.Migrator().HasIndex(&model.Peer{}, index) || ensurePeersIdUniqueIndex() {
+					t.Fatal("invalid PostgreSQL index must exist and fail the guard")
+				}
+				DatabaseAutoUpdate()
+				checkVersion(265)
+				must(db.Migrator().DropIndex(&model.Peer{}, index))
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			if err := db.Create(&model.Peer{Id: first.Id}).Error; err == nil {
+				t.Fatal("repaired database accepted a duplicate device ID")
+			}
+
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 266).Error)
+			must(db.Migrator().DropIndex(&model.Peer{}, index))
+			for _, ddl := range engine.badIndexes {
+				must(db.Exec(ddl).Error)
+				DatabaseAutoUpdate()
+				checkVersion(266)
+				must(db.Migrator().DropIndex(&model.Peer{}, index))
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+
+			// Simulate the v267 schema, then exercise the newly migrated ownership data.
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 267).Error)
+			must(db.Migrator().DropTable(&model.PeerOwnershipAudit{}))
+			must(db.Migrator().DropIndex(&model.UserToken{}, "idx_user_tokens_pending_device"))
+			must(db.Exec("ALTER TABLE user_tokens DROP COLUMN pending_claim_until").Error)
+			must(db.Exec("ALTER TABLE peers DROP COLUMN initial_claim_closed").Error)
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			if !db.Migrator().HasIndex(&model.UserToken{}, "idx_user_tokens_pending_device") {
+				t.Fatal("pending claim index was not migrated")
+			}
+
+			var operator model.User
+			must(db.Where("username = ?", "admin").First(&operator).Error)
+			peer := model.Peer{Id: "pending-device", Uuid: "SampleUUID"}
+			must(db.Create(&peer).Error)
+			session := model.UserToken{UserId: operator.Id, Token: "matrix-session", DeviceId: peer.Id,
+				DeviceUuid: "sampleuuid", ExpiredAt: time.Now().Add(time.Hour).Unix(), PendingClaimUntil: time.Now().Add(time.Minute).Unix()}
+			must(db.Create(&session).Error)
+			peers := &service.PeerService{}
+			must(peers.FinalizeInitialDeviceClaim(peer.Id, peer.Uuid))
+			if stored := peers.FindById(peer.Id); stored.UserId != 0 {
+				t.Fatal("a pending UUID with different case was incorrectly accepted")
+			}
+			must(db.Model(&session).Update("device_uuid", peer.Uuid).Error)
+			must(peers.FinalizeInitialDeviceClaim(peer.Id, peer.Uuid))
+			if stored := peers.FindById(peer.Id); stored.UserId != operator.Id || !stored.InitialClaimClosed {
+				t.Fatal("the live session did not claim the registered device")
+			}
+			must(db.First(&session).Error)
+			if session.PendingClaimUntil != 0 {
+				t.Fatal("claim was not consumed")
+			}
+			changed, err := peers.TransferDeviceOwner(&operator, peer.Id, peer.Uuid, operator.Id, 0)
+			must(err)
+			if !changed {
+				t.Fatal("administrator release failed")
+			}
+			audit, err := peers.OwnershipAudit(1, 10)
+			must(err)
+			if audit.Total != 1 || audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" {
+				t.Fatalf("unexpected release audit: %+v", audit)
+			}
+
+			// v268 recorded release decisions without a separate self-claim flag.
+			legacyDevices := []struct {
+				id          string
+				owner       uint
+				wantAllowed bool
+			}{
+				{"older-unowned", 0, true},
+				{"older-owned", operator.Id, true},
+				{"rejected-release", 0, true},
+				{"later-assigned", 0, true},
+				{"CaseExact", 0, true},
+			}
+			for _, fixture := range legacyDevices {
+				must(db.Create(&model.Peer{Id: fixture.id, Uuid: "MatrixUUID", UserId: fixture.owner}).Error)
+			}
+			for _, entry := range []model.PeerOwnershipAudit{
+				{DeviceID: peer.Id, Action: "assign", Result: "rejected"},
+				{DeviceID: "older-owned", Action: "release", Result: "success"},
+				{DeviceID: "rejected-release", Action: "release", Result: "rejected"},
+				{DeviceID: "later-assigned", Action: "release", Result: "success"},
+				{DeviceID: "later-assigned", Action: "assign", Result: "success"},
+				{DeviceID: "caseexact", Action: "release", Result: "success"},
+			} {
+				entry.ActorID = operator.Id
+				entry.OccurredAt = time.Now().Unix()
+				must(db.Create(&entry).Error)
+			}
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 268).Error)
+			must(db.Exec("ALTER TABLE peers DROP COLUMN self_claim_allowed").Error)
+			if engine.name == config.TypePostgresql {
+				// Simulate the connection restart that accompanies a deployment.
+				// The fixture used SELECT * before removing the column, so an old
+				// prepared result shape cannot be reused after it is added again.
+				pool, err := db.DB()
+				must(err)
+				pool.SetMaxIdleConns(0)
+				pool.SetMaxIdleConns(1)
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			var released model.Peer
+			must(db.Where("id = ?", peer.Id).First(&released).Error)
+			if released.UserId != 0 || released.SelfClaimAllowed == nil || released.AllowsSelfClaim() {
+				t.Fatalf("v268 release was not preserved: %+v", released)
+			}
+			for _, fixture := range legacyDevices {
+				if stored := peers.FindById(fixture.id); stored.UserId != fixture.owner || stored.SelfClaimAllowed == nil || stored.AllowsSelfClaim() != fixture.wantAllowed {
+					t.Fatalf("v269 migration changed legacy device %s incorrectly: %+v", fixture.id, stored)
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceReleasePolicyMigrationRollsBackBeforeRecordingVersion(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:release_policy_retry?mode=memory&cache=shared")
+	Migrate(268)
+	for _, id := range []string{"released-peer", "other-peer"} {
+		if err := db.Exec("INSERT INTO peers (id, uuid) VALUES (?, ?)", id, "sample-uuid").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := model.PeerOwnershipAudit{
+		DeviceID: "released-peer", Action: "release", Result: "success", OccurredAt: time.Now().Unix(),
+	}
+	if err := db.Create(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TRIGGER reject_release_policy BEFORE UPDATE OF self_claim_allowed ON peers
+		WHEN OLD.id = 'other-peer' BEGIN SELECT RAISE(FAIL, 'test migration fault'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	Migrate(DatabaseVersion)
+	if got := maxVersion(t, db); got != 268 {
+		t.Fatalf("failed backfill recorded version %d", got)
+	}
+	peers := &service.PeerService{}
+	for _, id := range []string{"released-peer", "other-peer"} {
+		if peer := peers.FindById(id); peer.SelfClaimAllowed != nil || peer.AllowsSelfClaim() {
+			t.Fatalf("incomplete backfill should leave %s ineligible for self-claim", id)
+		}
+	}
+
+	if err := db.Exec("DROP TRIGGER reject_release_policy").Error; err != nil {
+		t.Fatal(err)
+	}
+	Migrate(DatabaseVersion)
+	if got := maxVersion(t, db); got != DatabaseVersion {
+		t.Fatalf("migration retry recorded version %d", got)
+	}
+	if released, other := peers.FindById("released-peer"), peers.FindById("other-peer"); released.SelfClaimAllowed == nil || released.AllowsSelfClaim() || !other.AllowsSelfClaim() {
+		t.Fatalf("successful retry wrote incorrect policies: released=%+v other=%+v", released, other)
+	}
+}

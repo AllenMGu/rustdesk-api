@@ -72,7 +72,11 @@ func RdgenBind(adg *gin.RouterGroup) {
 
 func RustdeskCmdBind(adg *gin.RouterGroup) {
 	cont := &admin.Rustdesk{}
-	rg := adg.Group("/rustdesk")
+	// RustDesk server commands (relay config, IP blocker, bandwidth limits, ...)
+	// are server-level operations. Require administrator privilege in addition to
+	// the BackendUserAuth applied on the /api/admin group; a regular logged-in
+	// user must not be able to change server configuration.
+	rg := adg.Group("/rustdesk").Use(middleware.AdminPrivilege())
 	rg.POST("/sendCmd", cont.SendCmd)
 	rg.GET("/cmdList", cont.CmdList)
 	rg.POST("/cmdDelete", cont.CmdDelete)
@@ -80,10 +84,10 @@ func RustdeskCmdBind(adg *gin.RouterGroup) {
 }
 func LoginBind(rg *gin.RouterGroup) {
 	cont := &admin.Login{}
-	rg.POST("/login", cont.Login)
-	rg.GET("/captcha", cont.Captcha)
+	rg.POST("/login", middleware.AdminLoginIPBan(), middleware.BodyLimit(maxAnonBodyBytes), cont.Login)
+	rg.GET("/captcha", middleware.AdminLoginIPBan(), cont.Captcha)
 	rg.POST("/logout", cont.Logout)
-	rg.GET("/login-options", cont.LoginOptions)
+	rg.GET("/login-options", middleware.AdminLoginIPBan(), cont.LoginOptions)
 	rg.POST("/oidc/auth", cont.OidcAuth)
 	rg.GET("/oidc/auth-query", cont.OidcAuthQuery)
 }
@@ -173,6 +177,8 @@ func PeerBind(rg *gin.RouterGroup) {
 		aR.GET("/detail/:id", cont.Detail)
 		aR.POST("/create", cont.Create)
 		aR.POST("/update", cont.Update)
+		aR.POST("/transfer-owner", cont.TransferOwner)
+		aR.GET("/ownership-audit", cont.OwnershipAudit)
 		aR.POST("/delete", cont.Delete)
 		aR.POST("/batchDelete", cont.BatchDelete)
 	}
@@ -211,6 +217,7 @@ func AuditBind(rg *gin.RouterGroup) {
 	cont := &admin.Audit{}
 	aR := rg.Group("/audit_conn").Use(middleware.AdminPrivilege())
 	aR.GET("/list", cont.ConnList)
+	aR.GET("/ingestion-status", cont.IngestionStatus)
 	aR.POST("/delete", cont.ConnDelete)
 	aR.POST("/batchDelete", cont.BatchConnDelete)
 	afR := rg.Group("/audit_file").Use(middleware.AdminPrivilege())

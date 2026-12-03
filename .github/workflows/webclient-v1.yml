@@ -8,16 +8,20 @@ on:
       - 'webclient-v1'
       - 'webclient-v1/**'
       - 'resources/web/**'
-      - 'http/router/**'
-      - 'http/controller/web/**'
-      - 'http/controller/api/webClient.go'
-      - 'http/response/api/webClient.go'
-      - 'http/response/api/webClient_test.go'
+      - 'http/**'
+      - 'service/**'
+      - 'utils/**'
+      - 'model/**'
+      - 'cmd/**'
+      - 'config/**'
+      - 'global/**'
+      - 'lib/**'
+      - 'go.mod'
+      - 'go.sum'
       - 'docker/full-s6-generator/web-overrides/**'
       - 'Dockerfile.dev'
       - 'Dockerfile_full_s6_generator'
       - 'conf/config.yaml'
-      - 'config/rustdesk.go'
       - 'docs/**'
       - '.github/workflows/webclient-v1.yml'
   push:
@@ -28,16 +32,20 @@ on:
       - 'webclient-v1'
       - 'webclient-v1/**'
       - 'resources/web/**'
-      - 'http/router/**'
-      - 'http/controller/web/**'
-      - 'http/controller/api/webClient.go'
-      - 'http/response/api/webClient.go'
-      - 'http/response/api/webClient_test.go'
+      - 'http/**'
+      - 'service/**'
+      - 'utils/**'
+      - 'model/**'
+      - 'cmd/**'
+      - 'config/**'
+      - 'global/**'
+      - 'lib/**'
+      - 'go.mod'
+      - 'go.sum'
       - 'docker/full-s6-generator/web-overrides/**'
       - 'Dockerfile.dev'
       - 'Dockerfile_full_s6_generator'
       - 'conf/config.yaml'
-      - 'config/rustdesk.go'
       - 'docs/**'
       - '.github/workflows/webclient-v1.yml'
 
@@ -58,8 +66,19 @@ jobs:
           go-version: '1.23.10'
           cache: false
 
-      - name: Test Web Client API payloads
-        run: go test -mod=mod ./http/response/api ./http/controller/api
+      - name: Test Web Client API payloads and security suite
+        # 覆盖本 PR 全部安全单测：http 包（trusted proxy）、middleware
+        #（cors/body_limit/admin_privilege）、controller/api（sysinfo/audit/
+        # heartbeat/shared-peer 安全用例）、controller/admin、router、service
+        #（peer 身份/登录事务）、utils（限流/退避）、config、
+        # cmd（Migrate v266 失败语义守卫测试；同时确保 apimain 始终可编译）
+        # 不用 ./... ：lib/cache 的 Redis 测试依赖外部服务器（硬编码内网地址）
+        run: go test -mod=mod ./http/... ./service ./utils ./config ./cmd/...
+
+      - name: Vet security packages
+        # vet 与测试同范围，保证 apimain（含 DatabaseVersion/Migrate 守卫）
+        # 的静态检查随安全包一起执行
+        run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/...
 
       - name: Verify fixed upstream tree and AGPL license
         run: ./webclient-v1/verify-source.sh
@@ -99,6 +118,43 @@ jobs:
           test -f webclient-v1/overrides/flutter/lib/webclient_theme.dart
           test -f webclient-v1/overrides/flutter/lib/pages/web_settings_page.dart
           test -f resources/web/SOURCE.html
+
+  database-migration:
+    name: Test SQLite, MySQL and PostgreSQL migrations
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test-password
+          MYSQL_DATABASE: rustdesk_migration_test
+          MYSQL_USER: migration_test
+          MYSQL_PASSWORD: test-password
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: rustdesk_migration_test
+          POSTGRES_USER: migration_test
+          POSTGRES_PASSWORD: test-password
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U migration_test -d rustdesk_migration_test"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.10'
+      - run: go test -mod=mod -count=1 -v ./cmd -run '^TestMigrationAcrossDatabases$'
+        env:
+          RUSTDESK_TEST_MYSQL_DSN: "migration_test:test-password@tcp(127.0.0.1:${{ job.services.mysql.ports['3306'] }})/rustdesk_migration_test?charset=utf8mb4&parseTime=true"
+          RUSTDESK_TEST_POSTGRES_DSN: "host=127.0.0.1 port=${{ job.services.postgres.ports['5432'] }} user=migration_test password=test-password dbname=rustdesk_migration_test sslmode=disable"
 
   build:
     name: Build twice and compare

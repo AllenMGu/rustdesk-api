@@ -36,11 +36,10 @@ func (as *AuditService) UpdateAuditConn(u *model.AuditConn) error {
 	return DB.Model(u).Updates(u).Error
 }
 
-// InfoByPeerIdAndConnId
-func (as *AuditService) InfoByPeerIdAndConnId(peerId string, connId int64) (res *model.AuditConn) {
-	res = &model.AuditConn{}
-	DB.Where("peer_id = ? and conn_id = ?", peerId, connId).First(res)
-	return
+func (as *AuditService) InfoByPeerIdAndConnId(peerId string, connId int64) (*model.AuditConn, error) {
+	var audit model.AuditConn
+	err := DB.Where("peer_id = ? AND conn_id = ?", peerId, connId).First(&audit).Error
+	return &audit, err
 }
 
 // ConnInfoById
