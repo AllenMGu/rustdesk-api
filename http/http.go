@@ -30,6 +30,10 @@ func applyTrustedProxyConfig(g *gin.Engine, trustProxy string) {
 }
 
 func ApiInit() {
+	Run(newAPIEngine(), global.Config.Gin.ApiAddr)
+}
+
+func newAPIEngine() *gin.Engine {
 	gin.SetMode(global.Config.Gin.Mode)
 	g := gin.New()
 
@@ -51,5 +55,5 @@ func ApiInit() {
 	router.WebInit(g)
 	router.Init(g)
 	router.ApiInit(g)
-	Run(g, global.Config.Gin.ApiAddr)
+	return g
 }

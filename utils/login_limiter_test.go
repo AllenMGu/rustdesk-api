@@ -436,7 +436,7 @@ func TestAccountStreakSurvivesCleanup(t *testing.T) {
 		t.Fatal("first block expected")
 	}
 	time.Sleep(220 * time.Millisecond) // 阻断过期
-	limiter.cleanupExpired() // 旧实现在这里删除 accountState，连带丢弃 streak
+	limiter.cleanupExpired()           // 旧实现在这里删除 accountState，连带丢弃 streak
 	limiter.mu.Lock()
 	st := limiter.accountStates[accountKey(ip, user)]
 	streak := 0
@@ -490,5 +490,48 @@ func TestAccountStreakExpiresAfterTTL(t *testing.T) {
 	limiter.mu.Unlock()
 	if exists {
 		t.Error("streak state should be removed after TTL of inactivity")
+	}
+}
+
+func TestLoginAdmissionBudgetsAcrossAccountsAndIPs(t *testing.T) {
+	limiter := NewLoginLimiter(SecurityPolicy{
+		CaptchaThreshold: -1, LoginRequestsPerIP: 2, UsernameFailThreshold: 2,
+		AccountFailThreshold: 5, AuthConcurrency: 2,
+	})
+	t.Cleanup(limiter.Stop)
+	for i := 0; i < 2; i++ {
+		if !limiter.AllowLoginRequest("192.0.2.10") {
+			t.Fatal("request within IP budget denied")
+		}
+	}
+	if limiter.AllowLoginRequest("192.0.2.10") || !limiter.AllowLoginRequest("192.0.2.11") {
+		t.Fatal("request budgets must be independent by IP")
+	}
+
+	finishFirst, _ := limiter.BeginAuthentication("192.0.2.10", "ExampleUser")
+	if finishFirst == nil {
+		t.Fatal("first credential check denied")
+	}
+	if finish, _ := limiter.BeginAuthentication("192.0.2.11", "exampleuser"); finish != nil {
+		t.Fatal("concurrent checks for the same normalized username were admitted")
+	}
+	finishOther, _ := limiter.BeginAuthentication("192.0.2.11", "other-user")
+	if finishOther == nil {
+		t.Fatal("second username denied before reaching global concurrency")
+	}
+	if finish, _ := limiter.BeginAuthentication("192.0.2.12", "third-user"); finish != nil {
+		t.Fatal("credential check admitted over the global ceiling")
+	}
+	limiter.RecordAuthenticationFailure("192.0.2.10", "ExampleUser")
+	finishFirst()
+	finishOther()
+	finishFirst, _ = limiter.BeginAuthentication("192.0.2.11", "exampleuser")
+	if finishFirst == nil {
+		t.Fatal("second attempt should be permitted")
+	}
+	limiter.RecordAuthenticationFailure("192.0.2.11", "exampleuser")
+	finishFirst()
+	if finish, until := limiter.BeginAuthentication("192.0.2.12", "ExampleUser"); finish != nil || time.Until(until) < time.Minute {
+		t.Fatal("distributed login failures did not block the username")
 	}
 }

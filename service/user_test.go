@@ -22,7 +22,7 @@ func setupLoginTestEnv(t *testing.T, dsn string) {
 		t.Fatalf("db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.LoginLog{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.LoginLog{}, &model.Peer{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
 
@@ -104,5 +104,104 @@ func TestLoginFailsClosedWhenDBInsertFails(t *testing.T) {
 	}
 	if logs != 0 {
 		t.Errorf("login_logs must be rolled back, got %d rows", logs)
+	}
+}
+
+func TestDeviceOwnershipThroughLoginAndAdminTransfer(t *testing.T) {
+	setupLoginTestEnv(t, "file:login_ownership?mode=memory&cache=shared")
+	admin := true
+	first := &model.User{Username: "first-user"}
+	second := &model.User{Username: "second-user"}
+	operator := &model.User{Username: "operator", IsAdmin: &admin}
+	device := &model.Peer{Id: "device-a", Uuid: "Abc123"}
+	for _, row := range []any{first, second, operator, device, &model.Peer{Id: "device-b", Uuid: device.Uuid}} {
+		if err := DB.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	users, peers := &UserService{}, &PeerService{}
+	login := func(user *model.User, id, uuid string) *model.UserToken {
+		t.Helper()
+		token, err := users.Login(user, &model.LoginLog{UserId: user.Id, DeviceId: id, Uuid: uuid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	owner := func(id string, want uint) {
+		t.Helper()
+		if got := peers.FindById(id).UserId; got != want {
+			t.Fatalf("device %s owner = %d, want %d", id, got, want)
+		}
+	}
+	login(first, device.Id, "abc123")
+	login(first, "missing-device", device.Uuid)
+	owner(device.Id, 0)
+	firstToken := login(first, device.Id, device.Uuid)
+	secondToken := login(second, device.Id, device.Uuid)
+	owner(device.Id, first.Id)
+	owner("device-b", 0)
+	if err := users.Logout(second, secondToken.Token); err != nil {
+		t.Fatal(err)
+	}
+	owner(device.Id, first.Id)
+	for _, attempt := range []struct {
+		actor   *model.User
+		uuid    string
+		current uint
+		want    bool
+	}{
+		{first, device.Uuid, first.Id, false},
+		{operator, "abc123", first.Id, false},
+		{operator, device.Uuid, 0, false},
+		{operator, device.Uuid, first.Id, true},
+	} {
+		changed, err := peers.TransferDeviceOwner(attempt.actor, device.Id, attempt.uuid, attempt.current, second.Id)
+		if err != nil || changed != attempt.want {
+			t.Fatalf("transfer result = (%v, %v), want %v", changed, err, attempt.want)
+		}
+	}
+	if err := users.Logout(first, firstToken.Token); err != nil {
+		t.Fatal(err)
+	}
+	owner(device.Id, second.Id)
+}
+
+func TestConcurrentDeviceClaimsPreserveOneOwner(t *testing.T) {
+	setupLoginTestEnv(t, "file:login_ownership_race?mode=memory&cache=shared")
+	device := &model.Peer{Id: "concurrent-device", Uuid: "synthetic-uuid"}
+	if err := DB.Create(device).Error; err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	type result struct {
+		userID uint
+		won    bool
+		err    error
+	}
+	results := make(chan result, 12)
+	for i := 1; i <= cap(results); i++ {
+		go func(userID uint) {
+			<-start
+			won, err := setDeviceOwner(DB, device.Id, device.Uuid, 0, userID)
+			results <- result{userID, won, err}
+		}(uint(i))
+	}
+	close(start)
+	var winner uint
+	for i := 0; i < cap(results); i++ {
+		res := <-results
+		if res.err != nil {
+			t.Error(res.err)
+		}
+		if res.won {
+			if winner != 0 {
+				t.Error("multiple initial device claims succeeded")
+			}
+			winner = res.userID
+		}
+	}
+	if got := (&PeerService{}).FindById(device.Id).UserId; winner == 0 || got != winner {
+		t.Fatalf("stored owner = %d, winning claim = %d", got, winner)
 	}
 }

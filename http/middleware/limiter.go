@@ -11,8 +11,11 @@ func Limiter() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		loginLimiter := global.LoginLimiter
 		clientIp := c.ClientIP()
-		banned, _ := loginLimiter.CheckSecurityStatus(clientIp)
-		if banned {
+		if until := loginLimiter.BanUntil(clientIp); !until.IsZero() {
+			if c.FullPath() == "/api/login" && c.Request.Method == http.MethodPost {
+				response.LoginThrottled(c, response.TranslateMsg(c, "Banned"), until)
+				return
+			}
 			response.Fail(c, http.StatusLocked, response.TranslateMsg(c, "Banned"))
 			c.Abort()
 			return

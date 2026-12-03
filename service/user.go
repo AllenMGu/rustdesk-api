@@ -122,12 +122,8 @@ func (us *UserService) GenerateToken(u *model.User) (string, error) {
 	return hex.EncodeToString(tokenBytes), nil
 }
 
-// Login 登录。fail-closed：
-//   - token 生成失败（CSPRNG/JWT 失败）→ 返回 error，不落任何库；
-//   - user_tokens 与 login_logs 在同一事务中写入，任一条失败则整体回滚，
-//     不会出现"有 token 无日志"或"日志指向 ut.Id=0"的半成品状态；
-//   - 设备绑定（UuidBindUserId）只在事务成功提交之后执行。
-// 所有失败路径都返回 error，由调用方以通用错误响应给客户端。
+// Login stores the session, login log, and any initial device claim together.
+// An existing device owner is preserved independently of login success.
 func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserToken, error) {
 	token, err := us.GenerateToken(u)
 	if err != nil {
@@ -140,26 +136,19 @@ func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserTo
 		DeviceId:   llog.DeviceId,
 		ExpiredAt:  us.UserTokenExpireTimestamp(),
 	}
-	// Associate the login log with the concrete token/session row (ut.Id),
-	// not the owner (ut.UserId): a user may hold many tokens across devices.
-	// 注意：ut.Id 在 Create 成功前是 0，必须在事务内、Create 之后赋值并同事务落库，
-	// 否则 DB 异常时 login_logs.user_token_id 会残留 0。
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if cErr := tx.Create(ut).Error; cErr != nil {
-			return cErr
+		if err := tx.Create(ut).Error; err != nil {
+			return err
 		}
 		llog.UserTokenId = ut.Id
-		if cErr := tx.Create(llog).Error; cErr != nil {
-			return cErr
+		if err := tx.Create(llog).Error; err != nil {
+			return err
 		}
-		return nil
+		_, err := setDeviceOwner(tx, llog.DeviceId, llog.Uuid, 0, u.Id)
+		return err
 	})
 	if err != nil {
 		return nil, err
-	}
-	// 事务提交成功后才做设备绑定，避免部分副作用
-	if llog.Uuid != "" {
-		AllService.PeerService.UuidBindUserId(llog.DeviceId, llog.Uuid, u.Id)
 	}
 	return ut, nil
 }
@@ -245,17 +234,23 @@ func (us *UserService) GetUuidByToken(u *model.User, token string) string {
 	return ut.DeviceUuid
 }
 
-// Logout 退出登录 -> 删除token, 解绑uuid
+// Logout revokes the session and releases only its matching device binding.
 func (us *UserService) Logout(u *model.User, token string) error {
-	uuid := us.GetUuidByToken(u, token)
-	err := DB.Where("user_id = ? and token = ?", u.Id, token).Delete(&model.UserToken{}).Error
-	if err != nil {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var session model.UserToken
+		if err := tx.Where("user_id = ? AND token = ?", u.Id, token).First(&session).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		result := tx.Delete(&session)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		_, err := setDeviceOwner(tx, session.DeviceId, session.DeviceUuid, u.Id, 0)
 		return err
-	}
-	if uuid != "" {
-		AllService.PeerService.UuidUnbindUserId(uuid, u.Id)
-	}
-	return nil
+	})
 }
 
 // Delete 删除用户和oauth信息
@@ -445,13 +440,6 @@ func (us *UserService) UserThirdInfo(userId uint, op string) *model.UserThird {
 	ut := &model.UserThird{}
 	DB.Where("user_id = ? and op = ?", userId, op).First(ut)
 	return ut
-}
-
-// FindLatestUserIdFromLoginLogByUuid 根据uuid和设备id查找最后登录的用户id
-func (us *UserService) FindLatestUserIdFromLoginLogByUuid(uuid string, deviceId string) uint {
-	llog := &model.LoginLog{}
-	DB.Where("uuid = ? and device_id = ?", uuid, deviceId).Order("id desc").First(llog)
-	return llog.UserId
 }
 
 // IsPasswordEmptyById 根据用户id判断密码是否为空，主要用于第三方登录的自动注册

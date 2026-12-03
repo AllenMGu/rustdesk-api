@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 )
@@ -20,10 +21,11 @@ import (
 // 合法请求照常落库）。
 func TestAuditMalformedBodyConsumesRateLimit(t *testing.T) {
 	setupSecurityTestEnv(t, "file:audit_pre_rl?mode=memory&cache=shared")
+	global.Config.Telemetry.AuditPerIP = 5
 	service.DB.Create(&model.Peer{Id: "dev1", Uuid: "real-uuid"})
 	engine := newAuditEngine()
 
-	for i := 0; i < auditRateLimit; i++ {
+	for i := 0; i < global.Config.Telemetry.AuditPerIP; i++ {
 		w := postJSON(t, engine, "/api/audit/conn", `{malformed`)
 		if w.Code != http.StatusOK {
 			t.Fatalf("malformed body #%d must be silent 200, got %d %q", i, w.Code, w.Body.String())
@@ -74,9 +76,10 @@ func TestHeartbeatMalformedBodyConsumesRateLimit(t *testing.T) {
 // 收到 400 TooManyRequests（而不是进入身份/落库逻辑）。
 func TestSysInfoMalformedBodyConsumesRateLimit(t *testing.T) {
 	setupSecurityTestEnv(t, "file:sysinfo_pre_rl?mode=memory&cache=shared")
+	global.Config.Telemetry.SysInfoPerIP = 5
 	engine := newSysInfoEngine()
 
-	for i := 0; i < sysInfoRateLimit; i++ {
+	for i := 0; i < global.Config.Telemetry.SysInfoPerIP; i++ {
 		w := postJSON(t, engine, "/api/sysinfo", `{bad`)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("malformed sysinfo #%d must be 400, got %d", i, w.Code)

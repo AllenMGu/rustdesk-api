@@ -210,3 +210,8 @@ func (a *Audit) BatchFileDelete(c *gin.Context) {
 	response.Fail(c, 101, err.Error())
 	return
 }
+
+// IngestionStatus exposes drop counters for monitoring through the admin audit API.
+func (a *Audit) IngestionStatus(c *gin.Context) {
+	response.Success(c, global.TelemetryDropCounts())
+}

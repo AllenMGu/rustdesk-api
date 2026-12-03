@@ -22,7 +22,7 @@ const heartbeatRateLimitPerDevice = 10
 // heartbeatRateLimitPerIP 每来源 IP 每分钟允许的心跳请求数（前置保护）。
 // 身份校验（一次索引点查）在限流之后执行，此限流必须在 DB 查询之前，
 // 否则匿名伪造者可以无限次触发 DB 查询 + WARN 日志（日志型 DoS）。
-// 阈值按 NAT 场景取：单 IP 后最多数千台设备 × 4 次/分，5000 留 5 倍余量；
+// IP 配额应涵盖共享 NAT 后多个客户端的正常心跳流量；
 // 合法设备再叠加每设备 10 次/分的精细限流，两层互不冲突。
 const heartbeatRateLimitPerIP = 5000
 

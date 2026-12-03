@@ -37,6 +37,10 @@ func (ct *Login) Login(c *gin.Context) {
 	// 检查登录限制
 	loginLimiter := global.LoginLimiter
 	clientIp := c.ClientIP()
+	if !loginLimiter.AllowLoginRequest(clientIp) {
+		response.Fail(c, 101, response.TranslateMsg(c, "TooManyRequests"))
+		return
+	}
 	_, needCaptcha := loginLimiter.CheckSecurityStatus(clientIp)
 
 	f := &admin.Login{}
@@ -45,6 +49,11 @@ func (ct *Login) Login(c *gin.Context) {
 		loginLimiter.RecordFailedAttempt(clientIp)
 		global.Logger.Warn(fmt.Sprintf("Login Fail: %s %s %s", "ParamsError", c.RemoteIP(), clientIp))
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
+		return
+	}
+
+	if len(f.Username) > 256 || len(f.Password) > 1024 || len(f.Platform) > 256 || len(f.Captcha) > 64 || len(f.CaptchaId) > 128 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
 
@@ -64,11 +73,17 @@ func (ct *Login) Login(c *gin.Context) {
 		}
 	}
 
+	finish, _ := loginLimiter.BeginAuthentication(clientIp, f.Username)
+	if finish == nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "TooManyRequests"))
+		return
+	}
+	defer finish()
 	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password)
 
 	if u.Id == 0 {
 		global.Logger.Warn(fmt.Sprintf("Login Fail: %s %s %s", "UsernameOrPasswordError", c.RemoteIP(), clientIp))
-		loginLimiter.RecordFailedAttempt(clientIp)
+		loginLimiter.RecordAuthenticationFailure(clientIp, f.Username)
 		if _, needCaptcha = loginLimiter.CheckSecurityStatus(clientIp); needCaptcha {
 			response.Fail(c, 110, response.TranslateMsg(c, "UsernameOrPasswordError"))
 		} else {
@@ -78,6 +93,7 @@ func (ct *Login) Login(c *gin.Context) {
 	}
 
 	if !service.AllService.UserService.CheckUserEnable(u) {
+		loginLimiter.RecordAuthenticationFailure(clientIp, f.Username)
 		if needCaptcha {
 			response.Fail(c, 110, response.TranslateMsg(c, "UserDisabled"))
 			return
@@ -102,7 +118,7 @@ func (ct *Login) Login(c *gin.Context) {
 	}
 
 	// 登录成功，清除登录限制
-	loginLimiter.RemoveAttempts(clientIp)
+	loginLimiter.ClearAuthenticationFailures(clientIp, f.Username)
 	responseLoginSuccess(c, u, ut.Token)
 }
 func (ct *Login) Captcha(c *gin.Context) {

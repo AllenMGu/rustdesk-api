@@ -1,0 +1,15 @@
+# Device ownership, telemetry and password login
+
+A password login can claim an unowned, registered device when its ID and UUID match. If the client logs in before the device registers, it can claim the device on a subsequent login once system information has arrived. Device registration uses the device identity supplied by the client. ID and UUID provide weak identity binding. Compliance use cases requiring proof of origin need a separate device credential and verification mechanism.
+
+Administrators can assign, transfer, or release a binding through `POST /api/admin/peer/transfer-owner`. Supply `id`, `uuid`, `current_user_id`, and `new_user_id`. Use `0` for an unassigned current owner or to release a device. A request using an outdated current owner must be retried after refreshing the record. An ordinary login cannot transfer an existing binding.
+
+Anonymous system information and audit ingestion apply a source IP budget before JSON decoding and a separate per-device budget after verifying the registered identity. Initial registrations, including legacy devices without a UUID, also have their own IP budget. Configure requests per minute in the `telemetry` section of `conf/config.yaml` to suit the largest expected client population behind a NAT or trusted proxy. A full limiter shard can reject new keys until idle entries expire.
+
+Both audit POST routes acknowledge a request with the desktop client's existing HTTP 200 response. This acknowledgement only confirms the response was returned. Rejected requests and database write failures can leave audit events missing. The server does not queue or automatically retry them.
+
+Poll `GET /api/admin/audit_conn/ingestion-status` with an administrator token to monitor process-local drop counters under `data`. A missing counter has a value of zero. Configure alerts for increases in `audit_conn.db_write_failed` and `audit_file.db_write_failed`, and monitor sustained increases in `*.ip_limit`, `*.registration_limit` and `*.device_limit`. The `telemetry record dropped` log has `endpoint`, `reason`, and cumulative `total` fields. Counters reset when the service restarts. Poll each instance separately in multi-instance deployments.
+
+Password login budgets apply to both desktop and admin routes. Configure `app.login-requests-per-ip`, `app.account-fail-threshold`, `app.username-fail-threshold`, `app.account-ban-duration`, and `app.auth-concurrency` alongside directory lockout rules and expected NAT traffic. The username budget normalizes case and whitespace. Alternate LDAP login attributes can still represent the same directory account. The separate concurrency ceiling applies across those login names. Desktop throttling uses HTTP 429 with `Retry-After`, and admin login uses its business response envelope.
+
+Database version 267 verifies the complete unique index on `peers.id` in SQLite, MySQL, and PostgreSQL. If a database reports duplicate IDs or an invalid index, correct the affected records or index and restart to retry the migration. The service records the new version after the checks pass.

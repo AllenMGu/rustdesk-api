@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
@@ -27,52 +28,79 @@ func (ps *PeerService) InfoByRowId(id uint) *model.Peer {
 	return p
 }
 
-// FindByUserIdAndUuid 根据用户id和uuid查找peer
-func (ps *PeerService) FindByUserIdAndUuid(uuid string, userId uint) *model.Peer {
-	p := &model.Peer{}
-	DB.Where("uuid = ? and user_id = ?", uuid, userId).First(p)
-	return p
-}
-
-// UuidBindUserId 绑定用户id
-func (ps *PeerService) UuidBindUserId(deviceId string, uuid string, userId uint) {
-	peer := ps.FindByUuid(uuid)
-	// 如果存在则更新
-	if peer.RowId > 0 {
-		peer.UserId = userId
-		ps.Update(peer)
-	} else {
-		// 不存在则创建
-		/*if deviceId != "" {
-			DB.Create(&model.Peer{
-				Id:     deviceId,
-				Uuid:   uuid,
-				UserId: userId,
-			})
-		}*/
+// setDeviceOwner uses an exact identity and a conditional update of one row.
+// A duplicate legacy ID or an identity mismatch leaves ownership unchanged.
+func setDeviceOwner(tx *gorm.DB, deviceID, uuid string, oldOwner, newOwner uint) (bool, error) {
+	deviceID, uuid = strings.TrimSpace(deviceID), strings.TrimSpace(uuid)
+	if deviceID == "" || uuid == "" || oldOwner == newOwner {
+		return false, nil
 	}
+	var peers []model.Peer
+	if err := tx.Select("row_id", "id", "uuid", "user_id").Where("id = ?", deviceID).Limit(2).Find(&peers).Error; err != nil {
+		return false, err
+	}
+	if len(peers) != 1 || peers[0].Id != deviceID || peers[0].Uuid != uuid || peers[0].UserId != oldOwner {
+		return false, nil
+	}
+	result := matchDeviceIdentity(tx.Model(&model.Peer{}), deviceID, uuid).
+		Where("row_id = ? AND user_id = ?", peers[0].RowId, oldOwner).Update("user_id", newOwner)
+	return result.RowsAffected == 1, result.Error
 }
 
-// VerifyDeviceIdentity 只读校验匿名端点（/api/sysinfo、/api/audit/*）上报的
-// 设备身份 (id, uuid)。官方 RustDesk 客户端上报这两个端点时不携带登录凭证，
-// 而 (id, uuid) 是同一台机器上稳定成对出现的标识，可作为弱设备身份使用。
-//
-// 注意：
-//   - 本方法绝不写库：校验路径上任何分支（包括旧 peer 尚未绑定 uuid 的情况）
-//     都不得产生绑定副作用，否则匿名审计端点可被用来抢占/改写既有 peer 的
-//     uuid，进而劫持其他端点的身份绑定。
-//   - uuid 大小写敏感：客户端上报的 uuid 是 encode64(uuid) 的 Base64 串，
-//     Base64 编码大小写敏感，必须精确匹配（不能 EqualFold）。
-//   - id/uuid 任一为空一律拒绝；未绑定 uuid 的旧 peer 也一律拒绝，
-//     其首次绑定只能发生在 /api/sysinfo 的 BindLegacyDeviceIdentity 路径。
-func (ps *PeerService) VerifyDeviceIdentity(id, uuid string) bool {
-	id = strings.TrimSpace(id)
-	uuid = strings.TrimSpace(uuid)
+func matchDeviceIdentity(tx *gorm.DB, id, uuid string) *gorm.DB {
+	// The default MySQL collation can match case variants of a device's UUID.
+	if tx.Dialector.Name() == "mysql" {
+		return tx.Where("CAST(id AS BINARY) = ? AND CAST(uuid AS BINARY) = ?", id, uuid)
+	}
+	return tx.Where("id = ? AND uuid = ?", id, uuid)
+}
+
+// TransferDeviceOwner changes an existing binding only when the expected
+// owner and device identity still match. Only a current administrator can transfer it.
+func (ps *PeerService) TransferDeviceOwner(actor *model.User, deviceID, uuid string, oldOwner, newOwner uint) (bool, error) {
+	if actor == nil || actor.IsAdmin == nil || !*actor.IsAdmin {
+		return false, nil
+	}
+	if newOwner != 0 {
+		var user model.User
+		if err := DB.First(&user, newOwner).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+	return setDeviceOwner(DB, deviceID, uuid, oldOwner, newOwner)
+}
+
+// LookupDevice rejects ambiguous IDs in legacy databases that lack the unique index.
+func (ps *PeerService) LookupDevice(id string) (*model.Peer, error) {
+	var peers []model.Peer
+	if err := DB.Where("id = ?", id).Limit(2).Find(&peers).Error; err != nil {
+		return nil, err
+	}
+	if len(peers) > 1 {
+		return nil, errors.New("ambiguous device ID")
+	}
+	if len(peers) == 0 {
+		return nil, nil
+	}
+	return &peers[0], nil
+}
+
+// CheckDeviceIdentity verifies the exact, case-sensitive ID and UUID without writing to the database.
+func (ps *PeerService) CheckDeviceIdentity(id, uuid string) (bool, error) {
+	id, uuid = strings.TrimSpace(id), strings.TrimSpace(uuid)
 	if id == "" || uuid == "" {
-		return false
+		return false, nil
 	}
-	pe := ps.FindById(id)
-	return pe.RowId != 0 && pe.Uuid != "" && pe.Uuid == uuid
+	peer, err := ps.LookupDevice(id)
+	return peer != nil && peer.Id == id && peer.Uuid == uuid, err
+}
+
+func (ps *PeerService) VerifyDeviceIdentity(id, uuid string) bool {
+	valid, err := ps.CheckDeviceIdentity(id, uuid)
+	return err == nil && valid
 }
 
 // BindLegacyDeviceIdentity 为尚未绑定 uuid 的既有 peer 做一次性绑定，
@@ -101,14 +129,6 @@ func (ps *PeerService) BindLegacyDeviceIdentity(rowId uint, uuid string) bool {
 		return false
 	}
 	return res.RowsAffected == 1
-}
-
-// UuidUnbindUserId 解绑用户id, 用于用户注销
-func (ps *PeerService) UuidUnbindUserId(uuid string, userId uint) {
-	peer := ps.FindByUserIdAndUuid(uuid, userId)
-	if peer.RowId > 0 {
-		DB.Model(peer).Update("user_id", 0)
-	}
 }
 
 // EraseUserId 清除用户id, 用于用户删除
@@ -159,6 +179,12 @@ func (ps *PeerService) ListFilterByUserId(page, pageSize uint, where func(tx *go
 func (ps *PeerService) Create(u *model.Peer) error {
 	res := DB.Create(u).Error
 	return res
+}
+
+// UpdateSystemInfo writes telemetry fields without changing device identity or ownership.
+func (ps *PeerService) UpdateSystemInfo(peer *model.Peer) error {
+	return matchDeviceIdentity(DB.Model(peer), peer.Id, peer.Uuid).
+		Omit("Id", "Uuid", "UserId", "User", "GroupId", "Alias", "LastOnlineTime", "LastOnlineIp").Updates(peer).Error
 }
 
 // Delete 删除, 同时也应该删除token

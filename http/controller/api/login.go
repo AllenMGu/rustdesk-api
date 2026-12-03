@@ -11,8 +11,8 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"net/http"
-	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 type Login struct {
@@ -38,10 +38,12 @@ func (l *Login) Login(c *gin.Context) {
 	loginLimiter := global.LoginLimiter
 	clientIp := c.ClientIP()
 
-	// IP 级封禁检查（若配置启用）：直接以 429 拒绝
-	if banned, _ := loginLimiter.CheckSecurityStatus(clientIp); banned {
-		global.Logger.Warn(fmt.Sprintf("Login blocked (ip banned): ip=%s", clientIp))
-		l.tooMany(c, response.TranslateMsg(c, "Banned"), retryAfter(loginLimiter.BanUntil(clientIp)))
+	if until := loginLimiter.BanUntil(clientIp); !until.IsZero() {
+		response.LoginThrottled(c, response.TranslateMsg(c, "Banned"), until)
+		return
+	}
+	if !loginLimiter.AllowLoginRequest(clientIp) {
+		response.LoginThrottled(c, response.TranslateMsg(c, "TooManyRequests"), time.Now().Add(time.Minute))
 		return
 	}
 
@@ -63,19 +65,22 @@ func (l *Login) Login(c *gin.Context) {
 		return
 	}
 
-	// 账号级 (IP, 用户名) 临时阻断检查：桌面客户端不引入验证码，
-	// 用 429 + Retry-After 做短时退避
-	if blocked, blockedUntil := loginLimiter.CheckAccountBlock(clientIp, f.Username); blocked {
-		global.Logger.Warn(fmt.Sprintf("Login blocked (account throttle): user=%s ip=%s until=%s", f.Username, clientIp, blockedUntil.Format(time.RFC3339)))
-		l.tooMany(c, response.TranslateMsg(c, "TooManyRequests"), retryAfter(blockedUntil))
+	if utf8.RuneCountInString(f.Id) > api.PeerIdLimit || utf8.RuneCountInString(f.Uuid) > api.PeerUuidLimit ||
+		len(f.DeviceInfo.Os) > 256 || len(f.DeviceInfo.Type) > 64 || len(f.DeviceInfo.Name) > 1024 {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	finish, retryAt := loginLimiter.BeginAuthentication(clientIp, f.Username)
+	if finish == nil {
+		response.LoginThrottled(c, response.TranslateMsg(c, "TooManyRequests"), retryAt)
+		return
+	}
+	defer finish()
 
 	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password)
 
 	if u.Id == 0 {
-		loginLimiter.RecordFailedAttempt(clientIp)
-		loginLimiter.RecordAccountFailure(clientIp, f.Username)
+		loginLimiter.RecordAuthenticationFailure(clientIp, f.Username)
 		global.Logger.Warn(fmt.Sprintf("Login Fail: %s %s %s", "UsernameOrPasswordError", c.RemoteIP(), c.ClientIP()))
 		response.Error(c, response.TranslateMsg(c, "UsernameOrPasswordError"))
 		return
@@ -83,15 +88,13 @@ func (l *Login) Login(c *gin.Context) {
 
 	if !service.AllService.UserService.CheckUserEnable(u) {
 		// 禁用账号同样计入失败，防止爆破者借禁用账号持续探测
-		loginLimiter.RecordFailedAttempt(clientIp)
-		loginLimiter.RecordAccountFailure(clientIp, f.Username)
+		loginLimiter.RecordAuthenticationFailure(clientIp, f.Username)
 		response.Error(c, response.TranslateMsg(c, "UserDisabled"))
 		return
 	}
 
 	//登录成功，清除该 IP 与该账号组合的失败记录
-	loginLimiter.RemoveAttempts(clientIp)
-	loginLimiter.ClearAccountFailures(clientIp, f.Username)
+	loginLimiter.ClearAuthenticationFailures(clientIp, f.Username)
 
 	//根据refer判断是webclient还是app
 	ref := c.GetHeader("referer")
@@ -120,22 +123,6 @@ func (l *Login) Login(c *gin.Context) {
 		Type:        "access_token",
 		User:        *(&apiResp.UserPayload{}).FromUser(u),
 	})
-}
-
-// tooMany 返回 429 Too Many Requests 并携带 Retry-After
-func (l *Login) tooMany(c *gin.Context, message string, retryAfterSec int) {
-	if retryAfterSec > 0 {
-		c.Header("Retry-After", strconv.Itoa(retryAfterSec))
-	}
-	c.AbortWithStatusJSON(http.StatusTooManyRequests, response.ErrorResponse{Error: message})
-}
-
-func retryAfter(until time.Time) int {
-	sec := int(time.Until(until).Seconds()) + 1
-	if sec < 0 {
-		sec = 0
-	}
-	return sec
 }
 
 // LoginOptions

@@ -7,10 +7,21 @@ app:
   ban-threshold: 0 # 0:disabled, >0:enabled
   account-fail-threshold: 10 # 同一(IP,用户名)登录失败达到该次数后临时阻断; <0:disabled, 0:默认10, >0:enabled
   account-ban-duration: 5m # 账号级阻断基础时长，连续触发按2倍递增(上限60m)
+  login-requests-per-ip: 120 # Password login requests per minute, shared across desktop and admin.
+  username-fail-threshold: 20 # Failures per username across source IPs, within ten minutes.
+  auth-concurrency: 16 # Simultaneous password checks, including LDAP.
   show-swagger: 0 # 1:启用 0:禁用
   token-expire: 168h
   web-sso: true #web auth sso
   disable-pwd-login: false #禁用密码登录
+
+# Per-minute limits. Size IP budgets for clients sharing a NAT or proxy.
+telemetry:
+  sysinfo-per-ip: 6000
+  sysinfo-registration-per-ip: 600
+  sysinfo-per-device: 12
+  audit-per-ip: 12000
+  audit-per-device: 120
 
 admin:
   title: "RustDesk API Admin"

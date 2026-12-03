@@ -207,5 +207,5 @@ func TestBindLegacyDeviceIdentityDuplicateIdLegacyDB(t *testing.T) {
 
 // 说明：BindLegacyDeviceIdentity 的 WHERE 同时覆盖 uuid = '' 与 uuid IS NULL，
 // 是对第三方/遗留数据库的防御。本应用自身 schema 中 uuid 为
-// `text NOT NULL DEFAULT ''`（已核查生产库 DDL），不存在 NULL 行，
+// `text NOT NULL DEFAULT ''`，不存在 NULL 行，
 // 因此不单独对 NULL 场景写测试。

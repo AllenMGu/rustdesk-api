@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
 )
@@ -15,7 +16,7 @@ const (
 	// 导致同一设备重复建 peer 或身份校验失配）
 	PeerIdLimit = 128
 	// PeerUuidLimit peer uuid 长度上限。客户端 uuid 是 22 位 Base64（encode64(get_uuid())）
-	PeerUuidLimit = 256
+	PeerUuidLimit  = 256
 	peerVerLimit   = 64
 	peerFieldLimit = 1024
 )
@@ -27,10 +28,10 @@ func ValidatePeerIdentity(id, uuid string) error {
 	if id == "" {
 		return errors.New("id is required")
 	}
-	if len([]rune(id)) > PeerIdLimit {
+	if utf8.RuneCountInString(id) > PeerIdLimit {
 		return fmt.Errorf("id exceeds %d characters", PeerIdLimit)
 	}
-	if len([]rune(uuid)) > PeerUuidLimit {
+	if utf8.RuneCountInString(uuid) > PeerUuidLimit {
 		return fmt.Errorf("uuid exceeds %d characters", PeerUuidLimit)
 	}
 	return nil

@@ -1,7 +1,8 @@
 package main
 
 import (
-	"io"
+	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -12,8 +13,11 @@ import (
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/text/language"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // setupMigrateTestEnv 初始化 Migrate() 所需的全局依赖（in-memory sqlite、
@@ -22,9 +26,17 @@ import (
 // 复用同名会导致测试间互相污染。
 func setupMigrateTestEnv(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	return setupMigrationDatabase(t, sqlite.Open(dsn), config.TypeSqlite)
+}
+
+func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(dialector, &gorm.Config{
+		DisableForeignKeyConstraintWhenMigrating: true,
+		Logger:                                   gormlogger.Default.LogMode(gormlogger.Silent),
+	})
 	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
+		t.Fatalf("open %s: %v", dbType, err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
@@ -36,9 +48,16 @@ func setupMigrateTestEnv(t *testing.T, dsn string) *gorm.DB {
 	prevServiceDB, prevAllService := service.DB, service.AllService
 	global.DB = db
 	service.DB = db
-	global.Config = config.Config{}
+	global.Config = config.Config{Gorm: config.Gorm{Type: dbType}}
 	lg := logrus.New()
-	lg.SetOutput(io.Discard)
+	var migrationErrors bytes.Buffer
+	lg.SetLevel(logrus.ErrorLevel)
+	lg.SetOutput(&migrationErrors)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(migrationErrors.String())
+		}
+	})
 	global.Logger = lg
 	global.Localizer = func(lang string) *i18n.Localizer {
 		return i18n.NewLocalizer(i18n.NewBundle(language.English), "en")
@@ -204,5 +223,104 @@ func TestEnsurePeersIdUniqueIndexColumnChecks(t *testing.T) {
 	exec("CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id)")
 	if !ensurePeersIdUniqueIndex() {
 		t.Fatal("unique single-column index on id: guard must accept")
+	}
+}
+
+func TestMigrationAcrossDatabases(t *testing.T) {
+	for _, engine := range []struct {
+		name       string
+		dsnEnv     string
+		open       func(string) gorm.Dialector
+		badIndexes []string
+	}{
+		{config.TypeSqlite, "", sqlite.Open, []string{
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id) WHERE id <> ''`,
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (lower(id))`,
+		}},
+		{config.TypeMysql, "RUSTDESK_TEST_MYSQL_DSN", func(dsn string) gorm.Dialector {
+			return mysql.New(mysql.Config{DSN: dsn, DefaultStringSize: 256})
+		}, []string{`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id(8))`}},
+		{config.TypePostgresql, "RUSTDESK_TEST_POSTGRES_DSN", postgres.Open, []string{
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (id) WHERE id <> ''`,
+			`CREATE UNIQUE INDEX idx_peers_id_unique ON peers (lower(id))`,
+		}},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := "file:migration_matrix?mode=memory&cache=shared"
+			if engine.dsnEnv != "" {
+				dsn = os.Getenv(engine.dsnEnv)
+				if dsn == "" {
+					t.Skipf("%s is unset", engine.dsnEnv)
+				}
+			}
+			db := setupMigrationDatabase(t, engine.open(dsn), engine.name)
+			if db.Migrator().HasTable(&model.Version{}) || db.Migrator().HasTable(&model.Peer{}) {
+				t.Fatal("an empty migration test database is required")
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const index = "idx_peers_id_unique"
+			checkVersion := func(want uint) {
+				t.Helper()
+				if version := maxVersion(t, db); version != want {
+					t.Fatalf("migration version = %d, want %d", version, want)
+				}
+			}
+
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			var defaultAdmins int64
+			must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&defaultAdmins).Error)
+			if defaultAdmins != 1 || !ensurePeersIdUniqueIndex() {
+				t.Fatal("fresh install did not create its administrator and device ID index")
+			}
+
+			must(db.Migrator().DropIndex(&model.Peer{}, index))
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 265).Error)
+			first, second := model.Peer{Id: "sample-peer"}, model.Peer{Id: "sample-peer"}
+			must(db.Create(&first).Error)
+			must(db.Create(&second).Error)
+			DatabaseAutoUpdate()
+			checkVersion(265)
+			var duplicates int64
+			must(db.Model(&model.Peer{}).Where("id = ?", first.Id).Count(&duplicates).Error)
+			if duplicates != 2 {
+				t.Fatal("failed migration modified duplicate data")
+			}
+			if engine.name == config.TypePostgresql {
+				if err := db.Exec("CREATE UNIQUE INDEX CONCURRENTLY idx_peers_id_unique ON peers (id)").Error; err == nil {
+					t.Fatal("expected concurrent index creation to fail for duplicate data")
+				}
+			}
+			must(db.Delete(&second).Error)
+			if engine.name == config.TypePostgresql {
+				if !db.Migrator().HasIndex(&model.Peer{}, index) || ensurePeersIdUniqueIndex() {
+					t.Fatal("invalid PostgreSQL index must exist and fail the guard")
+				}
+				DatabaseAutoUpdate()
+				checkVersion(265)
+				must(db.Migrator().DropIndex(&model.Peer{}, index))
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			if err := db.Create(&model.Peer{Id: first.Id}).Error; err == nil {
+				t.Fatal("repaired database accepted a duplicate device ID")
+			}
+
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 266).Error)
+			must(db.Migrator().DropIndex(&model.Peer{}, index))
+			for _, ddl := range engine.badIndexes {
+				must(db.Exec(ddl).Error)
+				DatabaseAutoUpdate()
+				checkVersion(266)
+				must(db.Migrator().DropIndex(&model.Peer{}, index))
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+		})
 	}
 }

@@ -84,7 +84,7 @@ func RustdeskCmdBind(adg *gin.RouterGroup) {
 }
 func LoginBind(rg *gin.RouterGroup) {
 	cont := &admin.Login{}
-	rg.POST("/login", cont.Login)
+	rg.POST("/login", middleware.BodyLimit(maxAnonBodyBytes), cont.Login)
 	rg.GET("/captcha", cont.Captcha)
 	rg.POST("/logout", cont.Logout)
 	rg.GET("/login-options", cont.LoginOptions)
@@ -177,6 +177,7 @@ func PeerBind(rg *gin.RouterGroup) {
 		aR.GET("/detail/:id", cont.Detail)
 		aR.POST("/create", cont.Create)
 		aR.POST("/update", cont.Update)
+		aR.POST("/transfer-owner", cont.TransferOwner)
 		aR.POST("/delete", cont.Delete)
 		aR.POST("/batchDelete", cont.BatchDelete)
 	}
@@ -215,6 +216,7 @@ func AuditBind(rg *gin.RouterGroup) {
 	cont := &admin.Audit{}
 	aR := rg.Group("/audit_conn").Use(middleware.AdminPrivilege())
 	aR.GET("/list", cont.ConnList)
+	aR.GET("/ingestion-status", cont.IngestionStatus)
 	aR.POST("/delete", cont.ConnDelete)
 	aR.POST("/batchDelete", cont.BatchConnDelete)
 	afR := rg.Group("/audit_file").Use(middleware.AdminPrivilege())

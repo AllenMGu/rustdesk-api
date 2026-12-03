@@ -6,6 +6,8 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 type Response struct {
@@ -46,6 +48,13 @@ func Error(c *gin.Context, message string) {
 	c.JSON(http.StatusBadRequest, ErrorResponse{
 		Error: message,
 	})
+}
+
+func LoginThrottled(c *gin.Context, message string, until time.Time) {
+	remaining := time.Until(until)
+	seconds := max(1, int((remaining+time.Second-1)/time.Second))
+	c.Header("Retry-After", strconv.Itoa(seconds))
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, ErrorResponse{Error: message})
 }
 
 type ServerConfigResponse struct {

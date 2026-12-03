@@ -1,7 +1,8 @@
 package api
 
 import (
-	"sync/atomic"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -11,67 +12,45 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
+	"gorm.io/gorm"
 )
 
 type Audit struct {
 }
 
-// auditRateLimit 每 IP 每分钟允许的审计请求次数
-// （客户端在连接建立/关闭、文件传输时上报，正常频率有限）
-const auditRateLimit = 120
-
-// auditRejectLogSample 审计端点拒绝/畸形报文日志采样分母：
-// 攻击者高频发送畸形报文时按 1/50 记录 WARN，防止攻击本身造成日志洪泛
-const auditRejectLogSample = 50
-
-var auditRejectCounter atomic.Int64
-
-// auditSampledWarn 按 1/auditRejectLogSample 采样输出 WARN
-func auditSampledWarn(format string, args ...interface{}) {
-	if auditRejectCounter.Add(1)%auditRejectLogSample == 1 {
-		global.Logger.Warnf(format, args...)
+// Audit POST responses retain the desktop client's acknowledgement. The drop
+// counters record failures separately because the client has no retry contract.
+func auditRequest(c *gin.Context, endpoint string, form any, identity func() (string, string), write func() string) {
+	limits := global.Config.Telemetry.WithDefaults()
+	if !global.RateLimiter.Allow("audit-ip:"+c.ClientIP(), limits.AuditPerIP, time.Minute) {
+		global.RecordTelemetryDrop(endpoint, "ip_limit")
+		return
 	}
-}
-
-// auditIpAllowed IP 级前置限流：必须在任何 JSON 解码之前执行。
-// 此前限流在 ShouldBindBodyWith 之后——攻击者持续发送 <128KB 的非法
-// JSON 即可完全绕过 120/min 配额（每次还产生一条 WARN 日志）；
-// 前置后畸形报文同样消耗配额。拒绝时静默 200（不泄露原因）。
-func (a *Audit) auditIpAllowed(c *gin.Context) bool {
-	if global.RateLimiter.Allow("audit:"+c.ClientIP(), auditRateLimit, time.Minute) {
-		return true
+	if err := c.ShouldBindBodyWith(form, binding.JSON); err != nil {
+		global.RecordTelemetryDrop(endpoint, "invalid_body")
+		return
 	}
-	auditSampledWarn("audit rejected: rate limited ip=%s", c.ClientIP())
-	return false
-}
-
-// verifyAuditIdentity 校验匿名审计上报的设备身份。
-// 官方 RustDesk 客户端匿名 POST /api/audit/conn|file 时携带 id 与 uuid，
-// (id, uuid) 是同一台机器上稳定成对出现的标识，只有已知设备才能写入审计记录，
-// 防止匿名来源伪造审计日志或批量写入造成存储型 DoS。
-//
-// IP 限流由调用方在 JSON 解码前执行（auditIpAllowed），本方法只做身份校验。
-//
-// 本方法不写任何响应：审计端点对客户端保持“静默 200、不落库”的契约，
-// 无论拒绝原因是限流、身份不符还是报文异常，响应形态都相同，
-// 不向攻击方泄露拒绝原因。响应统一由调用方（AuditConn/AuditFile）写一次。
-func (a *Audit) verifyAuditIdentity(c *gin.Context, peerId, uuid string) bool {
-	clientIp := c.ClientIP()
-	// id 长度规范化：超限直接拒绝（而不是截断后查询，避免身份校验失配）
-	if verr := request.ValidatePeerIdentity(peerId, uuid); verr != nil {
-		auditSampledWarn("audit rejected: malformed identity id=%s ip=%s (%v)", peerId, clientIp, verr)
-		return false
+	id, uuid := identity()
+	if request.ValidatePeerIdentity(id, uuid) != nil || uuid == "" {
+		global.RecordTelemetryDrop(endpoint, "invalid_identity")
+		return
 	}
-	if !service.AllService.PeerService.VerifyDeviceIdentity(peerId, uuid) {
-		auditSampledWarn("audit rejected: unknown device identity id=%s ip=%s", peerId, clientIp)
-		return false
+	valid, err := service.AllService.PeerService.CheckDeviceIdentity(id, uuid)
+	if err != nil {
+		global.RecordTelemetryDrop(endpoint, "identity_lookup_failed")
+		return
 	}
-	return true
-}
-
-// silentSuccess 审计端点唯一的拒绝响应形态：200 + 空 data，不落库、不泄露原因
-func (a *Audit) silentSuccess(c *gin.Context) {
-	response.Success(c, "")
+	if !valid {
+		global.RecordTelemetryDrop(endpoint, "invalid_identity")
+		return
+	}
+	if !global.RateLimiter.Allow("audit-device:"+id, limits.AuditPerDevice, time.Minute) {
+		global.RecordTelemetryDrop(endpoint, "device_limit")
+		return
+	}
+	if reason := write(); reason != "" {
+		global.RecordTelemetryDrop(endpoint, reason)
+	}
 }
 
 // AuditConn
@@ -85,50 +64,48 @@ func (a *Audit) silentSuccess(c *gin.Context) {
 // @Failure 500 {object} response.Response
 // @Router /audit/conn [post]
 func (a *Audit) AuditConn(c *gin.Context) {
-	// IP 级前置限流：先于 JSON 解码，畸形报文同样消耗配额
-	if !a.auditIpAllowed(c) {
-		a.silentSuccess(c)
-		return
-	}
-	af := &request.AuditConnForm{}
-	err := c.ShouldBindBodyWith(af, binding.JSON)
-	if err != nil {
-		// 报文异常同样按静默 200 处理（不落库、不泄露原因），保持响应形态单一；
-		// 日志 1/50 采样，防止畸形报文洪水造成日志洪泛
-		auditSampledWarn("audit conn rejected: malformed body: %v", err)
-		a.silentSuccess(c)
-		return
-	}
-	if !a.verifyAuditIdentity(c, af.Id, af.Uuid) {
-		a.silentSuccess(c)
-		return
-	}
-	/*ttt := &gin.H{}
-	c.ShouldBindBodyWith(ttt, binding.JSON)
-	fmt.Println(ttt)*/
-	ac := af.ToAuditConn()
-	if af.Action == model.AuditActionNew {
-		service.AllService.AuditService.CreateAuditConn(ac)
-	} else if af.Action == model.AuditActionClose {
-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
-		if ex.Id != 0 {
-			ex.CloseTime = time.Now().Unix()
-			service.AllService.AuditService.UpdateAuditConn(ex)
-		}
-	} else if af.Action == "" {
-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
-		if ex.Id != 0 {
-			up := &model.AuditConn{
-				IdModel:   model.IdModel{Id: ex.Id},
-				FromPeer:  ac.FromPeer,
-				FromName:  ac.FromName,
-				SessionId: ac.SessionId,
-				Type:      ac.Type,
-			}
-			service.AllService.AuditService.UpdateAuditConn(up)
-		}
-	}
+	var form request.AuditConnForm
+	auditRequest(c, "audit_conn", &form, func() (string, string) {
+		form.Id, form.Uuid = strings.TrimSpace(form.Id), strings.TrimSpace(form.Uuid)
+		return form.Id, form.Uuid
+	}, func() string {
+		return storeAuditConn(&form)
+	})
 	response.Success(c, "")
+}
+
+func storeAuditConn(form *request.AuditConnForm) string {
+	audits := service.AllService.AuditService
+	if form.Action == model.AuditActionNew {
+		if err := audits.CreateAuditConn(form.ToAuditConn()); err != nil {
+			return "db_write_failed"
+		}
+		return ""
+	}
+	if form.Action != model.AuditActionClose && form.Action != "" {
+		return "invalid_action"
+	}
+	connection, err := audits.InfoByPeerIdAndConnId(form.Id, form.ConnId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "connection_missing"
+	}
+	if err != nil {
+		return "db_lookup_failed"
+	}
+	update := &model.AuditConn{IdModel: model.IdModel{Id: connection.Id}}
+	if form.Action == model.AuditActionClose {
+		update.CloseTime = time.Now().Unix()
+	} else {
+		audit := form.ToAuditConn()
+		update.FromPeer = audit.FromPeer
+		update.FromName = audit.FromName
+		update.SessionId = audit.SessionId
+		update.Type = audit.Type
+	}
+	if err := audits.UpdateAuditConn(update); err != nil {
+		return "db_write_failed"
+	}
+	return ""
 }
 
 // AuditFile
@@ -142,28 +119,15 @@ func (a *Audit) AuditConn(c *gin.Context) {
 // @Failure 500 {object} response.Response
 // @Router /audit/file [post]
 func (a *Audit) AuditFile(c *gin.Context) {
-	// IP 级前置限流：先于 JSON 解码，畸形报文同样消耗配额
-	if !a.auditIpAllowed(c) {
-		a.silentSuccess(c)
-		return
-	}
-	aff := &request.AuditFileForm{}
-	err := c.ShouldBindBodyWith(aff, binding.JSON)
-	if err != nil {
-		// 报文异常同样按静默 200 处理（不落库、不泄露原因），保持响应形态单一；
-		// 日志 1/50 采样，防止畸形报文洪水造成日志洪泛
-		auditSampledWarn("audit file rejected: malformed body: %v", err)
-		a.silentSuccess(c)
-		return
-	}
-	if !a.verifyAuditIdentity(c, aff.Id, aff.Uuid) {
-		a.silentSuccess(c)
-		return
-	}
-	//ttt := &gin.H{}
-	//c.ShouldBindBodyWith(ttt, binding.JSON)
-	//fmt.Println(ttt)
-	af := aff.ToAuditFile()
-	service.AllService.AuditService.CreateAuditFile(af)
+	var form request.AuditFileForm
+	auditRequest(c, "audit_file", &form, func() (string, string) {
+		form.Id, form.Uuid = strings.TrimSpace(form.Id), strings.TrimSpace(form.Uuid)
+		return form.Id, form.Uuid
+	}, func() string {
+		if err := service.AllService.AuditService.CreateAuditFile(form.ToAuditFile()); err != nil {
+			return "db_write_failed"
+		}
+		return ""
+	})
 	response.Success(c, "")
 }

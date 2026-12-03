@@ -2,12 +2,15 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
-	"strings"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lejianwen/rustdesk-api/v2/config"
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
@@ -40,6 +43,8 @@ func setupSecurityTestEnv(t *testing.T, dsn string) {
 	previousDB := service.DB
 	previousAllService := service.AllService
 	previousRateLimiter := global.RateLimiter
+	previousConfig := global.Config
+	global.Config = config.Config{}
 	previousLogger := global.Logger
 	previousLocalizer := global.Localizer
 
@@ -54,7 +59,9 @@ func setupSecurityTestEnv(t *testing.T, dsn string) {
 	t.Cleanup(func() {
 		service.DB = previousDB
 		service.AllService = previousAllService
+		global.RateLimiter.Stop()
 		global.RateLimiter = previousRateLimiter
+		global.Config = previousConfig
 		global.Logger = previousLogger
 		global.Localizer = previousLocalizer
 		_ = sqlDB.Close()
@@ -319,7 +326,8 @@ func TestAuditRateLimitIsSilent(t *testing.T) {
 	service.DB.Create(&model.Peer{Id: "dev1", Uuid: "real-uuid"})
 	engine := newAuditEngine()
 
-	const limit = 120 // auditRateLimit
+	const limit = 5
+	global.Config.Telemetry.AuditPerDevice = limit
 	// 前 limit 次应全部成功写入
 	for i := 0; i < limit; i++ {
 		w := postJSON(t, engine, "/api/audit/file",
@@ -416,3 +424,82 @@ func TestAuditAcceptsKnownDevice(t *testing.T) {
 	}
 }
 
+func TestClientsSharingOneNATKeepIndependentTelemetryBudgets(t *testing.T) {
+	setupSecurityTestEnv(t, "file:telemetry_nat?mode=memory&cache=shared")
+	const devices = 64
+	global.Config.Telemetry = config.Telemetry{AuditPerIP: devices * 3, AuditPerDevice: 1, SysInfoPerIP: devices * 3, SysInfoPerDevice: 1}
+	var peers []model.Peer
+	for i := 0; i < devices; i++ {
+		peers = append(peers, model.Peer{Id: fmt.Sprintf("device-%d", i), Uuid: fmt.Sprintf("uuid-%d", i), UserId: uint(i + 1)})
+	}
+	if err := service.DB.Create(&peers).Error; err != nil {
+		t.Fatal(err)
+	}
+	engine := newAuditEngine()
+	engine.POST("/api/sysinfo", (&Peer{}).SysInfo)
+	var wg sync.WaitGroup
+	for i, device := range peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sysinfo := fmt.Sprintf(`{"id":%q,"uuid":%q,"hostname":"new-host"}`, device.Id, device.Uuid)
+			if w := postJSON(t, engine, "/api/sysinfo", sysinfo); w.Code != http.StatusOK || w.Body.String() != "SYSINFO_UPDATED" {
+				t.Errorf("NAT sysinfo %d: %d %q", i, w.Code, w.Body.String())
+			}
+			if w := postJSON(t, engine, "/api/sysinfo", sysinfo); w.Code != http.StatusBadRequest || w.Header().Get("Retry-After") != "60" {
+				t.Errorf("second sysinfo for %d did not use the device budget", i)
+			}
+			audit := fmt.Sprintf(`{"action":"new","conn_id":%d,"id":%q,"uuid":%q,"peer":["test"]}`, i+1, device.Id, device.Uuid)
+			for j := 0; j < 2; j++ {
+				if w := postJSON(t, engine, "/api/audit/conn", audit); w.Code != http.StatusOK {
+					t.Errorf("NAT audit %d: %d", i, w.Code)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	var written int64
+	if err := service.DB.Model(&model.AuditConn{}).Count(&written).Error; err != nil || written != devices {
+		t.Fatalf("audit rows for devices sharing one IP: %d, want %d (err=%v)", written, devices, err)
+	}
+	if err := service.DB.Model(&model.Peer{}).Where("hostname = ? AND user_id > 0", "new-host").Count(&written).Error; err != nil || written != devices {
+		t.Fatalf("updated devices with owner preserved: %d, err=%v", written, err)
+	}
+}
+
+func TestAuditDatabaseFailuresAreCountedWithCompatibleResponse(t *testing.T) {
+	setupSecurityTestEnv(t, "file:audit_write_failure?mode=memory&cache=shared")
+	if err := service.DB.Create(&model.Peer{Id: "test-device", Uuid: "sample-uuid"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DB.Create(&model.AuditConn{PeerId: "test-device", ConnId: 7}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		`CREATE TRIGGER reject_conn_insert BEFORE INSERT ON audit_conns BEGIN SELECT RAISE(FAIL, 'test fault'); END`,
+		`CREATE TRIGGER reject_conn_update BEFORE UPDATE ON audit_conns BEGIN SELECT RAISE(FAIL, 'test fault'); END`,
+		`CREATE TRIGGER reject_file_insert BEFORE INSERT ON audit_files BEGIN SELECT RAISE(FAIL, 'test fault'); END`,
+	} {
+		if err := service.DB.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine := newAuditEngine()
+	before := global.TelemetryDropCounts()
+	for _, req := range []struct{ path, body string }{
+		{"conn", `{"id":"test-device","uuid":"sample-uuid","action":"new","conn_id":8,"peer":["test"]}`},
+		{"conn", `{"id":"test-device","uuid":"sample-uuid","action":"close","conn_id":7}`},
+		{"file", `{"id":"test-device","uuid":"sample-uuid","peer_id":"test","info":"{}"}`},
+	} {
+		w := postJSON(t, engine, "/api/audit/"+req.path, req.body)
+		if w.Code != http.StatusOK || w.Body.String() != `{"code":0,"message":"success","data":""}` {
+			t.Fatalf("audit response changed: %d %q", w.Code, w.Body.String())
+		}
+	}
+	after := global.TelemetryDropCounts()
+	for key, failures := range map[string]uint64{"audit_conn.db_write_failed": 2, "audit_file.db_write_failed": 1} {
+		if got := after[key] - before[key]; got != failures {
+			t.Errorf("%s increased by %d, want %d", key, got, failures)
+		}
+	}
+}

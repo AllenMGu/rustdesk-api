@@ -21,8 +21,18 @@ type SecurityPolicy struct {
 	AccountFailThreshold int
 	// AccountBanDuration 账号组合被阻断的基础时长；连续触发时按 2 倍指数递增，
 	// 上限 AccountBanMaxDuration。为0时使用默认值 5m。
-	AccountBanDuration time.Duration
+	AccountBanDuration    time.Duration
+	LoginRequestsPerIP    int
+	UsernameFailThreshold int
+	AuthConcurrency       int
 }
+
+const (
+	DefaultLoginRequestsPerIP    = 120
+	DefaultUsernameFailThreshold = 20
+	DefaultAuthConcurrency       = 16
+	maxLoginStateKeys            = 16384
+)
 
 const (
 	// AccountBanDefaultThreshold 账号级失败的默认阈值
@@ -64,7 +74,7 @@ const accountStateTTL = 24 * time.Hour
 type accountState struct {
 	failures     []time.Time
 	blockedUntil time.Time
-	streak       int // 连续触发阻断的次数，用于指数递增阻断时长
+	streak       int       // 连续触发阻断的次数，用于指数递增阻断时长
 	lastActive   time.Time // 最近一次失败计数/阻断触发时间，用于 streak 过期清理
 }
 
@@ -76,8 +86,11 @@ type LoginLimiter struct {
 	captchas      map[string]CaptchaMeta
 	bannedIPs     map[string]BanRecord
 	accountStates map[string]*accountState
+	activeAuth    map[string]struct{}
+	requestRate   *RateLimiter
 	provider      CaptchaProvider
 	cleanupStop   chan struct{}
+	stopOnce      sync.Once
 }
 
 var defaultSecurityPolicy = SecurityPolicy{
@@ -103,16 +116,35 @@ func NewLoginLimiter(policy SecurityPolicy) *LoginLimiter {
 		policy.AccountBanDuration = AccountBanBaseDuration
 	}
 
+	if policy.LoginRequestsPerIP <= 0 {
+		policy.LoginRequestsPerIP = DefaultLoginRequestsPerIP
+	}
+	if policy.UsernameFailThreshold <= 0 {
+		policy.UsernameFailThreshold = DefaultUsernameFailThreshold
+	}
+	if policy.AuthConcurrency <= 0 {
+		policy.AuthConcurrency = DefaultAuthConcurrency
+	}
+
 	ll := &LoginLimiter{
 		policy:        policy,
 		attempts:      make(map[string][]time.Time),
 		captchas:      make(map[string]CaptchaMeta),
 		bannedIPs:     make(map[string]BanRecord),
 		accountStates: make(map[string]*accountState),
+		activeAuth:    make(map[string]struct{}),
+		requestRate:   NewRateLimiter(),
 		cleanupStop:   make(chan struct{}),
 	}
 	go ll.cleanupRoutine()
 	return ll
+}
+
+func (ll *LoginLimiter) Stop() {
+	ll.stopOnce.Do(func() {
+		close(ll.cleanupStop)
+		ll.requestRate.Stop()
+	})
 }
 
 // 注册验证码提供者
@@ -145,7 +177,15 @@ func (ll *LoginLimiter) RecordFailedAttempt(ip string) {
 	// 清理过期尝试
 	validAttempts := ll.pruneAttempts(ip, windowStart)
 
-	// 记录新尝试
+	if len(validAttempts) == 0 && len(ll.attempts) >= maxLoginStateKeys {
+		return
+	}
+	// Only the latest threshold-worth of timestamps can affect a decision.
+	maxAttempts := max(1, ll.policy.CaptchaThreshold, ll.policy.BanThreshold)
+	if len(validAttempts) == maxAttempts {
+		copy(validAttempts, validAttempts[1:])
+		validAttempts = validAttempts[:maxAttempts-1]
+	}
 	validAttempts = append(validAttempts, now)
 	ll.attempts[ip] = validAttempts
 
@@ -165,6 +205,9 @@ func (ll *LoginLimiter) RequireCaptcha() (error, CaptchaMeta) {
 
 	if ll.provider == nil {
 		return errors.New("no captcha provider available"), CaptchaMeta{}
+	}
+	if len(ll.captchas) >= maxLoginStateKeys {
+		return errors.New("captcha capacity reached"), CaptchaMeta{}
 	}
 
 	id, content, answer, err := ll.provider.Generate()
@@ -247,7 +290,7 @@ func (ll *LoginLimiter) CheckSecurityStatus(ip string) (banned bool, captchaRequ
 	ll.pruneAttempts(ip, time.Now().Add(-ll.policy.AttemptsWindow))
 
 	// 检查验证码要求
-	captchaRequired = len(ll.attempts[ip]) >= ll.policy.CaptchaThreshold
+	captchaRequired = ll.policy.CaptchaThreshold >= 0 && len(ll.attempts[ip]) >= ll.policy.CaptchaThreshold
 
 	return
 }
@@ -266,39 +309,105 @@ func (ll *LoginLimiter) BanUntil(ip string) time.Time {
 }
 
 func accountKey(ip, username string) string {
-	return strings.ToLower(strings.TrimSpace(ip)) + "|" + strings.ToLower(strings.TrimSpace(username))
+	return "pair:" + ip + "|" + strings.ToLower(strings.TrimSpace(username))
 }
 
-// RecordAccountFailure 记录一次 (IP, 用户名) 登录失败。
-// 在 AttemptsWindow 内失败次数达到 AccountFailThreshold 时临时阻断该组合，
-// 阻断时长按 AccountBanDuration 的 2 的幂次指数递增（封顶 AccountBanMaxDuration），
-// 登录成功（ClearAccountFailures）后计数与退避一并重置。
+func usernameKey(username string) string {
+	return "user:" + strings.ToLower(strings.TrimSpace(username))
+}
+
+// AllowLoginRequest applies one budget to password login requests from the same IP,
+// including malformed requests and requests sent via different login routes.
+func (ll *LoginLimiter) AllowLoginRequest(ip string) bool {
+	return ll.requestRate.Allow(ip, ll.policy.LoginRequestsPerIP, time.Minute)
+}
+
+// BeginAuthentication limits in-flight credential checks across both login
+// routes. At most one request per normalized username can check credentials at
+// once, so concurrent requests cannot run ahead of that username's failure budget.
+func (ll *LoginLimiter) BeginAuthentication(ip, username string) (func(), time.Time) {
+	ll.mu.Lock()
+	defer ll.mu.Unlock()
+
+	now := time.Now()
+	account := usernameKey(username)
+	keys := [...]string{account, accountKey(ip, username)}
+	var blockedUntil time.Time
+	for _, key := range keys {
+		if state := ll.accountStates[key]; state != nil && state.blockedUntil.After(blockedUntil) {
+			blockedUntil = state.blockedUntil
+		}
+	}
+	if now.Before(blockedUntil) {
+		return nil, blockedUntil
+	}
+	_, busy := ll.activeAuth[account]
+	if busy || len(ll.activeAuth) >= ll.policy.AuthConcurrency {
+		return nil, now.Add(time.Second)
+	}
+	for _, key := range keys {
+		if ll.accountStates[key] == nil && len(ll.accountStates) >= maxLoginStateKeys {
+			return nil, now.Add(time.Minute)
+		}
+	}
+	ll.activeAuth[account] = struct{}{}
+	return func() {
+		ll.mu.Lock()
+		delete(ll.activeAuth, account)
+		ll.mu.Unlock()
+	}, time.Time{}
+}
+
+func (ll *LoginLimiter) RecordAuthenticationFailure(ip, username string) {
+	ll.RecordFailedAttempt(ip)
+	ll.mu.Lock()
+	defer ll.mu.Unlock()
+	now := time.Now()
+	ll.recordAccountFailure(usernameKey(username), ll.policy.UsernameFailThreshold, now)
+	ll.recordAccountFailure(accountKey(ip, username), ll.policy.AccountFailThreshold, now)
+}
+
+// RecordAccountFailure records a failure for the IP and username pair.
 func (ll *LoginLimiter) RecordAccountFailure(ip, username string) {
-	if ll.accountDisabled() || ip == "" || username == "" {
+	if ip == "" || username == "" {
 		return
 	}
 	ll.mu.Lock()
 	defer ll.mu.Unlock()
+	ll.recordAccountFailure(accountKey(ip, username), ll.policy.AccountFailThreshold, time.Now())
+}
 
-	key := accountKey(ip, username)
-	st := ll.accountState(key)
-	now := time.Now()
-	// 阻断期间不重复计数，也不延长阻断
+func (ll *LoginLimiter) recordAccountFailure(key string, threshold int, now time.Time) {
+	if threshold <= 0 || len(key) > 1024 {
+		return
+	}
+	st := ll.accountStates[key]
+	if st == nil {
+		if len(ll.accountStates) >= maxLoginStateKeys {
+			return
+		}
+		st = &accountState{}
+		ll.accountStates[key] = st
+	}
 	if now.Before(st.blockedUntil) {
 		return
 	}
-
-	cutoff := now.Add(-ll.policy.AttemptsWindow)
-	st.failures = filterAfter(st.failures, cutoff)
-	st.failures = append(st.failures, now)
+	st.failures = append(filterAfter(st.failures, now.Add(-ll.policy.AttemptsWindow)), now)
 	st.lastActive = now
-
-	if len(st.failures) >= ll.policy.AccountFailThreshold {
+	if len(st.failures) >= threshold {
 		st.blockedUntil = now.Add(ll.accountBanDurationFor(st.streak))
 		st.streak++
-		// 阻断后重新计数；streak 保留，使连续滥用逐级升级
 		st.failures = nil
 	}
+}
+
+// ClearAuthenticationFailures resets the successful user's failure budgets.
+func (ll *LoginLimiter) ClearAuthenticationFailures(ip, username string) {
+	ll.RemoveAttempts(ip)
+	ll.mu.Lock()
+	defer ll.mu.Unlock()
+	delete(ll.accountStates, usernameKey(username))
+	delete(ll.accountStates, accountKey(ip, username))
 }
 
 // CheckAccountBlock 返回 (IP, 用户名) 组合当前是否被临时阻断及阻断截止时间。
@@ -345,18 +454,8 @@ func (ll *LoginLimiter) accountBanDurationFor(streak int) time.Duration {
 	return dur
 }
 
-// accountState 返回组合对应的状态（不存在则创建）；调用方必须持有 ll.mu
-func (ll *LoginLimiter) accountState(key string) *accountState {
-	st, ok := ll.accountStates[key]
-	if !ok {
-		st = &accountState{}
-		ll.accountStates[key] = st
-	}
-	return st
-}
-
 func filterAfter(times []time.Time, cutoff time.Time) []time.Time {
-	valid := make([]time.Time, 0, len(times))
+	valid := times[:0]
 	for _, t := range times {
 		if t.After(cutoff) {
 			valid = append(valid, t)
@@ -394,6 +493,9 @@ func (ll *LoginLimiter) isBanned(ip string) (bool, BanRecord) {
 }
 
 func (ll *LoginLimiter) banIP(ip, reason string) {
+	if len(ll.bannedIPs) >= maxLoginStateKeys {
+		return
+	}
 	ll.bannedIPs[ip] = BanRecord{
 		ExpiresAt: time.Now().Add(ll.policy.BanDuration),
 		Reason:    reason,
@@ -403,12 +505,7 @@ func (ll *LoginLimiter) banIP(ip, reason string) {
 }
 
 func (ll *LoginLimiter) pruneAttempts(ip string, cutoff time.Time) []time.Time {
-	var valid []time.Time
-	for _, t := range ll.attempts[ip] {
-		if t.After(cutoff) {
-			valid = append(valid, t)
-		}
-	}
+	valid := filterAfter(ll.attempts[ip], cutoff)
 	if len(valid) == 0 {
 		delete(ll.attempts, ip)
 	} else {

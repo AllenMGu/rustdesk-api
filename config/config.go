@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
-	"github.com/spf13/viper"
 	"strings"
 	"time"
+
+	"github.com/lejianwen/rustdesk-api/v2/utils"
+	"github.com/spf13/viper"
 )
 
 const (
@@ -25,9 +27,12 @@ type App struct {
 	BanThreshold     int           `mapstructure:"ban-threshold"`
 	// AccountFailThreshold 同一 (IP, 用户名) 在限流窗口内登录失败达到该次数后临时阻断。
 	// 小于0表示禁用，0(缺省)使用默认值 10
-	AccountFailThreshold int           `mapstructure:"account-fail-threshold"`
+	AccountFailThreshold int `mapstructure:"account-fail-threshold"`
 	// AccountBanDuration 账号级阻断的基础时长，连续触发时指数递增（上限60分钟）。为0使用默认值5m
-	AccountBanDuration time.Duration `mapstructure:"account-ban-duration"`
+	AccountBanDuration    time.Duration `mapstructure:"account-ban-duration"`
+	LoginRequestsPerIP    int           `mapstructure:"login-requests-per-ip"`
+	UsernameFailThreshold int           `mapstructure:"username-fail-threshold"`
+	AuthConcurrency       int           `mapstructure:"auth-concurrency"`
 }
 type Admin struct {
 	Title           string `mapstructure:"title"`
@@ -52,6 +57,7 @@ type Config struct {
 	Rustdesk   Rustdesk
 	Proxy      Proxy
 	Ldap       Ldap
+	Telemetry  Telemetry
 }
 
 func (a *Admin) Init() {
@@ -72,6 +78,14 @@ func Init(rowVal *Config, path string) *viper.Viper {
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
 	v.SetEnvPrefix("RUSTDESK_API")
+	v.SetDefault("telemetry.sysinfo-per-ip", DefaultSysInfoPerIP)
+	v.SetDefault("telemetry.sysinfo-registration-per-ip", DefaultSysInfoRegistrationPerIP)
+	v.SetDefault("telemetry.sysinfo-per-device", DefaultSysInfoPerDevice)
+	v.SetDefault("telemetry.audit-per-ip", DefaultAuditPerIP)
+	v.SetDefault("telemetry.audit-per-device", DefaultAuditPerDevice)
+	v.SetDefault("app.login-requests-per-ip", utils.DefaultLoginRequestsPerIP)
+	v.SetDefault("app.username-fail-threshold", utils.DefaultUsernameFailThreshold)
+	v.SetDefault("app.auth-concurrency", utils.DefaultAuthConcurrency)
 	v.SetConfigFile(path)
 	v.SetConfigType("yaml")
 	err := v.ReadInConfig()

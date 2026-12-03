@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -52,4 +54,43 @@ func TestRateLimiterUnlimited(t *testing.T) {
 			t.Fatal("limit 0 means unlimited")
 		}
 	}
+}
+
+func TestRateLimiterCapacityUnderKeyChurn(t *testing.T) {
+	rl := NewRateLimiter()
+	t.Cleanup(rl.Stop)
+	if !rl.Allow("established", 2, time.Minute) {
+		t.Fatal("established key denied")
+	}
+	var accepted int
+	for i := 0; i < rateShardCount*rateKeysPerShard*2; i++ {
+		if rl.Allow(strconv.Itoa(i), 50000, time.Minute) {
+			accepted++
+		}
+	}
+	if accepted == 0 || accepted >= rateShardCount*rateKeysPerShard {
+		t.Fatalf("invalid number of retained keys: %d", accepted)
+	}
+	if !rl.Allow("established", 2, time.Minute) || rl.Allow("established", 2, time.Minute) {
+		t.Fatal("key churn interfered with the established budget")
+	}
+	rl.cleanup(time.Now().Add(time.Minute))
+	for i := range rl.shards {
+		if len(rl.shards[i].windows) != 0 {
+			t.Fatal("expired windows were retained")
+		}
+	}
+}
+
+func BenchmarkRateLimiterParallel(b *testing.B) {
+	rl := NewRateLimiter()
+	defer rl.Stop()
+	var next atomic.Uint64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		key := "device-" + strconv.FormatUint(next.Add(1), 10)
+		for pb.Next() {
+			rl.Allow(key, 1_000_000_000, time.Minute)
+		}
+	})
 }

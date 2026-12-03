@@ -1,65 +1,84 @@
 package utils
 
 import (
+	"hash/maphash"
 	"sync"
 	"time"
 )
 
-// RateLimiter 基于滑动窗口的按 key 计数限流器。
-// 用于约束匿名遥测端点（/api/sysinfo、/api/audit/* 等）的写入频率，
-// 防止未认证的来源持续伪造记录造成存储型 DoS。
-type RateLimiter struct {
-	mu   sync.Mutex
-	hits map[string][]time.Time
-	stop chan struct{}
+const rateShardCount = 64
+const rateKeysPerShard = 512
+
+type rateWindow struct {
+	until time.Time
+	hits  int
 }
 
-// NewRateLimiter 创建限流器并启动后台清理任务
+type rateShard struct {
+	mu      sync.Mutex
+	windows map[string]rateWindow
+}
+
+// RateLimiter keeps one counter per active key. New keys are refused when a
+// shard is full so existing keys keep their budgets during high-cardinality traffic.
+type RateLimiter struct {
+	seed     maphash.Seed
+	shards   [rateShardCount]rateShard
+	stop     chan struct{}
+	stopOnce sync.Once
+}
+
 func NewRateLimiter() *RateLimiter {
-	rl := &RateLimiter{
-		hits: make(map[string][]time.Time),
-		stop: make(chan struct{}),
+	rl := &RateLimiter{seed: maphash.MakeSeed(), stop: make(chan struct{})}
+	for i := range rl.shards {
+		rl.shards[i].windows = make(map[string]rateWindow)
 	}
 	go rl.cleanupRoutine()
 	return rl
 }
 
-// Allow 记录 key 的一次访问，并在 window 内不超过 limit 次时返回 true。
-// limit <= 0 表示不限制。
+// Allow records a request in a fixed window beginning with the first request.
+// A nonpositive limit or window disables this particular budget.
 func (rl *RateLimiter) Allow(key string, limit int, window time.Duration) bool {
 	if rl == nil || limit <= 0 || window <= 0 {
 		return true
 	}
-	now := time.Now()
-	cutoff := now.Add(-window)
-
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	valid := filterAfter(rl.hits[key], cutoff)
-	if len(valid) >= limit {
-		rl.hits[key] = valid
+	if len(key) > 1024 {
 		return false
 	}
-	rl.hits[key] = append(valid, now)
+	shard := &rl.shards[maphash.String(rl.seed, key)%rateShardCount]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	now := time.Now()
+	entry, exists := shard.windows[key]
+	if !exists && len(shard.windows) >= rateKeysPerShard {
+		return false
+	}
+	if !now.Before(entry.until) {
+		entry = rateWindow{until: now.Add(window)}
+	}
+	if entry.hits >= limit {
+		return false
+	}
+	entry.hits++
+	shard.windows[key] = entry
 	return true
 }
 
-// Stop 停止后台清理任务
 func (rl *RateLimiter) Stop() {
 	if rl != nil {
-		close(rl.stop)
+		rl.stopOnce.Do(func() { close(rl.stop) })
 	}
 }
 
 func (rl *RateLimiter) cleanupRoutine() {
-	ticker := time.NewTicker(1 * time.Minute)
+	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-
 	for {
 		select {
-		case <-ticker.C:
-			rl.cleanup(time.Now())
+		case now := <-ticker.C:
+			rl.cleanup(now)
 		case <-rl.stop:
 			return
 		}
@@ -67,17 +86,14 @@ func (rl *RateLimiter) cleanupRoutine() {
 }
 
 func (rl *RateLimiter) cleanup(now time.Time) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	// 清理超过 10 分钟窗口的历史计数，避免 map 无界增长
-	cutoff := now.Add(-10 * time.Minute)
-	for key, times := range rl.hits {
-		valid := filterAfter(times, cutoff)
-		if len(valid) == 0 {
-			delete(rl.hits, key)
-		} else {
-			rl.hits[key] = valid
+	for i := range rl.shards {
+		shard := &rl.shards[i]
+		shard.mu.Lock()
+		for key, entry := range shard.windows {
+			if !now.Before(entry.until) {
+				delete(shard.windows, key)
+			}
 		}
+		shard.mu.Unlock()
 	}
 }
