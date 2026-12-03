@@ -36,13 +36,13 @@ func setupSecurityTestEnv(t *testing.T, dsn string) {
 		t.Fatalf("db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.Peer{}, &model.LoginLog{}, &model.AuditConn{}, &model.AuditFile{}); err != nil {
+	if err := db.AutoMigrate(&model.Peer{}, &model.User{}, &model.UserToken{}, &model.LoginLog{}, &model.AuditConn{}, &model.AuditFile{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
 
 	previousDB := service.DB
 	previousAllService := service.AllService
-	previousRateLimiter := global.RateLimiter
+	previousRateLimiter, previousDeviceLimiter := global.RateLimiter, global.DeviceRateLimiter
 	previousConfig := global.Config
 	global.Config = config.Config{}
 	previousLogger := global.Logger
@@ -51,6 +51,7 @@ func setupSecurityTestEnv(t *testing.T, dsn string) {
 	service.DB = db
 	service.AllService = &service.Service{}
 	global.RateLimiter = utils.NewRateLimiter()
+	global.DeviceRateLimiter = utils.NewRateLimiter()
 	global.Logger = logrus.New()
 	global.Localizer = func(lang string) *i18n.Localizer {
 		return i18n.NewLocalizer(i18n.NewBundle(language.English), "en")
@@ -60,7 +61,8 @@ func setupSecurityTestEnv(t *testing.T, dsn string) {
 		service.DB = previousDB
 		service.AllService = previousAllService
 		global.RateLimiter.Stop()
-		global.RateLimiter = previousRateLimiter
+		global.DeviceRateLimiter.Stop()
+		global.RateLimiter, global.DeviceRateLimiter = previousRateLimiter, previousDeviceLimiter
 		global.Config = previousConfig
 		global.Logger = previousLogger
 		global.Localizer = previousLocalizer

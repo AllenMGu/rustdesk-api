@@ -535,3 +535,38 @@ func TestLoginAdmissionBudgetsAcrossAccountsAndIPs(t *testing.T) {
 		t.Fatal("distributed login failures did not block the username")
 	}
 }
+
+func TestLoginCapacityReservesRoomForEstablishedUsersAndReclaimsExpiredState(t *testing.T) {
+	limiter := NewLoginLimiter(SecurityPolicy{CaptchaThreshold: -1})
+	t.Cleanup(limiter.Stop)
+	limiter.ClearAuthenticationFailures("192.0.2.34", "known-admin")
+	limiter.ClearAuthenticationFailures("192.0.2.34", "known-user")
+	limiter.mu.Lock()
+	for i := 0; i < maxLoginStateKeys-reservedLoginStateKeys; i++ {
+		limiter.accountStates[fmt.Sprintf("occupied-%d", i)] = &accountState{lastActive: time.Now(), failures: []time.Time{time.Now()}}
+	}
+	limiter.mu.Unlock()
+	if finish, _ := limiter.BeginAuthentication("192.0.2.34", "new-user"); finish != nil || limiter.StateCapacityRejected() != 1 {
+		t.Fatal("new user should report exhausted general capacity")
+	}
+	for _, user := range []string{"known-admin", "known-user"} {
+		finish, _ := limiter.BeginAuthentication("192.0.2.35", user)
+		if finish == nil {
+			t.Fatalf("established user %s denied reserved capacity", user)
+		}
+		limiter.ClearAuthenticationFailures("192.0.2.35", user)
+		finish()
+	}
+	limiter.mu.Lock()
+	for _, state := range limiter.accountStates {
+		state.lastActive = time.Now().Add(-time.Hour)
+		state.failures = []time.Time{state.lastActive}
+	}
+	limiter.nextAccountSweep = time.Time{}
+	limiter.mu.Unlock()
+	finish, _ := limiter.BeginAuthentication("192.0.2.34", "new-user")
+	if finish == nil {
+		t.Fatal("expired state should be reclaimed during admission")
+	}
+	finish()
+}

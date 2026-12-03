@@ -2,8 +2,10 @@ package jwt
 
 import (
 	"fmt"
-	"github.com/golang-jwt/jwt/v5"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 type Jwt struct {
@@ -28,10 +30,15 @@ func (s *Jwt) GenerateToken(userId uint) string {
 		fmt.Println("jwt key is nil")
 		return ""
 	}
+	sessionID, err := uuid.NewRandom()
+	if err != nil {
+		return ""
+	}
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256,
 		UserClaims{
 			UserId: userId,
 			RegisteredClaims: jwt.RegisteredClaims{
+				ID:        sessionID.String(),
 				ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.TokenExpireDuration)),
 			},
 		})

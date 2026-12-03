@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"hash/maphash"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -93,4 +94,31 @@ func BenchmarkRateLimiterParallel(b *testing.B) {
 			rl.Allow(key, 1_000_000_000, time.Minute)
 		}
 	})
+}
+
+func TestRateLimiterReclaimsCapacityDuringAdmission(t *testing.T) {
+	rl := NewRateLimiter()
+	t.Cleanup(rl.Stop)
+	key := "legitimate-new-source"
+	shard := &rl.shards[maphash.String(rl.seed, key)%rateShardCount]
+	shard.mu.Lock()
+	until := time.Now().Add(time.Minute)
+	for i := 0; i < rateKeysPerShard; i++ {
+		shard.windows[strconv.Itoa(i)] = rateWindow{hits: 1, until: until}
+	}
+	shard.nextExpiry = until
+	shard.mu.Unlock()
+	if rl.Allow(key, 1, time.Minute) || rl.CapacityRejected() != 1 {
+		t.Fatal("full shard should record a capacity denial")
+	}
+	shard.mu.Lock()
+	shard.nextExpiry = time.Now().Add(-time.Second)
+	shard.windows["0"] = rateWindow{hits: 1, until: shard.nextExpiry}
+	shard.mu.Unlock()
+	if !rl.Allow(key, 1, time.Minute) {
+		t.Fatal("new source should use a slot as soon as it expires")
+	}
+	if rl.Allow(key, 1, time.Minute) || rl.CapacityRejected() != 1 {
+		t.Fatal("per-key throttling must not increment the capacity counter")
+	}
 }

@@ -14,9 +14,9 @@ const (
 	// PeerIdLimit peer id 长度上限。客户端 id 是 10 位数字；
 	// 超限视为异常数据，直接拒绝（不能截断：截断会改变查询键，
 	// 导致同一设备重复建 peer 或身份校验失配）
-	PeerIdLimit = 128
+	PeerIdLimit = model.PeerIDMaxRunes
 	// PeerUuidLimit peer uuid 长度上限。客户端 uuid 是 22 位 Base64（encode64(get_uuid())）
-	PeerUuidLimit  = 256
+	PeerUuidLimit  = model.PeerUUIDMaxRunes
 	peerVerLimit   = 64
 	peerFieldLimit = 1024
 )

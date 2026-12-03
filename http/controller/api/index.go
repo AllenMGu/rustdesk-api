@@ -98,7 +98,7 @@ func (i *Index) Heartbeat(c *gin.Context) {
 		return
 	}
 	// 按设备 ID 限流：合法心跳约 15s 一次，10 次/分足够且不影响 NAT 共享 IP
-	if !global.RateLimiter.Allow("heartbeat:"+id, heartbeatRateLimitPerDevice, time.Minute) {
+	if !global.DeviceRateLimiter.Allow("heartbeat:"+id, heartbeatRateLimitPerDevice, time.Minute) {
 		c.JSON(http.StatusOK, gin.H{})
 		return
 	}

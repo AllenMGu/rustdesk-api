@@ -43,7 +43,8 @@ func setDeviceOwner(tx *gorm.DB, deviceID, uuid string, oldOwner, newOwner uint)
 		return false, nil
 	}
 	result := matchDeviceIdentity(tx.Model(&model.Peer{}), deviceID, uuid).
-		Where("row_id = ? AND user_id = ?", peers[0].RowId, oldOwner).Update("user_id", newOwner)
+		Where("row_id = ? AND user_id = ?", peers[0].RowId, oldOwner).
+		Updates(map[string]any{"user_id": newOwner, "initial_claim_closed": true})
 	return result.RowsAffected == 1, result.Error
 }
 
@@ -55,32 +56,20 @@ func matchDeviceIdentity(tx *gorm.DB, id, uuid string) *gorm.DB {
 	return tx.Where("id = ? AND uuid = ?", id, uuid)
 }
 
-// TransferDeviceOwner changes an existing binding only when the expected
-// owner and device identity still match. Only a current administrator can transfer it.
-func (ps *PeerService) TransferDeviceOwner(actor *model.User, deviceID, uuid string, oldOwner, newOwner uint) (bool, error) {
-	if actor == nil || actor.IsAdmin == nil || !*actor.IsAdmin {
-		return false, nil
-	}
-	if newOwner != 0 {
-		var user model.User
-		if err := DB.First(&user, newOwner).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return false, nil
-			}
-			return false, err
-		}
-	}
-	return setDeviceOwner(DB, deviceID, uuid, oldOwner, newOwner)
+// LookupDevice rejects ambiguous IDs in legacy databases that lack the unique index.
+var errAmbiguousDeviceID = errors.New("ambiguous device ID")
+
+func (ps *PeerService) LookupDevice(id string) (*model.Peer, error) {
+	return lookupDevice(DB, id)
 }
 
-// LookupDevice rejects ambiguous IDs in legacy databases that lack the unique index.
-func (ps *PeerService) LookupDevice(id string) (*model.Peer, error) {
+func lookupDevice(tx *gorm.DB, id string) (*model.Peer, error) {
 	var peers []model.Peer
-	if err := DB.Where("id = ?", id).Limit(2).Find(&peers).Error; err != nil {
+	if err := tx.Where("id = ?", id).Limit(2).Find(&peers).Error; err != nil {
 		return nil, err
 	}
 	if len(peers) > 1 {
-		return nil, errors.New("ambiguous device ID")
+		return nil, errAmbiguousDeviceID
 	}
 	if len(peers) == 0 {
 		return nil, nil
@@ -184,7 +173,7 @@ func (ps *PeerService) Create(u *model.Peer) error {
 // UpdateSystemInfo writes telemetry fields without changing device identity or ownership.
 func (ps *PeerService) UpdateSystemInfo(peer *model.Peer) error {
 	return matchDeviceIdentity(DB.Model(peer), peer.Id, peer.Uuid).
-		Omit("Id", "Uuid", "UserId", "User", "GroupId", "Alias", "LastOnlineTime", "LastOnlineIp").Updates(peer).Error
+		Omit("Id", "Uuid", "UserId", "User", "GroupId", "Alias", "LastOnlineTime", "LastOnlineIp", "InitialClaimClosed").Updates(peer).Error
 }
 
 // Delete 删除, 同时也应该删除token

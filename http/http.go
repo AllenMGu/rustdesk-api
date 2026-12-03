@@ -51,7 +51,7 @@ func newAPIEngine() *gin.Engine {
 	// 全局中间件必须挂在任何路由注册之前：gin 的 g.Use() 只对之后注册的
 	// 路由生效。Cors() 放在这里保证管理端、API 端、WebClient 端点的跨域
 	// 策略完全一致（此前挂在 ApiInit 内、admin 路由注册之后，admin 端点不受约束）。
-	g.Use(middleware.Cors(), middleware.Logger(), middleware.Limiter(), gin.Recovery())
+	g.Use(middleware.Cors(), middleware.Logger(), gin.Recovery())
 	router.WebInit(g)
 	router.Init(g)
 	router.ApiInit(g)

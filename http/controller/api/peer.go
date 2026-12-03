@@ -63,7 +63,7 @@ func (p *Peer) SysInfo(c *gin.Context) {
 			sysInfoThrottled(c, "registration_limit")
 			return
 		}
-	} else if !global.RateLimiter.Allow("sysinfo-device:"+peer.Id, limits.SysInfoPerDevice, time.Minute) {
+	} else if !global.DeviceRateLimiter.Allow("sysinfo-device:"+peer.Id, limits.SysInfoPerDevice, time.Minute) {
 		sysInfoThrottled(c, "device_limit")
 		return
 	}
@@ -84,6 +84,13 @@ func (p *Peer) SysInfo(c *gin.Context) {
 		global.RecordTelemetryDrop("sysinfo", "db_write_failed")
 		response.Error(c, response.TranslateMsg(c, "OperationFailed"))
 		return
+	}
+	if peer == nil || (peer.UserId == 0 && !peer.InitialClaimClosed) {
+		if err := peers.FinalizeInitialDeviceClaim(form.Id, form.Uuid); err != nil {
+			global.RecordTelemetryDrop("sysinfo", "pending_claim_failed")
+			response.Error(c, response.TranslateMsg(c, "OperationFailed"))
+			return
+		}
 	}
 	//SYSINFO_UPDATED 上传成功
 	//ID_NOT_FOUND 下次心跳会上传

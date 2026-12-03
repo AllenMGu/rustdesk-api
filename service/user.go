@@ -132,23 +132,29 @@ func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserTo
 	ut := &model.UserToken{
 		UserId:     u.Id,
 		Token:      token,
-		DeviceUuid: llog.Uuid,
-		DeviceId:   llog.DeviceId,
+		DeviceUuid: strings.TrimSpace(llog.Uuid),
+		DeviceId:   strings.TrimSpace(llog.DeviceId),
 		ExpiredAt:  us.UserTokenExpireTimestamp(),
 	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := claimDeviceOnLogin(tx, ut); err != nil {
+			return err
+		}
 		if err := tx.Create(ut).Error; err != nil {
 			return err
 		}
 		llog.UserTokenId = ut.Id
-		if err := tx.Create(llog).Error; err != nil {
-			return err
-		}
-		_, err := setDeviceOwner(tx, llog.DeviceId, llog.Uuid, 0, u.Id)
-		return err
+		return tx.Create(llog).Error
 	})
 	if err != nil {
 		return nil, err
+	}
+	if ut.PendingClaimUntil > 0 {
+		// Run after commit so simultaneous registration and login cannot both
+		// miss each other's committed write. Sysinfo can retry on a transient error.
+		if err := AllService.PeerService.FinalizeInitialDeviceClaim(ut.DeviceId, ut.DeviceUuid); err != nil {
+			Logger.WithError(err).Warn("initial device claim could not be completed after login")
+		}
 	}
 	return ut, nil
 }
@@ -234,23 +240,9 @@ func (us *UserService) GetUuidByToken(u *model.User, token string) string {
 	return ut.DeviceUuid
 }
 
-// Logout revokes the session and releases only its matching device binding.
+// Logout revokes the matched session. Device ownership outlives sessions.
 func (us *UserService) Logout(u *model.User, token string) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var session model.UserToken
-		if err := tx.Where("user_id = ? AND token = ?", u.Id, token).First(&session).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-		result := tx.Delete(&session)
-		if result.Error != nil || result.RowsAffected == 0 {
-			return result.Error
-		}
-		_, err := setDeviceOwner(tx, session.DeviceId, session.DeviceUuid, u.Id, 0)
-		return err
-	})
+	return DB.Where("user_id = ? AND token = ?", u.Id, token).Delete(&model.UserToken{}).Error
 }
 
 // Delete 删除用户和oauth信息
@@ -531,7 +523,7 @@ func (us *UserService) UserTokenExpireTimestamp() int64 {
 	exp := Config.App.TokenExpire
 	if exp == 0 {
 		//默认七天
-		exp = 604800
+		exp = 7 * 24 * time.Hour
 	}
 	return time.Now().Add(exp).Unix()
 }

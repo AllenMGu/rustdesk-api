@@ -161,10 +161,14 @@ func (ct *Login) Captcha(c *gin.Context) {
 // @Failure 500 {object} response.Response
 // @Router /admin/logout [post]
 func (ct *Login) Logout(c *gin.Context) {
-	u := service.AllService.UserService.CurUser(c)
-	token, ok := c.Get("token")
-	if ok {
-		service.AllService.UserService.Logout(u, token.(string))
+	if token := c.GetHeader("api-token"); token != "" {
+		users := service.AllService.UserService
+		if user, _ := users.InfoByAccessToken(token); user.Id != 0 {
+			if err := users.Logout(user, token); err != nil {
+				response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed"))
+				return
+			}
+		}
 	}
 	response.Success(c, nil)
 }

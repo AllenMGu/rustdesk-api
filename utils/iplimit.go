@@ -3,6 +3,7 @@ package utils
 import (
 	"hash/maphash"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,17 +16,19 @@ type rateWindow struct {
 }
 
 type rateShard struct {
-	mu      sync.Mutex
-	windows map[string]rateWindow
+	mu         sync.Mutex
+	windows    map[string]rateWindow
+	nextExpiry time.Time
 }
 
 // RateLimiter keeps one counter per active key. New keys are refused when a
 // shard is full so existing keys keep their budgets during high-cardinality traffic.
 type RateLimiter struct {
-	seed     maphash.Seed
-	shards   [rateShardCount]rateShard
-	stop     chan struct{}
-	stopOnce sync.Once
+	seed             maphash.Seed
+	shards           [rateShardCount]rateShard
+	stop             chan struct{}
+	stopOnce         sync.Once
+	capacityRejected atomic.Uint64
 }
 
 func NewRateLimiter() *RateLimiter {
@@ -53,7 +56,13 @@ func (rl *RateLimiter) Allow(key string, limit int, window time.Duration) bool {
 	now := time.Now()
 	entry, exists := shard.windows[key]
 	if !exists && len(shard.windows) >= rateKeysPerShard {
-		return false
+		if !now.Before(shard.nextExpiry) {
+			shard.expire(now)
+		}
+		if len(shard.windows) >= rateKeysPerShard {
+			rl.capacityRejected.Add(1)
+			return false
+		}
 	}
 	if !now.Before(entry.until) {
 		entry = rateWindow{until: now.Add(window)}
@@ -63,7 +72,17 @@ func (rl *RateLimiter) Allow(key string, limit int, window time.Duration) bool {
 	}
 	entry.hits++
 	shard.windows[key] = entry
+	if shard.nextExpiry.IsZero() || entry.until.Before(shard.nextExpiry) {
+		shard.nextExpiry = entry.until
+	}
 	return true
+}
+
+func (rl *RateLimiter) CapacityRejected() uint64 {
+	if rl == nil {
+		return 0
+	}
+	return rl.capacityRejected.Load()
 }
 
 func (rl *RateLimiter) Stop() {
@@ -73,7 +92,7 @@ func (rl *RateLimiter) Stop() {
 }
 
 func (rl *RateLimiter) cleanupRoutine() {
-	ticker := time.NewTicker(time.Minute)
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -89,11 +108,20 @@ func (rl *RateLimiter) cleanup(now time.Time) {
 	for i := range rl.shards {
 		shard := &rl.shards[i]
 		shard.mu.Lock()
-		for key, entry := range shard.windows {
-			if !now.Before(entry.until) {
-				delete(shard.windows, key)
-			}
-		}
+		shard.expire(now)
 		shard.mu.Unlock()
+	}
+}
+
+// expire is called with the shard locked. Tracking the first expiry avoids
+// rescanning a full shard for every rejected request.
+func (shard *rateShard) expire(now time.Time) {
+	shard.nextExpiry = time.Time{}
+	for key, entry := range shard.windows {
+		if !now.Before(entry.until) {
+			delete(shard.windows, key)
+		} else if shard.nextExpiry.IsZero() || entry.until.Before(shard.nextExpiry) {
+			shard.nextExpiry = entry.until
+		}
 	}
 }

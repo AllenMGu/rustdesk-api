@@ -29,5 +29,9 @@ func TelemetryDropCounts() map[string]uint64 {
 		counts[key.(string)] = counter.(*atomic.Uint64).Load()
 		return true
 	})
+	counts["limiter.telemetry_ip.capacity"] = RateLimiter.CapacityRejected()
+	counts["limiter.telemetry_device.capacity"] = DeviceRateLimiter.CapacityRejected()
+	counts["limiter.login_ip.capacity"] = LoginLimiter.RequestCapacityRejected()
+	counts["limiter.login_state.capacity"] = LoginLimiter.StateCapacityRejected()
 	return counts
 }

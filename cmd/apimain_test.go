@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lejianwen/rustdesk-api/v2/config"
 	"github.com/lejianwen/rustdesk-api/v2/global"
@@ -45,7 +46,7 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 	sqlDB.SetMaxOpenConns(1)
 
 	prevDB, prevConfig, prevLogger, prevLocalizer := global.DB, global.Config, global.Logger, global.Localizer
-	prevServiceDB, prevAllService := service.DB, service.AllService
+	prevServiceDB, prevAllService, prevServiceLogger := service.DB, service.AllService, service.Logger
 	global.DB = db
 	service.DB = db
 	global.Config = config.Config{Gorm: config.Gorm{Type: dbType}}
@@ -58,14 +59,14 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 			t.Log(migrationErrors.String())
 		}
 	})
-	global.Logger = lg
+	global.Logger, service.Logger = lg, lg
 	global.Localizer = func(lang string) *i18n.Localizer {
 		return i18n.NewLocalizer(i18n.NewBundle(language.English), "en")
 	}
 	service.AllService = &service.Service{}
 	t.Cleanup(func() {
 		global.DB, global.Config, global.Logger, global.Localizer = prevDB, prevConfig, prevLogger, prevLocalizer
-		service.DB, service.AllService = prevServiceDB, prevAllService
+		service.DB, service.AllService, service.Logger = prevServiceDB, prevAllService, prevServiceLogger
 		_ = sqlDB.Close()
 	})
 	return db
@@ -321,6 +322,50 @@ func TestMigrationAcrossDatabases(t *testing.T) {
 			}
 			DatabaseAutoUpdate()
 			checkVersion(DatabaseVersion)
+
+			// Simulate the v267 schema, then exercise the newly migrated ownership data.
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 267).Error)
+			must(db.Migrator().DropTable(&model.PeerOwnershipAudit{}))
+			must(db.Migrator().DropIndex(&model.UserToken{}, "idx_user_tokens_pending_device"))
+			must(db.Exec("ALTER TABLE user_tokens DROP COLUMN pending_claim_until").Error)
+			must(db.Exec("ALTER TABLE peers DROP COLUMN initial_claim_closed").Error)
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			if !db.Migrator().HasIndex(&model.UserToken{}, "idx_user_tokens_pending_device") {
+				t.Fatal("pending claim index was not migrated")
+			}
+
+			var operator model.User
+			must(db.Where("username = ?", "admin").First(&operator).Error)
+			peer := model.Peer{Id: "pending-device", Uuid: "SampleUUID"}
+			must(db.Create(&peer).Error)
+			session := model.UserToken{UserId: operator.Id, Token: "matrix-session", DeviceId: peer.Id,
+				DeviceUuid: "sampleuuid", ExpiredAt: time.Now().Add(time.Hour).Unix(), PendingClaimUntil: time.Now().Add(time.Minute).Unix()}
+			must(db.Create(&session).Error)
+			peers := &service.PeerService{}
+			must(peers.FinalizeInitialDeviceClaim(peer.Id, peer.Uuid))
+			if stored := peers.FindById(peer.Id); stored.UserId != 0 {
+				t.Fatal("a pending UUID with different case was incorrectly accepted")
+			}
+			must(db.Model(&session).Update("device_uuid", peer.Uuid).Error)
+			must(peers.FinalizeInitialDeviceClaim(peer.Id, peer.Uuid))
+			if stored := peers.FindById(peer.Id); stored.UserId != operator.Id || !stored.InitialClaimClosed {
+				t.Fatal("the live session did not claim the registered device")
+			}
+			must(db.First(&session).Error)
+			if session.PendingClaimUntil != 0 {
+				t.Fatal("claim was not consumed")
+			}
+			changed, err := peers.TransferDeviceOwner(&operator, peer.Id, peer.Uuid, operator.Id, 0)
+			must(err)
+			if !changed {
+				t.Fatal("administrator release failed")
+			}
+			audit, err := peers.OwnershipAudit(1, 10)
+			must(err)
+			if audit.Total != 1 || audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" {
+				t.Fatalf("unexpected release audit: %+v", audit)
+			}
 		})
 	}
 }

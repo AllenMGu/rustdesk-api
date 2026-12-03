@@ -23,8 +23,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Recheck the device ID constraint on installations already marked v266.
-const DatabaseVersion = 267
+// Add the device ownership audit and short-lived initial claims.
+const DatabaseVersion = 268
 const peersUniqueIndexVersion = 266
 
 // @title 管理系统API
@@ -220,6 +220,7 @@ func InitGlobal() {
 
 	// 匿名遥测端点（sysinfo/audit）限流器
 	global.RateLimiter = utils.NewRateLimiter()
+	global.DeviceRateLimiter = utils.NewRateLimiter()
 	DatabaseAutoUpdate()
 }
 
@@ -312,6 +313,7 @@ func Migrate(version uint) {
 		&model.ShareRecord{},
 		&model.AuditConn{},
 		&model.AuditFile{},
+		&model.PeerOwnershipAudit{},
 		&model.AddressBookCollection{},
 		&model.AddressBookCollectionRule{},
 		&model.ServerCmd{},

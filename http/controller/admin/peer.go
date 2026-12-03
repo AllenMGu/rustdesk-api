@@ -168,14 +168,25 @@ func (ct *Peer) TransferOwner(c *gin.Context) {
 	}
 	actor := service.AllService.UserService.CurUser(c)
 	changed, err := service.AllService.PeerService.TransferDeviceOwner(actor, form.Id, form.Uuid, *form.CurrentOwner, *form.NewOwner)
-	if err != nil {
-		global.Logger.WithError(err).Error("device ownership transfer failed")
-	}
 	if err != nil || !changed {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed"))
 		return
 	}
 	response.Success(c, nil)
+}
+
+func (ct *Peer) OwnershipAudit(c *gin.Context) {
+	var query admin.PageQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	result, err := service.AllService.PeerService.OwnershipAudit(query.Page, query.PageSize)
+	if err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed"))
+		return
+	}
+	response.Success(c, result)
 }
 
 // Delete 删除

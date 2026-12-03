@@ -44,7 +44,7 @@ func auditRequest(c *gin.Context, endpoint string, form any, identity func() (st
 		global.RecordTelemetryDrop(endpoint, "invalid_identity")
 		return
 	}
-	if !global.RateLimiter.Allow("audit-device:"+id, limits.AuditPerDevice, time.Minute) {
+	if !global.DeviceRateLimiter.Allow("audit-device:"+id, limits.AuditPerDevice, time.Minute) {
 		global.RecordTelemetryDrop(endpoint, "device_limit")
 		return
 	}
