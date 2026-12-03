@@ -185,7 +185,7 @@ func TestConcurrentDeviceClaimsPreserveOneOwner(t *testing.T) {
 	for i := 1; i <= cap(results); i++ {
 		go func(userID uint) {
 			<-start
-			won, err := setDeviceOwner(DB, device.Id, device.Uuid, 0, userID)
+			won, err := setDeviceOwner(DB, device.Id, device.Uuid, 0, userID, false)
 			results <- result{userID, won, err}
 		}(uint(i))
 	}
@@ -307,7 +307,7 @@ func TestDeviceOwnershipAuditRollsBackTransferOnInsertFailure(t *testing.T) {
 	if changed, err := peers.TransferDeviceOwner(&operator, device.Id, device.Uuid, 0, operator.Id); changed || err == nil {
 		t.Fatalf("audit write failure: changed=%v err=%v", changed, err)
 	}
-	if stored := peers.FindById(device.Id); stored.UserId != 0 || stored.InitialClaimClosed {
+	if stored := peers.FindById(device.Id); stored.UserId != 0 || stored.InitialClaimClosed || !stored.AllowsSelfClaim() {
 		t.Fatalf("failed audit otherwise committed the ownership state: %+v", stored)
 	}
 }
@@ -367,6 +367,20 @@ func TestDeferredDeviceClaimRequiresUniqueLiveSessionAndCannotReplay(t *testing.
 			if got := peers.FindById(test.id).UserId; (test.wantClaim && got != first.Id) || (!test.wantClaim && got != 0) {
 				t.Fatalf("unexpected owner %d, want initial claim=%v", got, test.wantClaim)
 			}
+			if test.ambiguous {
+				// Pending claims disagree, but an authenticated login after
+				// registration may still claim this open, unowned device.
+				fresh, err := users.Login(&second, &model.LoginLog{UserId: second.Id, DeviceId: test.id, Uuid: test.registeredUUID})
+				if err != nil || fresh == nil || fresh.PendingClaimUntil != 0 {
+					t.Fatalf("fresh login failed: %v", err)
+				}
+				if err := peers.FinalizeInitialDeviceClaim(test.id, test.registeredUUID); err != nil {
+					t.Fatal(err)
+				}
+				if persisted := peers.FindById(test.id); persisted.UserId != second.Id || !persisted.InitialClaimClosed {
+					t.Fatalf("pending conflicts interfered with a fresh login: %+v", persisted)
+				}
+			}
 			if test.wantClaim {
 				if changed, err := peers.TransferDeviceOwner(&first, test.id, test.registeredUUID, first.Id, 0); !changed || err != nil {
 					t.Fatalf("release: changed=%v err=%v", changed, err)
@@ -379,5 +393,55 @@ func TestDeferredDeviceClaimRequiresUniqueLiveSessionAndCannotReplay(t *testing.
 				}
 			}
 		})
+	}
+}
+
+func TestAdministratorReleaseRequiresAdministratorReassignment(t *testing.T) {
+	setupLoginTestEnv(t, "file:released_device_requires_admin?mode=memory&cache=shared")
+	admin := true
+	operator := model.User{Username: "operator", IsAdmin: &admin}
+	priorOwner := model.User{Username: "prior-owner"}
+	newOwner := model.User{Username: "new-owner"}
+	device := model.Peer{Id: "released-peer", Uuid: "SampleUUID"}
+	for _, row := range []any{&operator, &priorOwner, &newOwner, &device} {
+		if err := DB.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	users, peers := &UserService{}, &PeerService{}
+	login := func(user *model.User) *model.UserToken {
+		t.Helper()
+		session, err := users.Login(user, &model.LoginLog{UserId: user.Id, DeviceId: device.Id, Uuid: device.Uuid})
+		if err != nil || session == nil || session.Token == "" {
+			t.Fatalf("login failed: %v", err)
+		}
+		return session
+	}
+	login(&priorOwner)
+	if changed, err := peers.TransferDeviceOwner(&operator, device.Id, device.Uuid, priorOwner.Id, 0); !changed || err != nil {
+		t.Fatalf("release: changed=%v err=%v", changed, err)
+	}
+	for _, account := range []*model.User{&priorOwner, &newOwner} {
+		if session := login(account); session.PendingClaimUntil != 0 {
+			t.Fatalf("login for %s issued a pending claim on a released device", account.Username)
+		}
+	}
+	if changed, err := setDeviceOwner(DB, device.Id, device.Uuid, 0, priorOwner.Id, false); changed || err != nil {
+		t.Fatalf("automatic update bypassed release policy: changed=%v err=%v", changed, err)
+	}
+	if stored := peers.FindById(device.Id); stored.UserId != 0 || stored.SelfClaimAllowed == nil || stored.AllowsSelfClaim() {
+		t.Fatalf("device should remain explicitly unassigned and restricted: %+v", stored)
+	}
+	if changed, err := peers.TransferDeviceOwner(&operator, device.Id, device.Uuid, 0, newOwner.Id); !changed || err != nil {
+		t.Fatalf("administrator reassignment: changed=%v err=%v", changed, err)
+	}
+	login(&priorOwner)
+	if stored := peers.FindById(device.Id); stored.UserId != newOwner.Id {
+		t.Fatalf("ordinary login changed administrator assignment: %+v", stored)
+	}
+	audit, err := peers.OwnershipAudit(1, 10)
+	if err != nil || audit.Total != 2 || audit.Entries[0].Action != "assign" || audit.Entries[0].Result != "success" ||
+		audit.Entries[1].Action != "release" || audit.Entries[1].Result != "success" {
+		t.Fatalf("unexpected release and reassignment audit: %+v, err=%v", audit, err)
 	}
 }

@@ -366,6 +366,99 @@ func TestMigrationAcrossDatabases(t *testing.T) {
 			if audit.Total != 1 || audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" {
 				t.Fatalf("unexpected release audit: %+v", audit)
 			}
+
+			// v268 recorded release decisions without a separate self-claim flag.
+			legacyDevices := []struct {
+				id          string
+				owner       uint
+				wantAllowed bool
+			}{
+				{"older-unowned", 0, true},
+				{"older-owned", operator.Id, true},
+				{"rejected-release", 0, true},
+				{"later-assigned", 0, true},
+				{"CaseExact", 0, true},
+			}
+			for _, fixture := range legacyDevices {
+				must(db.Create(&model.Peer{Id: fixture.id, Uuid: "MatrixUUID", UserId: fixture.owner}).Error)
+			}
+			for _, entry := range []model.PeerOwnershipAudit{
+				{DeviceID: peer.Id, Action: "assign", Result: "rejected"},
+				{DeviceID: "older-owned", Action: "release", Result: "success"},
+				{DeviceID: "rejected-release", Action: "release", Result: "rejected"},
+				{DeviceID: "later-assigned", Action: "release", Result: "success"},
+				{DeviceID: "later-assigned", Action: "assign", Result: "success"},
+				{DeviceID: "caseexact", Action: "release", Result: "success"},
+			} {
+				entry.ActorID = operator.Id
+				entry.OccurredAt = time.Now().Unix()
+				must(db.Create(&entry).Error)
+			}
+			must(db.Model(&model.Version{}).Where("version = ?", DatabaseVersion).Update("version", 268).Error)
+			must(db.Exec("ALTER TABLE peers DROP COLUMN self_claim_allowed").Error)
+			if engine.name == config.TypePostgresql {
+				// Simulate the connection restart that accompanies a deployment.
+				// The fixture used SELECT * before removing the column, so an old
+				// prepared result shape cannot be reused after it is added again.
+				pool, err := db.DB()
+				must(err)
+				pool.SetMaxIdleConns(0)
+				pool.SetMaxIdleConns(1)
+			}
+			DatabaseAutoUpdate()
+			checkVersion(DatabaseVersion)
+			var released model.Peer
+			must(db.Where("id = ?", peer.Id).First(&released).Error)
+			if released.UserId != 0 || released.SelfClaimAllowed == nil || released.AllowsSelfClaim() {
+				t.Fatalf("v268 release was not preserved: %+v", released)
+			}
+			for _, fixture := range legacyDevices {
+				if stored := peers.FindById(fixture.id); stored.UserId != fixture.owner || stored.SelfClaimAllowed == nil || stored.AllowsSelfClaim() != fixture.wantAllowed {
+					t.Fatalf("v269 migration changed legacy device %s incorrectly: %+v", fixture.id, stored)
+				}
+			}
 		})
+	}
+}
+
+func TestDeviceReleasePolicyMigrationRollsBackBeforeRecordingVersion(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:release_policy_retry?mode=memory&cache=shared")
+	Migrate(268)
+	for _, id := range []string{"released-peer", "other-peer"} {
+		if err := db.Exec("INSERT INTO peers (id, uuid) VALUES (?, ?)", id, "sample-uuid").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := model.PeerOwnershipAudit{
+		DeviceID: "released-peer", Action: "release", Result: "success", OccurredAt: time.Now().Unix(),
+	}
+	if err := db.Create(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TRIGGER reject_release_policy BEFORE UPDATE OF self_claim_allowed ON peers
+		WHEN OLD.id = 'other-peer' BEGIN SELECT RAISE(FAIL, 'test migration fault'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	Migrate(DatabaseVersion)
+	if got := maxVersion(t, db); got != 268 {
+		t.Fatalf("failed backfill recorded version %d", got)
+	}
+	peers := &service.PeerService{}
+	for _, id := range []string{"released-peer", "other-peer"} {
+		if peer := peers.FindById(id); peer.SelfClaimAllowed != nil || peer.AllowsSelfClaim() {
+			t.Fatalf("incomplete backfill should leave %s ineligible for self-claim", id)
+		}
+	}
+
+	if err := db.Exec("DROP TRIGGER reject_release_policy").Error; err != nil {
+		t.Fatal(err)
+	}
+	Migrate(DatabaseVersion)
+	if got := maxVersion(t, db); got != DatabaseVersion {
+		t.Fatalf("migration retry recorded version %d", got)
+	}
+	if released, other := peers.FindById("released-peer"), peers.FindById("other-peer"); released.SelfClaimAllowed == nil || released.AllowsSelfClaim() || !other.AllowsSelfClaim() {
+		t.Fatalf("successful retry wrote incorrect policies: released=%+v other=%+v", released, other)
 	}
 }

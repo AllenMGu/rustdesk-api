@@ -30,7 +30,7 @@ func (ps *PeerService) InfoByRowId(id uint) *model.Peer {
 
 // setDeviceOwner uses an exact identity and a conditional update of one row.
 // A duplicate legacy ID or an identity mismatch leaves ownership unchanged.
-func setDeviceOwner(tx *gorm.DB, deviceID, uuid string, oldOwner, newOwner uint) (bool, error) {
+func setDeviceOwner(tx *gorm.DB, deviceID, uuid string, oldOwner, newOwner uint, administrator bool) (bool, error) {
 	deviceID, uuid = strings.TrimSpace(deviceID), strings.TrimSpace(uuid)
 	if deviceID == "" || uuid == "" || oldOwner == newOwner {
 		return false, nil
@@ -42,9 +42,15 @@ func setDeviceOwner(tx *gorm.DB, deviceID, uuid string, oldOwner, newOwner uint)
 	if len(peers) != 1 || peers[0].Id != deviceID || peers[0].Uuid != uuid || peers[0].UserId != oldOwner {
 		return false, nil
 	}
-	result := matchDeviceIdentity(tx.Model(&model.Peer{}), deviceID, uuid).
-		Where("row_id = ? AND user_id = ?", peers[0].RowId, oldOwner).
-		Updates(map[string]any{"user_id": newOwner, "initial_claim_closed": true})
+	query := matchDeviceIdentity(tx.Model(&model.Peer{}), deviceID, uuid).
+		Where("row_id = ? AND user_id = ?", peers[0].RowId, oldOwner)
+	updates := map[string]any{"user_id": newOwner, "initial_claim_closed": true}
+	if administrator {
+		updates["self_claim_allowed"] = newOwner != 0
+	} else {
+		query = query.Where("self_claim_allowed = ?", true)
+	}
+	result := query.Updates(updates)
 	return result.RowsAffected == 1, result.Error
 }
 
@@ -173,7 +179,7 @@ func (ps *PeerService) Create(u *model.Peer) error {
 // UpdateSystemInfo writes telemetry fields without changing device identity or ownership.
 func (ps *PeerService) UpdateSystemInfo(peer *model.Peer) error {
 	return matchDeviceIdentity(DB.Model(peer), peer.Id, peer.Uuid).
-		Omit("Id", "Uuid", "UserId", "User", "GroupId", "Alias", "LastOnlineTime", "LastOnlineIp", "InitialClaimClosed").Updates(peer).Error
+		Omit("Id", "Uuid", "UserId", "User", "GroupId", "Alias", "LastOnlineTime", "LastOnlineIp", "SelfClaimAllowed", "InitialClaimClosed").Updates(peer).Error
 }
 
 // Delete 删除, 同时也应该删除token
@@ -216,5 +222,5 @@ func (ps *PeerService) BatchDelete(ids []uint) error {
 
 // Update 更新
 func (ps *PeerService) Update(u *model.Peer) error {
-	return DB.Model(u).Updates(u).Error
+	return DB.Model(u).Omit("SelfClaimAllowed", "InitialClaimClosed").Updates(u).Error
 }

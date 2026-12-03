@@ -1,5 +1,7 @@
 package model
 
+import "gorm.io/gorm"
+
 const (
 	PeerIDMaxRunes   = 128
 	PeerUUIDMaxRunes = 256
@@ -20,6 +22,7 @@ type Peer struct {
 	Uuid               string `json:"uuid"  gorm:"default:'';not null;index"`
 	Version            string `json:"version"  gorm:"default:'';not null;"`
 	UserId             uint   `json:"user_id"  gorm:"default:0;not null;index"`
+	SelfClaimAllowed   *bool  `json:"-"`
 	InitialClaimClosed bool   `json:"-" gorm:"default:false;not null"`
 	User               *User  `json:"user,omitempty"`
 	LastOnlineTime     int64  `json:"last_online_time"  gorm:"default:0;not null;"`
@@ -27,6 +30,20 @@ type Peer struct {
 	GroupId            uint   `json:"group_id"  gorm:"default:0;not null;index"`
 	Alias              string `json:"alias" gorm:"default:'';not null;index"`
 	TimeModel
+}
+
+// BeforeCreate opens self-claim for new devices. A nil policy on an existing
+// row is reserved for records whose upgrade has not completed.
+func (p *Peer) BeforeCreate(_ *gorm.DB) error {
+	if p.SelfClaimAllowed == nil {
+		allowed := true
+		p.SelfClaimAllowed = &allowed
+	}
+	return nil
+}
+
+func (p *Peer) AllowsSelfClaim() bool {
+	return p.SelfClaimAllowed != nil && *p.SelfClaimAllowed
 }
 
 type PeerList struct {

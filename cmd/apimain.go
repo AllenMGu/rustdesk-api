@@ -21,10 +21,12 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"github.com/spf13/cobra"
+	"gorm.io/gorm"
 )
 
-// Add the device ownership audit and short-lived initial claims.
-const DatabaseVersion = 268
+// Preserve administrator release decisions independently of initial-claim state.
+const DatabaseVersion = 269
+const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
 // @title 管理系统API
@@ -327,7 +329,14 @@ func Migrate(version uint) {
 	if version >= peersUniqueIndexVersion && !ensurePeersIdUniqueIndex() {
 		return
 	}
-	if err := global.DB.Create(&model.Version{Version: version}).Error; err != nil {
+	if err := global.DB.Transaction(func(tx *gorm.DB) error {
+		if version >= deviceReleasePolicyVersion {
+			if err := migrateDeviceReleasePolicy(tx); err != nil {
+				return fmt.Errorf("migrate device release policy: %w", err)
+			}
+		}
+		return tx.Create(&model.Version{Version: version}).Error
+	}); err != nil {
 		global.Logger.Error("save database version failed: ", err)
 		return
 	}
@@ -374,6 +383,26 @@ func Migrate(version uint) {
 		global.DB.Create(admin)
 	}
 
+}
+
+// Backfill v268 releases by the exact device ID recorded in the audit. Only an
+// unowned record with a latest successful release needs administrator assignment.
+// A nil policy remains closed to self-claim until this transaction commits.
+func migrateDeviceReleasePolicy(tx *gorm.DB) error {
+	later := tx.Table("peer_ownership_audits AS later").Select("1").
+		Where("later.device_id = released.device_id AND later.id > released.id AND later.result = ?", "success")
+	released := tx.Table("peer_ownership_audits AS released").Select("1").
+		Where("released.device_id = peers.id AND released.action = ? AND released.result = ?", "release", "success")
+	if tx.Dialector.Name() == "mysql" {
+		later = later.Where("CAST(later.device_id AS BINARY) = CAST(released.device_id AS BINARY)")
+		released = released.Where("CAST(released.device_id AS BINARY) = CAST(peers.id AS BINARY)")
+	}
+	if err := tx.Model(&model.Peer{}).Where("user_id = 0 AND self_claim_allowed IS NULL").
+		Where("EXISTS (?)", released.Where("NOT EXISTS (?)", later)).
+		UpdateColumn("self_claim_allowed", false).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.Peer{}).Where("self_claim_allowed IS NULL").UpdateColumn("self_claim_allowed", true).Error
 }
 
 // AutoMigrate can skip an existing index by name. Verify the actual constraint

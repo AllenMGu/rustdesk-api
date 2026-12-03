@@ -85,7 +85,7 @@ func (p *Peer) SysInfo(c *gin.Context) {
 		response.Error(c, response.TranslateMsg(c, "OperationFailed"))
 		return
 	}
-	if peer == nil || (peer.UserId == 0 && !peer.InitialClaimClosed) {
+	if peer == nil || (peer.UserId == 0 && !peer.InitialClaimClosed && peer.AllowsSelfClaim()) {
 		if err := peers.FinalizeInitialDeviceClaim(form.Id, form.Uuid); err != nil {
 			global.RecordTelemetryDrop("sysinfo", "pending_claim_failed")
 			response.Error(c, response.TranslateMsg(c, "OperationFailed"))

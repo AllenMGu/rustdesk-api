@@ -28,6 +28,9 @@ func claimDeviceOnLogin(tx *gorm.DB, session *model.UserToken) error {
 	if err != nil {
 		return err
 	}
+	if peer != nil && !peer.AllowsSelfClaim() {
+		return nil
+	}
 	if peer == nil || (peer.Id == id && peer.Uuid == "" && peer.UserId == 0 && !peer.InitialClaimClosed) {
 		session.PendingClaimUntil = min(time.Now().Add(initialDeviceClaimTTL).Unix(), session.ExpiredAt)
 		return nil
@@ -35,7 +38,7 @@ func claimDeviceOnLogin(tx *gorm.DB, session *model.UserToken) error {
 	if peer.Id != id || peer.Uuid != uuid || peer.UserId != 0 {
 		return nil
 	}
-	_, err = setDeviceOwner(tx, id, uuid, 0, session.UserId)
+	_, err = setDeviceOwner(tx, id, uuid, 0, session.UserId, false)
 	return err
 }
 
@@ -47,7 +50,7 @@ func (ps *PeerService) FinalizeInitialDeviceClaim(id, uuid string) error {
 	if errors.Is(err, errAmbiguousDeviceID) {
 		return nil
 	}
-	if err != nil || peer == nil || peer.Id != id || peer.Uuid != uuid || peer.UserId != 0 || peer.InitialClaimClosed {
+	if err != nil || peer == nil || peer.Id != id || peer.Uuid != uuid || peer.UserId != 0 || peer.InitialClaimClosed || !peer.AllowsSelfClaim() {
 		return err
 	}
 	now := time.Now().Unix()
@@ -68,7 +71,7 @@ func (ps *PeerService) FinalizeInitialDeviceClaim(id, uuid string) error {
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		result := matchDeviceIdentity(tx.Model(&model.Peer{}), id, uuid).
-			Where("row_id = ? AND user_id = 0 AND initial_claim_closed = ?", peer.RowId, false).
+			Where("row_id = ? AND user_id = 0 AND initial_claim_closed = ? AND self_claim_allowed = ?", peer.RowId, false, true).
 			Where("(?) = ?", eligibleOwner, userID).
 			Updates(map[string]any{"user_id": userID, "initial_claim_closed": true})
 		if result.Error != nil || result.RowsAffected == 0 {
@@ -114,7 +117,7 @@ func (ps *PeerService) TransferDeviceOwner(actor *model.User, deviceID, uuid str
 			}
 		}
 		var err error
-		changed, err = setDeviceOwner(tx, deviceID, uuid, oldOwner, newOwner)
+		changed, err = setDeviceOwner(tx, deviceID, uuid, oldOwner, newOwner, true)
 		if err != nil {
 			return err
 		}
