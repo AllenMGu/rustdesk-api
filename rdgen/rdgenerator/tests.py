@@ -2,6 +2,8 @@ import json
 import io
 import zipfile
 from datetime import timedelta
+
+import pyzipper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
@@ -11,6 +13,7 @@ from django.core.management import call_command
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
+from .artifact_crypto import decrypt_archive, derive_artifact_password, encrypt_files
 from .custom_config import build_custom_config
 from .forms import GenerateForm
 from .github_artifacts import (
@@ -28,6 +31,29 @@ from .views import (
     _server_public_key,
     _upload_input_blob,
 )
+
+
+
+
+TEST_ZIP_PASSWORD = "test-rdgen-artifact-password"
+
+
+def _encrypted_github_artifact(files, build_id):
+    encrypted = io.BytesIO()
+    with pyzipper.AESZipFile(
+        encrypted,
+        "w",
+        compression=pyzipper.ZIP_DEFLATED,
+        encryption=pyzipper.WZ_AES,
+    ) as inner:
+        inner.setpassword(derive_artifact_password(TEST_ZIP_PASSWORD, build_id))
+        inner.setencryption(pyzipper.WZ_AES, nbits=256)
+        for name, content in files.items():
+            inner.writestr(name, content)
+    outer = io.BytesIO()
+    with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("rdgen-artifact.aes.zip", encrypted.getvalue())
+    return outer.getvalue()
 
 
 REQUESTED_FIELDS = {
@@ -440,6 +466,87 @@ class ArtifactStorageTests(SimpleTestCase):
             self.assertEqual(b"binary", b"".join(allowed.streaming_content))
 
 
+
+
+
+class ArtifactCryptoTests(SimpleTestCase):
+    build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
+
+    def test_derives_a_distinct_password_for_each_build(self):
+        first = derive_artifact_password(TEST_ZIP_PASSWORD, self.build_id)
+        second = derive_artifact_password(
+            TEST_ZIP_PASSWORD,
+            "8ddf9e50-12c5-44fd-8f45-158147beff23",
+        )
+        self.assertNotEqual(first, second)
+
+    def test_rejects_missing_or_short_master_password(self):
+        for password in ("", "short"):
+            with self.subTest(password=password):
+                with self.assertRaisesRegex(ValueError, "at least 16 characters"):
+                    derive_artifact_password(password, self.build_id)
+
+    def test_rejects_invalid_build_uuid(self):
+        with self.assertRaisesRegex(ValueError, "valid build UUID"):
+            derive_artifact_password(TEST_ZIP_PASSWORD, "not-a-uuid")
+
+    def test_encrypts_and_decrypts_with_the_build_specific_key(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "client.exe"
+            source.write_bytes(b"private client payload")
+            encrypted = root / "client.aes.zip"
+            output = root / "decrypted"
+            names = encrypt_files([source], encrypted, self.build_id, TEST_ZIP_PASSWORD)
+            self.assertEqual(["client.exe"], names)
+            self.assertNotIn(b"private client payload", encrypted.read_bytes())
+            decrypted = decrypt_archive(
+                encrypted, output, self.build_id, TEST_ZIP_PASSWORD
+            )
+            self.assertEqual(["client.exe"], decrypted)
+            self.assertEqual(b"private client payload", (output / "client.exe").read_bytes())
+            with self.assertRaisesRegex(ValueError, "Unable to decrypt"):
+                decrypt_archive(
+                    encrypted,
+                    root / "wrong-build",
+                    "8ddf9e50-12c5-44fd-8f45-158147beff23",
+                    TEST_ZIP_PASSWORD,
+                )
+
+    def test_rejects_plaintext_actions_artifacts(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe")
+            output.writestr("ExampleRustDesk.msi", b"msi")
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root),
+            ZIP_PASSWORD=TEST_ZIP_PASSWORD,
+        ):
+            from .github_artifacts import _download_artifacts
+
+            github_run = GithubRun(
+                uuid=self.build_id,
+                platform="windows",
+                filename="ExampleRustDesk",
+            )
+            with patch("rdgenerator.github_artifacts.requests.get") as get:
+                response = Mock()
+                response.iter_content.return_value = [archive.getvalue()]
+                response.raise_for_status.return_value = None
+                get.return_value = response
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "exactly one encrypted build archive",
+                ):
+                    _download_artifacts(
+                        [{"archive_download_url": "https://api.github.test/plain.zip"}],
+                        github_run,
+                    )
+            self.assertFalse(
+                (Path(artifact_root) / self.build_id / COMPLETION_MARKER).exists()
+            )
+
+
 class GitHubInputBlobTests(SimpleTestCase):
     @override_settings(
         GHUSER="AllenMGu",
@@ -489,6 +596,7 @@ class GitHubPollingCommandTests(TestCase):
         sync.assert_not_called()
 
 
+@override_settings(ZIP_PASSWORD=TEST_ZIP_PASSWORD)
 class GitHubArtifactPollingTests(TestCase):
     build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
 
@@ -528,11 +636,15 @@ class GitHubArtifactPollingTests(TestCase):
         get,
         delete_artifact,
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
-            output.writestr("ExampleRustDesk.msi", b"msi")
-            output.writestr("ignored.txt", b"ignored")
+        archive = io.BytesIO(
+            _encrypted_github_artifact(
+                {
+                    "ExampleRustDesk.exe": b"exe",
+                    "ExampleRustDesk.msi": b"msi",
+                },
+                self.build_id,
+            )
+        )
 
         response = Mock()
         response.iter_content.return_value = [archive.getvalue()]
@@ -623,9 +735,12 @@ class GitHubArtifactPollingTests(TestCase):
         responses = []
         artifacts = []
         for index, arch in enumerate(("aarch64", "armv7", "x86_64"), start=1):
-            archive = io.BytesIO()
-            with zipfile.ZipFile(archive, "w") as output:
-                output.writestr(f"ExampleRustDesk-{arch}.apk", arch.encode())
+            archive = io.BytesIO(
+                _encrypted_github_artifact(
+                    {f"ExampleRustDesk-{arch}.apk": arch.encode()},
+                    self.build_id,
+                )
+            )
             response = Mock()
             response.iter_content.return_value = [archive.getvalue()]
             response.raise_for_status.return_value = None
@@ -731,9 +846,12 @@ class GitHubArtifactPollingTests(TestCase):
         get,
         delete_artifact,
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
+        archive = io.BytesIO(
+            _encrypted_github_artifact(
+                {"ExampleRustDesk.exe": b"exe"},
+                self.build_id,
+            )
+        )
 
         response = Mock()
         response.iter_content.return_value = [archive.getvalue()]
@@ -833,10 +951,15 @@ class GitHubArtifactPollingTests(TestCase):
         get,
         delete_artifact,
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"")
-            output.writestr("ExampleRustDesk.msi", b"msi")
+        archive = io.BytesIO(
+            _encrypted_github_artifact(
+                {
+                    "ExampleRustDesk.exe": b"",
+                    "ExampleRustDesk.msi": b"msi",
+                },
+                self.build_id,
+            )
+        )
 
         response = Mock()
         response.iter_content.return_value = [archive.getvalue()]
