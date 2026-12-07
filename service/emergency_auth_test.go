@@ -50,7 +50,7 @@ func TestEmergencyUsernameCannotBeReusedByLocalOrOAuthAccounts(t *testing.T) {
 	if err := (&UserService{}).Create(&model.User{Username: "breakglass"}); err == nil {
 		t.Fatal("local account creation reused the reserved emergency username")
 	}
-	third := model.UserThird{UserId: user.Id, OpenId: "oauth-subject", Op: "google"}
+	third := model.UserThird{UserId: user.Id, OauthUser: model.OauthUser{OpenId: "oauth-subject"}, Op: "google"}
 	if err := DB.Create(&third).Error; err != nil {
 		t.Fatal(err)
 	}
