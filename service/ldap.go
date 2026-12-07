@@ -105,7 +105,18 @@ func emergencyLocalAdminUsernameInConfig(cfg *config.Ldap, username string) bool
 }
 
 func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
-	return emergencyLocalAdminUsernameInConfig(ls.currentConfig(), username)
+	if emergencyLocalAdminUsernameInConfig(ls.currentConfig(), username) {
+		return true
+	}
+	username = normalizeEmergencyUsername(username)
+	if username == "" || DB == nil {
+		return false
+	}
+	var user model.User
+	if err := DB.Select("is_emergency_admin").Where("LOWER(username) = ?", username).First(&user).Error; err != nil {
+		return false
+	}
+	return user.IsEmergencyAdmin
 }
 
 func (ls *LdapService) EmergencyLocalAdminAllowed(username string) bool {
@@ -263,7 +274,7 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 	if err != nil {
 		return nil, err
 	}
-	if emergencyLocalAdminUsernameInConfig(cfg, ldapUser.Username) {
+	if ls.IsEmergencyLocalAdminUsername(ldapUser.Username) {
 		return nil, ErrLdapEmergencyAccountReserved
 	}
 	isAdmin, err := ls.authorizeLDAPUser(cfg, ldapUser)
@@ -405,7 +416,7 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
 	}
-	if emergencyLocalAdminUsernameInConfig(cfg, lu.Username) {
+	if ls.IsEmergencyLocalAdminUsername(lu.Username) {
 		return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapEmergencyAccountReserved)
 	}
 
