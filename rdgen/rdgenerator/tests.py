@@ -678,6 +678,7 @@ class GitHubArtifactPollingTests(TestCase):
                 {
                     "ExampleRustDesk.exe": b"exe",
                     "ExampleRustDesk.msi": b"msi",
+                    "ignored.txt": b"ignored",
                 },
                 self.build_id,
             )
