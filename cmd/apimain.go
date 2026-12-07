@@ -106,9 +106,56 @@ var resetUserPwdCmd = &cobra.Command{
 	},
 }
 
+// Explicit offline operator classification is required for a historical
+// account whose authentication source cannot be inferred safely.
+var classifyLegacyAccountCmd = &cobra.Command{
+	Use:   "classify-legacy-account [userId] [local|oauth]",
+	Short: "Classify a verified legacy account (operator only)",
+	Args:  cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		id, err := strconv.ParseUint(args[0], 10, 64)
+		if err != nil || id == 0 {
+			return fmt.Errorf("invalid user ID")
+		}
+		source := args[1]
+		if source != model.AuthSourceLocal && source != model.AuthSourceOAuth {
+			return fmt.Errorf("source must be local or oauth")
+		}
+		return global.DB.Transaction(func(tx *gorm.DB) error {
+			var user model.User
+			if err := tx.First(&user, id).Error; err != nil {
+				return err
+			}
+			if user.AuthSource != "" {
+				return fmt.Errorf("account already has an authentication source")
+			}
+			if source == model.AuthSourceLocal && user.Password == "" {
+				return fmt.Errorf("local account has no password")
+			}
+			if source == model.AuthSourceOAuth {
+				var links int64
+				if err := tx.Model(&model.UserThird{}).Where("user_id = ?", id).Count(&links).Error; err != nil {
+					return err
+				}
+				if links == 0 {
+					return fmt.Errorf("account has no OAuth binding")
+				}
+			}
+			result := tx.Model(&model.User{}).Where("id = ? AND auth_source = ?", id, "").Update("auth_source", source)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return fmt.Errorf("account changed concurrently")
+			}
+			return tx.Where("user_id = ?", id).Delete(&model.UserToken{}).Error
+		})
+	},
+}
+
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&global.ConfigPath, "config", "c", "./conf/config.yaml", "choose config file")
-	rootCmd.AddCommand(resetPwdCmd, resetUserPwdCmd)
+	rootCmd.AddCommand(resetPwdCmd, resetUserPwdCmd, classifyLegacyAccountCmd)
 }
 func main() {
 	if err := rootCmd.Execute(); err != nil {
