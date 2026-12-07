@@ -405,7 +405,7 @@ func TestEmergencyLocalAdminAuditFailureBlocksLogin(t *testing.T) {
 	cfg.EmergencyLocalAdmin = true
 	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
 	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
-		return nil, errors.New("injected LDAP outage")
+		return nil, errors.Join(ErrLdapConnectFailed, errors.New("injected LDAP outage"))
 	}, nil)
 	if got := (&UserService{}).InfoByUsernamePassword("breakglass", "local-emergency-password"); got.Id != 0 {
 		t.Fatalf("emergency login succeeded without a durable audit record: %+v", got)
