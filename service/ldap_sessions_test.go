@@ -207,6 +207,7 @@ func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testi
 	// Removing the deployment allowlist must not erase the durable marker.
 	cfg.EmergencyLocalAdminUsers = nil
 	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	AllService.LdapService.reconcileEmergencySessions(context.Background())
 	if got, _ := us.InfoByAccessToken("persisted-emergency-session"); got.Id != 0 {
 		t.Fatalf("session survived emergency allowlist removal: %+v", got)
 	}
