@@ -684,11 +684,22 @@ jobs:
             exit 1
           fi
 
-      - name: Upload macOS artifact
+      - name: Encrypt macOS artifact
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files "./${{ env.filename }}-${{ matrix.job.arch }}.dmg"
+
+      - name: Upload encrypted macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}-macos-${{ matrix.job.arch }}
-          path: ${{ github.workspace }}/${{ env.filename }}-${{ matrix.job.arch }}.dmg
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
