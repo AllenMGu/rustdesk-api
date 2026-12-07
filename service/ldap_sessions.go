@@ -156,7 +156,7 @@ func (ls *LdapService) reconcileSessions(ctx context.Context) {
 			if Logger != nil {
 				Logger.WithError(err).Warn("LDAP session reconciliation query failed")
 			}
-			return
+			break
 		}
 		for i := range users {
 			if ctx.Err() != nil {
@@ -169,6 +169,40 @@ func (ls *LdapService) reconcileSessions(ctx context.Context) {
 			} else {
 				ls.checkSessionAccount(&users[i])
 			}
+			lastID = users[i].Id
+		}
+		if len(users) < 100 {
+			break
+		}
+	}
+	if ctx.Err() == nil {
+		ls.reconcileEmergencySessions(ctx)
+	}
+}
+
+// reconcileEmergencySessions proactively invalidates idle sessions for
+// persistently marked break-glass accounts after their allowlist, role, or
+// master switch is revoked.
+func (ls *LdapService) reconcileEmergencySessions(ctx context.Context) {
+	var lastID uint
+	for ctx.Err() == nil {
+		var users []model.User
+		live := DB.Model(&model.UserToken{}).Select("1").
+			Where("user_tokens.user_id = users.id AND user_tokens.expired_at > ?", time.Now().Unix())
+		err := DB.WithContext(ctx).Where("users.id > ? AND is_emergency_admin = ?", lastID, true).
+			Where("EXISTS (?)", live).Order("users.id ASC").Limit(100).Find(&users).Error
+		if err != nil {
+			if Logger != nil {
+				Logger.WithError(err).Warn("emergency administrator session reconciliation query failed")
+			}
+			return
+		}
+		us := &UserService{}
+		for i := range users {
+			if ctx.Err() != nil {
+				return
+			}
+			us.sessionAccountAllowed(&users[i])
 			lastID = users[i].Id
 		}
 		if len(users) < 100 {
