@@ -27,7 +27,7 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		directory = AllService.LdapService
 	}
 	emergencyAccount := user.IsEmergencyAdmin ||
-		(directory != nil && directory.Enabled() && directory.IsEmergencyLocalAdminUsername(user.Username))
+		(directory != nil && directory.Enabled() && emergencyLocalAdminUsernameInConfig(directory.currentConfig(), user.Username))
 	if !us.CheckUserEnable(user) {
 		if emergencyAccount {
 			us.revokeEmergencyAdminSessions(user)
