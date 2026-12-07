@@ -465,9 +465,7 @@ func TestDeviceReleasePolicyMigrationRollsBackBeforeRecordingVersion(t *testing.
 
 func TestEmergencyAdminIsolationMigrationInvalidatesExistingSessions(t *testing.T) {
 	db := setupMigrateTestEnv(t, "file:emergency_admin_isolation_migration?mode=memory&cache=shared")
-	if err := db.Create(&model.Version{Version: 271}).Error; err != nil {
-		t.Fatal(err)
-	}
+	Migrate(271)
 	user := model.User{Username: "legacy-local-admin", AuthSource: model.AuthSourceLocal}
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatal(err)
