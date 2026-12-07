@@ -363,8 +363,15 @@ func TestEmergencyLocalAdminRequiresExplicitAllowlistAndAuditsAttempts(t *testin
 		t.Fatalf("non-allowlisted local administrator used emergency fallback: %+v", got)
 	}
 	var count int64
-	if err := DB.Model(&model.EmergencyAuthAudit{}).Count(&count).Error; err != nil || count != 1 {
+	if err := DB.Model(&model.EmergencyAuthAudit{}).Count(&count).Error; err != nil || count != 2 {
 		t.Fatalf("audit count after non-allowlisted login = %d, err=%v", count, err)
+	}
+	var notAllowlisted model.EmergencyAuthAudit
+	if err := DB.Where("reason = ?", "not_allowlisted").First(&notAllowlisted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if notAllowlisted.UserId != ordinaryAdmin.Id || notAllowlisted.Outcome != emergencyAuthOutcomeDenied {
+		t.Fatalf("non-allowlisted admin attempt was not recorded: %+v", notAllowlisted)
 	}
 
 	// A wrong local password is denied and independently audited.
@@ -372,7 +379,7 @@ func TestEmergencyLocalAdminRequiresExplicitAllowlistAndAuditsAttempts(t *testin
 		t.Fatalf("wrong emergency password was accepted: %+v", got)
 	}
 	var denied model.EmergencyAuthAudit
-	if err := DB.Where("outcome = ?", emergencyAuthOutcomeDenied).First(&denied).Error; err != nil {
+	if err := DB.Where("reason = ?", "local_password_rejected").First(&denied).Error; err != nil {
 		t.Fatal(err)
 	}
 	if denied.Reason != "local_password_rejected" || denied.UserId != localAdmin.Id {
