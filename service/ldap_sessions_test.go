@@ -218,7 +218,7 @@ func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testi
 	if err := us.Delete(&marked); err == nil {
 		t.Fatal("persistently reserved emergency account was deleted through the application")
 	}
-	if err := us.Update(&model.User{Id: user.Id, Username: "renamed-emergency", IsAdmin: &admin}); err == nil {
+	if err := us.Update(&model.User{IdModel: model.IdModel{Id: user.Id}, Username: "renamed-emergency", IsAdmin: &admin}); err == nil {
 		t.Fatal("persistently reserved emergency account was renamed through the application")
 	}
 	AllService.OauthService = &OauthService{}
