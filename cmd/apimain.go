@@ -25,7 +25,8 @@ import (
 )
 
 // Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 269
+const DatabaseVersion = 270
+const ldapSessionSourceVersion = 270
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
@@ -48,6 +49,8 @@ var rootCmd = &cobra.Command{
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		global.Logger.Info("API SERVER START")
+		// Start only after schema initialization; CLI commands do not start a worker.
+		go service.AllService.LdapService.RunSessionReconciliation(cmd.Context())
 		http.ApiInit()
 	},
 }
@@ -103,9 +106,56 @@ var resetUserPwdCmd = &cobra.Command{
 	},
 }
 
+// Explicit offline operator classification is required for a historical
+// account whose authentication source cannot be inferred safely.
+var classifyLegacyAccountCmd = &cobra.Command{
+	Use:   "classify-legacy-account [userId] [local|oauth]",
+	Short: "Classify a verified legacy account (operator only)",
+	Args:  cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		id, err := strconv.ParseUint(args[0], 10, 64)
+		if err != nil || id == 0 {
+			return fmt.Errorf("invalid user ID")
+		}
+		source := args[1]
+		if source != model.AuthSourceLocal && source != model.AuthSourceOAuth {
+			return fmt.Errorf("source must be local or oauth")
+		}
+		return global.DB.Transaction(func(tx *gorm.DB) error {
+			var user model.User
+			if err := tx.First(&user, id).Error; err != nil {
+				return err
+			}
+			if user.AuthSource != "" {
+				return fmt.Errorf("account already has an authentication source")
+			}
+			if source == model.AuthSourceLocal && user.Password == "" {
+				return fmt.Errorf("local account has no password")
+			}
+			if source == model.AuthSourceOAuth {
+				var links int64
+				if err := tx.Model(&model.UserThird{}).Where("user_id = ?", id).Count(&links).Error; err != nil {
+					return err
+				}
+				if links == 0 {
+					return fmt.Errorf("account has no OAuth binding")
+				}
+			}
+			result := tx.Model(&model.User{}).Where("id = ? AND auth_source = ?", id, "").Update("auth_source", source)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return fmt.Errorf("account changed concurrently")
+			}
+			return tx.Where("user_id = ?", id).Delete(&model.UserToken{}).Error
+		})
+	},
+}
+
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&global.ConfigPath, "config", "c", "./conf/config.yaml", "choose config file")
-	rootCmd.AddCommand(resetPwdCmd, resetUserPwdCmd)
+	rootCmd.AddCommand(resetPwdCmd, resetUserPwdCmd, classifyLegacyAccountCmd)
 }
 func main() {
 	if err := rootCmd.Execute(); err != nil {
@@ -335,6 +385,19 @@ func Migrate(version uint) {
 				return fmt.Errorf("migrate device release policy: %w", err)
 			}
 		}
+		if version >= ldapSessionSourceVersion {
+			var previous int64
+			if err := tx.Model(&model.Version{}).Where("version >= ?", ldapSessionSourceVersion).Count(&previous).Error; err != nil {
+				return err
+			}
+			// Historical accounts have no reliable source marker. Invalidate
+			// pre-upgrade sessions once; require fresh authentication.
+			if previous == 0 {
+				if err := tx.Where("1 = 1").Delete(&model.UserToken{}).Error; err != nil {
+					return err
+				}
+			}
+		}
 		return tx.Create(&model.Version{Version: version}).Error
 	}); err != nil {
 		global.Logger.Error("save database version failed: ", err)
@@ -366,6 +429,7 @@ func Migrate(version uint) {
 		is_admin := true
 		admin := &model.User{
 			Username: "admin",
+			AuthSource: model.AuthSourceLocal,
 			Nickname: "Admin",
 			Status:   model.COMMON_STATUS_ENABLE,
 			IsAdmin:  &is_admin,

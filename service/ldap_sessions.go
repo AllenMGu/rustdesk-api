@@ -1,0 +1,148 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/lejianwen/rustdesk-api/v2/model"
+)
+
+// The live check is intentionally not cached: a successful directory check
+// is required for each new authenticated API request. The worker also checks
+// idle sessions; its interval is not a bound on the duration of a full sweep.
+const ldapSessionSweepInterval = time.Minute
+
+// Limit directory traffic from authenticated requests as well as the sweep.
+// Saturation denies the request rather than accepting stale authorization.
+var ldapSessionChecks = make(chan struct{}, 8)
+
+func (us *UserService) sessionAccountAllowed(user *model.User) bool {
+	if user == nil || user.Id == 0 || !us.CheckUserEnable(user) {
+		return false
+	}
+	var directory *LdapService
+	if AllService != nil {
+		directory = AllService.LdapService
+	}
+	switch user.AuthSource {
+	case model.AuthSourceLocal, model.AuthSourceOAuth:
+		return true
+	case "":
+		// Legacy accounts cannot safely be classified by a missing password,
+		// matching email address, or an LDAP lookup that returns no result.
+		// Require an authoritative LDAP login when directory auth is enabled.
+		return !directory.Enabled()
+	case model.AuthSourceLDAP:
+		if directory == nil {
+			return false
+		}
+		return directory.checkSessionAccount(user)
+	default:
+		return false
+	}
+}
+
+func (ls *LdapService) checkSessionAccount(user *model.User) bool {
+	select {
+	case ldapSessionChecks <- struct{}{}:
+		defer func() { <-ldapSessionChecks }()
+	default:
+		return false
+	}
+	cfg := ls.currentConfig()
+	if !cfg.Enable {
+		return false
+	}
+	remote, err := ls.getUserInfoByUsername(cfg, user.Username)
+	if err == nil && (remote == nil || !strings.EqualFold(remote.Username, user.Username)) {
+		err = ErrLdapUserNotFound
+	}
+	admin := false
+	if err == nil {
+		admin, err = ls.authorizeLDAPUser(cfg, remote)
+	}
+	// A transient lookup error also denies access, but does not destroy every
+	// session during a directory outage. Definitive denial and role changes
+	// revoke all sessions, and require a fresh login.
+	denied := errors.Is(err, ErrLdapUserNotFound) ||
+		errors.Is(err, ErrLdapUserDisabled) ||
+		errors.Is(err, ErrLdapUserNotAllowed)
+	managedRole := cfg.User.Sync || strings.TrimSpace(cfg.User.AdminGroup) != ""
+	roleChanged := err == nil && managedRole && (user.IsAdmin == nil || *user.IsAdmin != admin)
+	if denied || roleChanged {
+		if deleteErr := (&UserService{}).FlushToken(user); deleteErr != nil && Logger != nil {
+			Logger.WithError(deleteErr).Warn("LDAP session revocation failed; access denied")
+		}
+		return false
+	}
+	if err != nil {
+		return false
+	}
+	// Do not accept a check that raced a settings change or account edit.
+	// Comparing the immutable config snapshots also covers live rollback.
+	if *ls.currentConfig() != *cfg {
+		return false
+	}
+	var current model.User
+	if err := DB.First(&current, user.Id).Error; err != nil ||
+		current.AuthSource != model.AuthSourceLDAP ||
+		current.Username != user.Username ||
+		current.Status != model.COMMON_STATUS_ENABLE ||
+		current.IsAdmin == nil || user.IsAdmin == nil ||
+		*current.IsAdmin != *user.IsAdmin {
+		return false
+	}
+	*user = current
+	return true
+}
+
+// RunSessionReconciliation checks LDAP accounts that still have unexpired
+// sessions, including idle clients. It is started after migration by the
+// server command, not by service construction or password-reset commands.
+func (ls *LdapService) RunSessionReconciliation(ctx context.Context) {
+	ticker := time.NewTicker(ldapSessionSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ls.reconcileSessions(ctx)
+		}
+	}
+}
+
+func (ls *LdapService) reconcileSessions(ctx context.Context) {
+	var lastID uint
+	for ctx.Err() == nil {
+		var users []model.User
+		live := DB.Model(&model.UserToken{}).Select("1").
+			Where("user_tokens.user_id = users.id AND user_tokens.expired_at > ?", time.Now().Unix())
+		err := DB.WithContext(ctx).Where("users.id > ? AND auth_source = ?", lastID, model.AuthSourceLDAP).
+			Where("EXISTS (?)", live).Order("users.id ASC").Limit(100).Find(&users).Error
+		if err != nil {
+			if Logger != nil {
+				Logger.WithError(err).Warn("LDAP session reconciliation query failed")
+			}
+			return
+		}
+		for i := range users {
+			if ctx.Err() != nil {
+				return
+			}
+			if users[i].Status != model.COMMON_STATUS_ENABLE {
+				if err := (&UserService{}).FlushToken(&users[i]); err != nil && Logger != nil {
+					Logger.WithError(err).Warn("Disabled account session revocation failed")
+				}
+			} else {
+				ls.checkSessionAccount(&users[i])
+			}
+			lastID = users[i].Id
+		}
+		if len(users) < 100 {
+			return
+		}
+	}
+}
