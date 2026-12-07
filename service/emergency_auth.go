@@ -35,7 +35,7 @@ func (us *UserService) SyncEmergencyAdminAccounts() error {
 		return nil
 	}
 	for _, configured := range AllService.LdapService.currentConfig().EmergencyLocalAdminUsers {
-		username := us.formatUsername(configured)
+		username := normalizeEmergencyUsername(configured)
 		if username == "" {
 			continue
 		}
