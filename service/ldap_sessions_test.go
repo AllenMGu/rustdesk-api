@@ -139,6 +139,9 @@ func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T
 		t.Fatal(err)
 	}
 	us := &UserService{}
+	if err := us.SyncEmergencyAdminAccounts(); err != nil {
+		t.Fatal(err)
+	}
 	addToken := func(token string) {
 		t.Helper()
 		if err := DB.Create(&model.UserToken{UserId: user.Id, Token: token, ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
@@ -173,4 +176,45 @@ func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T
 	cfg.EmergencyLocalAdmin = false
 	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
 	assertRevoked("before-switch-disable")
+}
+
+func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_admin_marker_persists?mode=memory&cache=shared")
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	admin := true
+	user := model.User{Username: "breakglass", AuthSource: model.AuthSourceLocal, IsAdmin: &admin, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	if err := us.SyncEmergencyAdminAccounts(); err != nil {
+		t.Fatal(err)
+	}
+	var marked model.User
+	if err := DB.First(&marked, user.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !marked.IsEmergencyAdmin {
+		t.Fatal("startup sync did not persist emergency account marker")
+	}
+	if err := DB.Create(&model.UserToken{UserId: user.Id, Token: "persisted-emergency-session", ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing the deployment allowlist must not erase the durable marker.
+	cfg.EmergencyLocalAdminUsers = nil
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	if got, _ := us.InfoByAccessToken("persisted-emergency-session"); got.Id != 0 {
+		t.Fatalf("session survived emergency allowlist removal: %+v", got)
+	}
+	var count int64
+	if err := DB.Model(&model.UserToken{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("sessions after allowlist removal = %d, err=%v", count, err)
+	}
+	if err := us.Delete(&marked); err == nil {
+		t.Fatal("persistently reserved emergency account was deleted through the application")
+	}
 }
