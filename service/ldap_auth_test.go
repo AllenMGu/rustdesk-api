@@ -340,7 +340,7 @@ func TestEmergencyLocalAdminRequiresExplicitAllowlistAndAuditsAttempts(t *testin
 	cfg.EmergencyLocalAdmin = true
 	cfg.EmergencyLocalAdminUsers = []string{"BreakGlass"}
 	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
-		return nil, errors.New("injected LDAP outage")
+		return nil, errors.Join(ErrLdapConnectFailed, errors.New("injected LDAP outage"))
 	}, nil)
 	us := &UserService{}
 	meta := EmergencyAuthMetadata{ClientIP: "192.0.2.10", Client: model.LoginLogClientApp, Platform: "windows"}
