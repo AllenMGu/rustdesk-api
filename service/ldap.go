@@ -87,13 +87,17 @@ func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 
 // IsEmergencyLocalAdminUsername checks the deployment-owned exact username
 // allowlist. It reserves these names even while break-glass login is disabled.
+func normalizeEmergencyUsername(username string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(username), " ", ""))
+}
+
 func emergencyLocalAdminUsernameInConfig(cfg *config.Ldap, username string) bool {
-	username = strings.TrimSpace(username)
+	username = normalizeEmergencyUsername(username)
 	if cfg == nil || username == "" {
 		return false
 	}
 	for _, allowed := range cfg.EmergencyLocalAdminUsers {
-		if strings.EqualFold(strings.TrimSpace(allowed), username) {
+		if normalizeEmergencyUsername(allowed) == username {
 			return true
 		}
 	}
