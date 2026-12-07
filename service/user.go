@@ -253,6 +253,9 @@ func (us *UserService) Logout(u *model.User, token string) error {
 
 // Delete 删除用户和oauth信息
 func (us *UserService) Delete(u *model.User) error {
+	if u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(u.Username)) {
+		return errors.New("Emergency local administrator accounts cannot be deleted through the application")
+	}
 	userCount := us.getAdminUserCount()
 	if userCount <= 1 && us.IsAdmin(u) {
 		return errors.New("The last admin user cannot be deleted")
@@ -295,6 +298,9 @@ func (us *UserService) Delete(u *model.User) error {
 // Update 更新
 func (us *UserService) Update(u *model.User) error {
 	currentUser := us.InfoById(u.Id)
+	if currentUser.IsEmergencyAdmin && us.formatUsername(u.Username) != currentUser.Username {
+		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
+	}
 	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
 	if us.IsAdmin(currentUser) {
 		adminCount := us.getAdminUserCount()
@@ -356,7 +362,7 @@ func (us *UserService) InfoByOauthId(op string, openId string) *model.User {
 		return nil
 	}
 	u := us.InfoById(ut.UserId)
-	if u.Id == 0 || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(u.Username)) {
+	if u.Id == 0 || u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(u.Username)) {
 		return nil
 	}
 	return u
@@ -369,7 +375,7 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	ut := AllService.OauthService.UserThirdInfo(op, oauthUser.OpenId)
 	if ut.Id != 0 {
 		existing := us.InfoById(ut.UserId)
-		if existing.Id > 0 && AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(existing.Username) {
+		if existing.Id > 0 && (existing.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(existing.Username))) {
 			return ErrEmergencyAdminOAuthBinding, nil
 		}
 		return nil, existing
@@ -396,7 +402,7 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 			user = us.InfoByEmail(email)
 		}
 		if user.Id != 0 {
-			if AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(user.Username) {
+			if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(user.Username)) {
 				return ErrEmergencyAdminOAuthBinding, user
 			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
