@@ -298,7 +298,8 @@ func (us *UserService) Delete(u *model.User) error {
 // Update 更新
 func (us *UserService) Update(u *model.User) error {
 	currentUser := us.InfoById(u.Id)
-	if currentUser.IsEmergencyAdmin && us.formatUsername(u.Username) != currentUser.Username {
+	if (currentUser.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(currentUser.Username))) &&
+		us.formatUsername(u.Username) != currentUser.Username {
 		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
 	}
 	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
