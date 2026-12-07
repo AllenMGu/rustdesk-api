@@ -25,7 +25,8 @@ import (
 )
 
 // Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 269
+const DatabaseVersion = 270
+const ldapSessionSourceVersion = 270
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
@@ -48,6 +49,8 @@ var rootCmd = &cobra.Command{
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		global.Logger.Info("API SERVER START")
+		// Start only after schema initialization; CLI commands do not start a worker.
+		go service.AllService.LdapService.RunSessionReconciliation(cmd.Context())
 		http.ApiInit()
 	},
 }
@@ -335,6 +338,19 @@ func Migrate(version uint) {
 				return fmt.Errorf("migrate device release policy: %w", err)
 			}
 		}
+		if version >= ldapSessionSourceVersion {
+			var previous int64
+			if err := tx.Model(&model.Version{}).Where("version >= ?", ldapSessionSourceVersion).Count(&previous).Error; err != nil {
+				return err
+			}
+			// Historical accounts have no reliable source marker. Invalidate
+			// pre-upgrade sessions once; require fresh authentication.
+			if previous == 0 {
+				if err := tx.Where("1 = 1").Delete(&model.UserToken{}).Error; err != nil {
+					return err
+				}
+			}
+		}
 		return tx.Create(&model.Version{Version: version}).Error
 	}); err != nil {
 		global.Logger.Error("save database version failed: ", err)
@@ -366,6 +382,7 @@ func Migrate(version uint) {
 		is_admin := true
 		admin := &model.User{
 			Username: "admin",
+			AuthSource: model.AuthSourceLocal,
 			Nickname: "Admin",
 			Status:   model.COMMON_STATUS_ENABLE,
 			IsAdmin:  &is_admin,
