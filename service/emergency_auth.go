@@ -34,6 +34,12 @@ func SyncEmergencyAdminAccounts() error {
 	if AllService == nil || AllService.LdapService == nil {
 		return nil
 	}
+	if DB == nil || !DB.Migrator().HasColumn(&model.User{}, "is_emergency_admin") {
+		return errors.New("database migration 272 is required before starting the API")
+	}
+	if !DB.Migrator().HasTable(&model.EmergencyAuthAudit{}) {
+		return errors.New("emergency authentication audit table is missing; database migration 271 is required")
+	}
 	for _, configured := range AllService.LdapService.currentConfig().EmergencyLocalAdminUsers {
 		username := normalizeEmergencyUsername(configured)
 		if username == "" {
