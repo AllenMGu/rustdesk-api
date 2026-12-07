@@ -527,10 +527,14 @@ func (ls *LdapService) getUserInfoByEmail(cfg *config.Ldap, email string) (*Ldap
 	if err != nil {
 		return nil, errors.Join(ErrLdapSearchFailed, err)
 	}
-	if len(sr.Entries) != 1 {
+	switch len(sr.Entries) {
+	case 0:
 		return nil, ErrLdapUserNotFound
+	case 1:
+		return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
+	default:
+		return nil, ErrLdapUserAmbiguous
 	}
-	return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
 }
 
 func (ls *LdapService) GetUserInfoByEmailLocal(email string) (*model.User, error) {
