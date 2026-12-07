@@ -127,7 +127,7 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 
 	username = us.formatUsername(username)
 	localAdmin := us.InfoByUsername(username)
-	if localAdmin.Id > 0 && ldapService.IsEmergencyLocalAdminUsername(username) && !localAdmin.IsEmergencyAdmin {
+	if localAdmin.Id > 0 && ldapService.IsEmergencyLocalAdminAccount(localAdmin) && !localAdmin.IsEmergencyAdmin {
 		if err := DB.Model(localAdmin).UpdateColumn("is_emergency_admin", true).Error; err != nil {
 			if auditErr := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeDenied, "emergency_marker_sync_failed"); auditErr != nil && Logger != nil {
 				Logger.WithError(auditErr).Error("failed to persist emergency marker failure audit")
@@ -136,7 +136,7 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 		}
 		localAdmin.IsEmergencyAdmin = true
 	}
-	if !ldapService.IsEmergencyLocalAdminUsername(username) {
+	if !ldapService.IsEmergencyLocalAdminAccount(localAdmin) {
 		// Record attempts by existing local administrators that try to use the
 		// fallback without being explicitly allowlisted.
 		if localAdmin.Id > 0 && localAdmin.AuthSource == model.AuthSourceLocal &&
