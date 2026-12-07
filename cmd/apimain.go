@@ -25,7 +25,7 @@ import (
 )
 
 // Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 271
+const DatabaseVersion = 272
 const ldapSessionSourceVersion = 270
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
@@ -274,6 +274,9 @@ func InitGlobal() {
 	global.RateLimiter = utils.NewRateLimiter()
 	global.DeviceRateLimiter = utils.NewRateLimiter()
 	DatabaseAutoUpdate()
+	if err := service.AllService.UserService.SyncEmergencyAdminAccounts(); err != nil {
+		global.Logger.Fatalf("sync emergency administrator accounts failed: %v", err)
+	}
 }
 
 func DatabaseAutoUpdate() {
