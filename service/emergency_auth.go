@@ -1,0 +1,190 @@
+package service
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/lejianwen/rustdesk-api/v2/utils"
+	"gorm.io/gorm"
+)
+
+var ErrLdapEmergencyAccountReserved = errors.New("LDAP username is reserved for a local emergency administrator")
+
+const (
+	emergencyAuthOutcomeSuccess = "success"
+	emergencyAuthOutcomeDenied  = "denied"
+)
+
+type EmergencyAuthMetadata struct {
+	ClientIP string
+	Client   string
+	Platform string
+}
+
+func (us *UserService) authenticateLocalPassword(username, password string) *model.User {
+	u := &model.User{}
+	if err := DB.Where("username = ?", username).First(u).Error; err != nil || u.Id == 0 || u.AuthSource == model.AuthSourceLDAP {
+		return &model.User{}
+	}
+	ok, newHash, err := utils.VerifyPassword(u.Password, password)
+	if err != nil || !ok {
+		return &model.User{}
+	}
+	if newHash != "" {
+		if err := DB.Model(u).Update("password", newHash).Error; err != nil {
+			return &model.User{}
+		}
+		u.Password = newHash
+	}
+	return u
+}
+
+func emergencyFallbackEligible(err error) bool {
+	// A known LDAP account with a bad password, disabled status, denied group
+	// membership, or failed permission sync must never fall back to local auth.
+	return errors.Is(err, ErrLdapUserNotFound) ||
+		errors.Is(err, ErrLdapSearchFailed) ||
+		errors.Is(err, ErrLdapConnectFailed) ||
+		errors.Is(err, ErrLdapBindService)
+}
+
+func emergencyFallbackReason(err error) string {
+	switch {
+	case errors.Is(err, ErrLdapEmergencyAccountReserved):
+		return "directory_name_conflict"
+	case errors.Is(err, ErrLdapPermissionSyncFailed), errors.Is(err, ErrLdapUserSyncFailed):
+		return "directory_authorization_error"
+	case errors.Is(err, ErrLdapUserDisabled):
+		return "directory_account_disabled"
+	case errors.Is(err, ErrLdapUserNotAllowed):
+		return "directory_group_denied"
+	case errors.Is(err, ErrLdapPasswordNotMatch):
+		return "directory_password_rejected"
+	case errors.Is(err, ErrLdapUserNotFound):
+		return "ldap_user_not_found"
+	case errors.Is(err, ErrLdapSearchFailed), errors.Is(err, ErrLdapConnectFailed), errors.Is(err, ErrLdapBindService):
+		return "ldap_unavailable"
+	default:
+		return "directory_auth_rejected"
+	}
+}
+
+func (us *UserService) emergencyLocalLogin(username, password string, ldapErr error, meta EmergencyAuthMetadata) *model.User {
+	ldapService := AllService.LdapService
+	if ldapService == nil || !ldapService.IsEmergencyLocalAdminUsername(username) {
+		return &model.User{}
+	}
+
+	localAdmin := us.InfoByUsername(username)
+	reason := emergencyFallbackReason(ldapErr)
+	allowed := ldapService.EmergencyLocalAdminAllowed(username)
+	if !allowed {
+		reason = "emergency_fallback_disabled"
+	} else if !emergencyFallbackEligible(ldapErr) {
+		// Do not permit a local password to override an LDAP policy decision.
+	} else if localAdmin.Id == 0 {
+		reason = "local_account_missing"
+	} else if localAdmin.AuthSource != model.AuthSourceLocal {
+		reason = "local_account_source_mismatch"
+	} else if localAdmin.IsAdmin == nil || !*localAdmin.IsAdmin {
+		reason = "local_account_not_admin"
+	} else if localAdmin.Status != model.COMMON_STATUS_ENABLE {
+		reason = "local_account_disabled"
+	} else if strings.TrimSpace(localAdmin.Password) == "" {
+		reason = "local_password_not_configured"
+	} else {
+		ok, newHash, err := utils.VerifyPassword(localAdmin.Password, password)
+		if err != nil || !ok {
+			reason = "local_password_rejected"
+		} else if newHash != "" {
+			if err := DB.Model(localAdmin).Update("password", newHash).Error; err != nil {
+				reason = "local_password_upgrade_failed"
+			} else {
+				localAdmin.Password = newHash
+			}
+		} else {
+			if err := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeSuccess, "ldap_unavailable"); err != nil {
+				if Logger != nil {
+					Logger.WithError(err).Error("emergency local authentication denied because its audit record could not be persisted")
+				}
+				return &model.User{}
+			}
+			if Logger != nil {
+				Logger.WithFields(map[string]interface{}{
+					"user_id": localAdmin.Id,
+					"username": localAdmin.Username,
+					"client_ip": meta.ClientIP,
+				}).Warn("emergency local administrator authentication succeeded")
+			}
+			return localAdmin
+		}
+	}
+
+	if err := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeDenied, reason); err != nil && Logger != nil {
+		Logger.WithError(err).Error("failed to persist denied emergency local authentication audit")
+	}
+	return &model.User{}
+}
+
+func (us *UserService) recordEmergencyAuthAudit(user *model.User, username string, meta EmergencyAuthMetadata, outcome, reason string) error {
+	entry := &model.EmergencyAuthAudit{
+		Username: strings.TrimSpace(username),
+		ClientIP: strings.TrimSpace(meta.ClientIP),
+		Client:   strings.TrimSpace(meta.Client),
+		Platform: strings.TrimSpace(meta.Platform),
+		Outcome:  outcome,
+		Reason:   reason,
+	}
+	if user != nil {
+		entry.UserId = user.Id
+	}
+	if DB == nil {
+		return errors.New("database is unavailable")
+	}
+	return DB.Create(entry).Error
+}
+
+// ListEmergencyAuthAudits returns read-only audit records for administrators.
+// The page size is capped so the endpoint cannot request an unbounded result.
+func ListEmergencyAuthAudits(page, pageSize uint, username, outcome string) (*model.EmergencyAuthAuditList, error) {
+	if page == 0 {
+		page = 1
+	}
+	if pageSize == 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	if page > 1000000 {
+		return nil, errors.New("page is out of range")
+	}
+	if outcome != "" && outcome != emergencyAuthOutcomeSuccess && outcome != emergencyAuthOutcomeDenied {
+		return nil, errors.New("invalid audit outcome")
+	}
+
+	query := DB.Model(&model.EmergencyAuthAudit{})
+	if username = strings.TrimSpace(username); username != "" {
+		query = query.Where("username LIKE ?", "%"+username+"%")
+	}
+	if outcome != "" {
+		query = query.Where("outcome = ?", outcome)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, err
+	}
+	result := &model.EmergencyAuthAuditList{}
+	if err := query.Order("id DESC").Offset(int((page - 1) * pageSize)).Limit(int(pageSize)).Find(&result.Audits).Error; err != nil {
+		return nil, err
+	}
+	result.Page = int64(page)
+	result.PageSize = int64(pageSize)
+	result.Total = total
+	return result, nil
+}
+
+// Keep GORM's not-found sentinel available to tests that inject a missing
+// emergency account without leaking it into authentication response text.
+var _ = gorm.ErrRecordNotFound
