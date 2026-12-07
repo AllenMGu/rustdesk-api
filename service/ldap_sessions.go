@@ -19,12 +19,30 @@ const ldapSessionSweepInterval = time.Minute
 var ldapSessionChecks = make(chan struct{}, 8)
 
 func (us *UserService) sessionAccountAllowed(user *model.User) bool {
-	if user == nil || user.Id == 0 || !us.CheckUserEnable(user) {
+	if user == nil || user.Id == 0 {
 		return false
 	}
 	var directory *LdapService
 	if AllService != nil {
 		directory = AllService.LdapService
+	}
+	emergencyAccount := directory != nil && directory.Enabled() &&
+		directory.IsEmergencyLocalAdminUsername(user.Username)
+	if !us.CheckUserEnable(user) {
+		if emergencyAccount {
+			us.revokeEmergencyAdminSessions(user)
+		}
+		return false
+	}
+	if emergencyAccount {
+		allowed := directory.EmergencyLocalAdminAllowed(user.Username) &&
+			user.AuthSource == model.AuthSourceLocal &&
+			user.IsAdmin != nil && *user.IsAdmin
+		if !allowed {
+			us.revokeEmergencyAdminSessions(user)
+			return false
+		}
+		return true
 	}
 	switch user.AuthSource {
 	case model.AuthSourceLocal, model.AuthSourceOAuth:
@@ -33,7 +51,7 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		// Legacy accounts cannot safely be classified by a missing password,
 		// matching email address, or an LDAP lookup that returns no result.
 		// Require an authoritative LDAP login when directory auth is enabled.
-		return !directory.Enabled()
+		return directory == nil || !directory.Enabled()
 	case model.AuthSourceLDAP:
 		if directory == nil {
 			return false
@@ -41,6 +59,12 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		return directory.checkSessionAccount(user)
 	default:
 		return false
+	}
+}
+
+func (us *UserService) revokeEmergencyAdminSessions(user *model.User) {
+	if err := us.FlushToken(user); err != nil && Logger != nil {
+		Logger.WithError(err).Warn("failed to revoke invalid emergency administrator sessions")
 	}
 }
 
