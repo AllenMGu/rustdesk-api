@@ -12,6 +12,7 @@ import (
 )
 
 var ErrLdapEmergencyAccountReserved = errors.New("LDAP username is reserved for a local emergency administrator")
+var ErrLdapUserAmbiguous = errors.New("LDAP user lookup returned multiple entries")
 var ErrEmergencyAdminOAuthBinding = errors.New("OAuth binding is forbidden for a local emergency administrator")
 
 const (
@@ -69,6 +70,8 @@ func emergencyFallbackReason(err error) string {
 	switch {
 	case errors.Is(err, ErrLdapEmergencyAccountReserved):
 		return "directory_name_conflict"
+	case errors.Is(err, ErrLdapUserAmbiguous):
+		return "directory_identity_ambiguous"
 	case errors.Is(err, ErrLdapPermissionSyncFailed), errors.Is(err, ErrLdapUserSyncFailed):
 		return "directory_authorization_error"
 	case errors.Is(err, ErrLdapUserDisabled):
