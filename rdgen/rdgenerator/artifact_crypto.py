@@ -8,6 +8,7 @@ import hmac
 import os
 import shutil
 import stat
+import struct
 import sys
 import uuid
 import zipfile
@@ -32,6 +33,29 @@ def derive_artifact_password(master_password: str, build_uuid: str) -> bytes:
     message = b"rdgen-artifact-v1:" + normalized_uuid.encode("ascii")
     digest = hmac.new(master_password.encode("utf-8"), message, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=")
+
+
+def _require_aes256_encryption(member: zipfile.ZipInfo) -> None:
+    """Reject ordinary ZIP entries; only WinZip AES-256 entries are accepted."""
+    if not member.flag_bits & 0x1:
+        raise ValueError("Encrypted artifact entry is not encrypted")
+    extra = member.extra or b""
+    offset = 0
+    while offset + 4 <= len(extra):
+        field_id, field_size = struct.unpack_from("<HH", extra, offset)
+        offset += 4
+        field = extra[offset : offset + field_size]
+        if len(field) != field_size:
+            break
+        if (
+            field_id == 0x9901
+            and field_size == 7
+            and field[2:4] == b"AE"
+            and field[4] == 3
+        ):
+            return
+        offset += field_size
+    raise ValueError("Encrypted artifact entry must use AES-256 encryption")
 
 
 def _safe_member_name(member: zipfile.ZipInfo) -> str:
@@ -111,6 +135,7 @@ def decrypt_archive(
             for member in members:
                 if member.is_dir():
                     continue
+                _require_aes256_encryption(member)
                 name = _safe_member_name(member)
                 if validate_name is not None and not validate_name(name):
                     raise ValueError(f"Encrypted artifact contains an unexpected output: {name}")
