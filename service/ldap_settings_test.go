@@ -23,6 +23,7 @@ func testLDAPConfig() config.Ldap {
 		OperationTimeout:    10 * time.Second,
 		NestedGroups:        true,
 		EmergencyLocalAdmin: true,
+		EmergencyLocalAdminUsers: []string{"breakglass"},
 		User: config.LdapUser{
 			Filter:     "(objectClass=user)",
 			Username:   "sAMAccountName,userPrincipalName",
@@ -217,5 +218,26 @@ func TestLDAPValidateMultipleUsernameAttributes(t *testing.T) {
 	cfg.User.Username = "sAMAccountName)(uid=*"
 	if err := service.ValidateConfig(&cfg); err == nil {
 		t.Fatal("invalid username attribute was accepted")
+	}
+}
+
+func TestLDAPSettingsPreserveDeploymentEmergencyAdminAllowlist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ldap-settings.json")
+	t.Setenv(settingsPathEnvironment, path)
+	t.Setenv(settingsKeyEnvironment, "emergency-allowlist-settings-test-key")
+
+	base := testLDAPConfig()
+	manager := newLDAPConfigManager(base, nil)
+	editable := editableLDAPConfig(base)
+	editable.EmergencyLocalAdmin = false
+	if _, err := manager.save(LdapSaveRequest{Config: editable, BindPassword: "secret"}); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+	got := manager.config().EmergencyLocalAdminUsers
+	if len(got) != 1 || got[0] != "breakglass" {
+		t.Fatalf("deployment allowlist was not preserved: %#v", got)
+	}
+	if manager.config().EmergencyLocalAdmin {
+		t.Fatal("frontend setting was not applied")
 	}
 }
