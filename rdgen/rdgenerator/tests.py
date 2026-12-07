@@ -1,19 +1,23 @@
-import json
 import io
+import json
 import zipfile
 from datetime import timedelta
-
-import pyzipper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
+
+import pyzipper
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from .artifact_crypto import decrypt_archive, derive_artifact_password, encrypt_files
+from .artifact_crypto import (
+    decrypt_archive,
+    derive_artifact_password,
+    encrypt_files,
+)
 from .custom_config import build_custom_config
 from .forms import GenerateForm
 from .github_artifacts import (
@@ -466,9 +470,6 @@ class ArtifactStorageTests(SimpleTestCase):
             self.assertEqual(b"binary", b"".join(allowed.streaming_content))
 
 
-
-
-
 class ArtifactCryptoTests(SimpleTestCase):
     build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
 
@@ -497,14 +498,19 @@ class ArtifactCryptoTests(SimpleTestCase):
             source.write_bytes(b"private client payload")
             encrypted = root / "client.aes.zip"
             output = root / "decrypted"
-            names = encrypt_files([source], encrypted, self.build_id, TEST_ZIP_PASSWORD)
+            names = encrypt_files(
+                [source], encrypted, self.build_id, TEST_ZIP_PASSWORD
+            )
             self.assertEqual(["client.exe"], names)
             self.assertNotIn(b"private client payload", encrypted.read_bytes())
             decrypted = decrypt_archive(
                 encrypted, output, self.build_id, TEST_ZIP_PASSWORD
             )
             self.assertEqual(["client.exe"], decrypted)
-            self.assertEqual(b"private client payload", (output / "client.exe").read_bytes())
+            self.assertEqual(
+                b"private client payload",
+                (output / "client.exe").read_bytes(),
+            )
             with self.assertRaisesRegex(ValueError, "Unable to decrypt"):
                 decrypt_archive(
                     encrypted,
