@@ -54,8 +54,8 @@ func emergencyFallbackEligible(err error) bool {
 		return false
 	}
 	// A generic search/configuration error is not sufficient evidence that
-	// the directory is unavailable. Only transport failures and explicit
-	// LDAP busy/unavailable responses may activate the break-glass path.
+	// the directory is unavailable. Only transport failures may activate
+	// the break-glass path.
 	var networkError net.Error
 	if errors.As(err, &networkError) || errors.Is(err, io.EOF) ||
 		errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
@@ -96,6 +96,7 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 		return &model.User{}
 	}
 
+	username = us.formatUsername(username)
 	localAdmin := us.InfoByUsername(username)
 	if !ldapService.IsEmergencyLocalAdminUsername(username) {
 		// Record attempts by existing local administrators that try to use the
