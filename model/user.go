@@ -12,7 +12,8 @@ type User struct {
 	Email    string `json:"email" gorm:"default:'';not null;index"`
 	// Email	string     	`json:"email" `
 	Password string     `json:"-" gorm:"default:'';not null;"`
-	AuthSource string   `json:"-" gorm:"size:16;default:'';not null;"` // empty = legacy, not classified
+	AuthSource       string   `json:"-" gorm:"size:16;default:'';not null;"` // empty = legacy, not classified
+	IsEmergencyAdmin bool     `json:"-" gorm:"default:false;not null;index"`
 	Nickname string     `json:"nickname" gorm:"default:'';not null;"`
 	Avatar   string     `json:"avatar" gorm:"default:'';not null;"`
 	GroupId  uint       `json:"group_id" gorm:"default:0;not null;index"`
