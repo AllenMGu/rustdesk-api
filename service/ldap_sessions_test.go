@@ -139,7 +139,7 @@ func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T
 		t.Fatal(err)
 	}
 	us := &UserService{}
-	if err := us.SyncEmergencyAdminAccounts(); err != nil {
+	if err := SyncEmergencyAdminAccounts(); err != nil {
 		t.Fatal(err)
 	}
 	addToken := func(token string) {
