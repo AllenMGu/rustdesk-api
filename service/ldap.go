@@ -213,7 +213,7 @@ func (ls *LdapService) connectAndBind(cfg *config.Ldap, username, password strin
 	return conn, nil
 }
 
-func (ls *LdapService) connectAndBindAdmin(cfg *config.Ldap) (*ldap.Conn, error) {
+func (ls *LdapService) connectAndBindAdmin(cfg *config.Ldap) (ldapConnection, error) {
 	return ls.connectAndBind(cfg, cfg.BindDn, cfg.BindPassword)
 }
 
