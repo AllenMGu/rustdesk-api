@@ -138,7 +138,7 @@ def decrypt_archive(
                 _require_aes256_encryption(member)
                 name = _safe_member_name(member)
                 if validate_name is not None and not validate_name(name):
-                    raise ValueError(f"Encrypted artifact contains an unexpected output: {name}")
+                    continue
                 if name in names:
                     raise ValueError(f"Encrypted artifact contains a duplicate output: {name}")
                 output = destination / name
