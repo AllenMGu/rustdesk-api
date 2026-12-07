@@ -47,44 +47,22 @@ func (us *UserService) InfoByOpenid(openid string) *model.User {
 }
 
 // InfoByUsernamePassword 根据用户名密码取用户信息
-func (us *UserService) InfoByUsernamePassword(username, password string) *model.User {
-	if AllService.LdapService.Enabled() {
+func (us *UserService) InfoByUsernamePassword(username, password string, metadata ...EmergencyAuthMetadata) *model.User {
+	var auditMeta EmergencyAuthMetadata
+	if len(metadata) > 0 {
+		auditMeta = metadata[0]
+	}
+	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.Enabled() {
 		u, err := AllService.LdapService.Authenticate(username, password)
 		if err == nil {
 			return u
 		}
-		Logger.Errorf("LDAP authentication failed, %v", err)
-		// Permission or local-user synchronization failures are not an LDAP
-		// availability event. A stale local administrator must never be issued
-		// a session when the current LDAP role could not be established.
-		if errors.Is(err, ErrLdapPermissionSyncFailed) || errors.Is(err, ErrLdapUserSyncFailed) {
-			return &model.User{}
+		if Logger != nil {
+			Logger.WithError(err).Warn("LDAP password authentication failed")
 		}
-
-		// LDAP failures must not silently fall back to an ordinary local user
-		// with the same name. Only an existing local administrator may use its
-		// local password as an explicitly enabled break-glass login.
-		localAdmin := us.InfoByUsername(username)
-		if !AllService.LdapService.EmergencyLocalAdminEnabled() ||
-			localAdmin.Id == 0 || localAdmin.AuthSource != model.AuthSourceLocal || localAdmin.IsAdmin == nil || !*localAdmin.IsAdmin {
-			return &model.User{}
-		}
-		Logger.Warn("LDAP authentication failed; trying the local emergency administrator")
+		return us.emergencyLocalLogin(username, password, err, auditMeta)
 	}
-	u := &model.User{}
-	DB.Where("username = ?", username).First(u)
-	if u.Id == 0 || u.AuthSource == model.AuthSourceLDAP {
-		return &model.User{}
-	}
-	ok, newHash, err := utils.VerifyPassword(u.Password, password)
-	if err != nil || !ok {
-		return &model.User{}
-	}
-	if newHash != "" {
-		DB.Model(u).Update("password", newHash)
-		u.Password = newHash
-	}
-	return u
+	return us.authenticateLocalPassword(username, password)
 }
 
 // InfoByAccesstoken 根据accesstoken取用户信息
@@ -275,6 +253,15 @@ func (us *UserService) Logout(u *model.User, token string) error {
 
 // Delete 删除用户和oauth信息
 func (us *UserService) Delete(u *model.User) error {
+	if u == nil || u.Id == 0 {
+		return errors.New("Invalid user")
+	}
+	if current := us.InfoById(u.Id); current.Id != 0 {
+		u = current
+	}
+	if u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(u)) {
+		return errors.New("Emergency local administrator accounts cannot be deleted through the application")
+	}
 	userCount := us.getAdminUserCount()
 	if userCount <= 1 && us.IsAdmin(u) {
 		return errors.New("The last admin user cannot be deleted")
@@ -317,6 +304,10 @@ func (us *UserService) Delete(u *model.User) error {
 // Update 更新
 func (us *UserService) Update(u *model.User) error {
 	currentUser := us.InfoById(u.Id)
+	if (currentUser.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(currentUser))) &&
+		us.formatUsername(u.Username) != currentUser.Username {
+		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
+	}
 	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
 	if us.IsAdmin(currentUser) {
 		adminCount := us.getAdminUserCount()
@@ -378,7 +369,7 @@ func (us *UserService) InfoByOauthId(op string, openId string) *model.User {
 		return nil
 	}
 	u := us.InfoById(ut.UserId)
-	if u.Id == 0 {
+	if u.Id == 0 || u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(u)) {
 		return nil
 	}
 	return u
@@ -390,7 +381,11 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	defer Lock.UnLock("registerByOauth")
 	ut := AllService.OauthService.UserThirdInfo(op, oauthUser.OpenId)
 	if ut.Id != 0 {
-		return nil, us.InfoById(ut.UserId)
+		existing := us.InfoById(ut.UserId)
+		if existing.Id > 0 && (existing.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(existing))) {
+			return ErrEmergencyAdminOAuthBinding, nil
+		}
+		return nil, existing
 	}
 	err, oauthType := AllService.OauthService.GetTypeByOp(op)
 	if err != nil {
@@ -414,6 +409,9 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 			user = us.InfoByEmail(email)
 		}
 		if user.Id != 0 {
+			if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(user)) {
+				return ErrEmergencyAdminOAuthBinding, user
+			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
 			DB.Create(ut)
 			return nil, user
@@ -578,6 +576,9 @@ func (us *UserService) VerifyJWT(token string) (uint, error) {
 
 // IsUsernameExists 判断用户名是否存在, it will check the internal database and LDAP(if enabled)
 func (us *UserService) IsUsernameExists(username string) bool {
+	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(username) {
+		return true
+	}
 	return us.IsUsernameExistsLocal(username) || AllService.LdapService.IsUsernameExists(username)
 }
 

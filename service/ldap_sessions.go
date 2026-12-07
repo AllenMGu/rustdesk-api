@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -19,12 +20,35 @@ const ldapSessionSweepInterval = time.Minute
 var ldapSessionChecks = make(chan struct{}, 8)
 
 func (us *UserService) sessionAccountAllowed(user *model.User) bool {
-	if user == nil || user.Id == 0 || !us.CheckUserEnable(user) {
+	if user == nil || user.Id == 0 {
 		return false
 	}
 	var directory *LdapService
 	if AllService != nil {
 		directory = AllService.LdapService
+	}
+	emergencyAccount := user.IsEmergencyAdmin ||
+		(directory != nil && directory.Enabled() && emergencyLocalAdminUsernameInConfig(directory.currentConfig(), user.Username))
+	if !us.CheckUserEnable(user) {
+		if emergencyAccount {
+			us.revokeEmergencyAdminSessions(user)
+		}
+		return false
+	}
+	if emergencyAccount {
+		allowed := user.AuthSource == model.AuthSourceLocal &&
+			user.IsAdmin != nil && *user.IsAdmin
+		// When LDAP is enabled, the account must still be explicitly allowlisted
+		// and the break-glass master switch must remain enabled. When LDAP is
+		// disabled, local authentication is the configured normal auth mode.
+		if directory != nil && directory.Enabled() {
+			allowed = allowed && user.IsEmergencyAdmin && directory.EmergencyLocalAdminAllowed(user.Username)
+		}
+		if !allowed {
+			us.revokeEmergencyAdminSessions(user)
+			return false
+		}
+		return true
 	}
 	switch user.AuthSource {
 	case model.AuthSourceLocal, model.AuthSourceOAuth:
@@ -33,7 +57,7 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		// Legacy accounts cannot safely be classified by a missing password,
 		// matching email address, or an LDAP lookup that returns no result.
 		// Require an authoritative LDAP login when directory auth is enabled.
-		return !directory.Enabled()
+		return directory == nil || !directory.Enabled()
 	case model.AuthSourceLDAP:
 		if directory == nil {
 			return false
@@ -41,6 +65,12 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		return directory.checkSessionAccount(user)
 	default:
 		return false
+	}
+}
+
+func (us *UserService) revokeEmergencyAdminSessions(user *model.User) {
+	if err := us.FlushToken(user); err != nil && Logger != nil {
+		Logger.WithError(err).Warn("failed to revoke invalid emergency administrator sessions")
 	}
 }
 
@@ -82,7 +112,7 @@ func (ls *LdapService) checkSessionAccount(user *model.User) bool {
 	}
 	// Do not accept a check that raced a settings change or account edit.
 	// Comparing the immutable config snapshots also covers live rollback.
-	if *ls.currentConfig() != *cfg {
+	if !reflect.DeepEqual(ls.currentConfig(), cfg) {
 		return false
 	}
 	var current model.User
@@ -126,7 +156,7 @@ func (ls *LdapService) reconcileSessions(ctx context.Context) {
 			if Logger != nil {
 				Logger.WithError(err).Warn("LDAP session reconciliation query failed")
 			}
-			return
+			break
 		}
 		for i := range users {
 			if ctx.Err() != nil {
@@ -139,6 +169,40 @@ func (ls *LdapService) reconcileSessions(ctx context.Context) {
 			} else {
 				ls.checkSessionAccount(&users[i])
 			}
+			lastID = users[i].Id
+		}
+		if len(users) < 100 {
+			break
+		}
+	}
+	if ctx.Err() == nil {
+		ls.reconcileEmergencySessions(ctx)
+	}
+}
+
+// reconcileEmergencySessions proactively invalidates idle sessions for
+// persistently marked break-glass accounts after their allowlist, role, or
+// master switch is revoked.
+func (ls *LdapService) reconcileEmergencySessions(ctx context.Context) {
+	var lastID uint
+	for ctx.Err() == nil {
+		var users []model.User
+		live := DB.Model(&model.UserToken{}).Select("1").
+			Where("user_tokens.user_id = users.id AND user_tokens.expired_at > ?", time.Now().Unix())
+		err := DB.WithContext(ctx).Where("users.id > ? AND is_emergency_admin = ?", lastID, true).
+			Where("EXISTS (?)", live).Order("users.id ASC").Limit(100).Find(&users).Error
+		if err != nil {
+			if Logger != nil {
+				Logger.WithError(err).Warn("emergency administrator session reconciliation query failed")
+			}
+			return
+		}
+		us := &UserService{}
+		for i := range users {
+			if ctx.Err() != nil {
+				return
+			}
+			us.sessionAccountAllowed(&users[i])
 			lastID = users[i].Id
 		}
 		if len(users) < 100 {

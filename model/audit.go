@@ -44,3 +44,22 @@ type AuditFileList struct {
 	AuditFiles []*AuditFile `json:"list"`
 	Pagination
 }
+
+// EmergencyAuthAudit is an append-only audit record for attempts to use a
+// deployment-approved local break-glass account while LDAP authentication is enabled.
+type EmergencyAuthAudit struct {
+	IdModel
+	UserId   uint   `json:"user_id" gorm:"default:0;not null;index"`
+	Username string `json:"username" gorm:"size:128;default:'';not null;index"`
+	ClientIP string `json:"client_ip" gorm:"size:64;default:'';not null"`
+	Client   string `json:"client" gorm:"size:32;default:'';not null"`
+	Platform string `json:"platform" gorm:"size:64;default:'';not null"`
+	Outcome  string `json:"outcome" gorm:"size:16;default:'';not null;index"`
+	Reason   string `json:"reason" gorm:"size:64;default:'';not null"`
+	TimeModel
+}
+
+type EmergencyAuthAuditList struct {
+	Audits []*EmergencyAuthAudit `json:"list"`
+	Pagination
+}

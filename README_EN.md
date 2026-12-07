@@ -120,7 +120,16 @@ displaying data.Frontend code is available at [rustdesk-api-web](https://github.
     * Custom commands can be added
     * Custom commands can be executed
 
-11. **LDAP Support**: LDAP and Active Directory users can log in after an administrator configures the service. Saved settings are applied immediately, the bind password is encrypted with `RUSTDESK_API_SETTINGS_KEY`, environment-owned fields remain read-only, and user-supplied LDAP filter values are escaped. LDAP failures never fall back to ordinary same-name local users; an explicitly enabled local administrator remains available as a break-glass account.
+11. **LDAP Support**: LDAP and Active Directory users can log in after an administrator configures the service. Saved settings are applied immediately, the bind password is encrypted with `RUSTDESK_API_SETTINGS_KEY`, environment-owned fields remain read-only, and user-supplied LDAP filter values are escaped. LDAP failures never fall back to ordinary local users. Break-glass login is disabled by default and requires an exact deployment-owned username allowlist, a dedicated enabled local admin account, and a separate read-only application audit trail. Version 272 invalidates all existing sessions once more, requiring clients to sign in again. A durable emergency marker is synchronized at startup; removing the allowlist or disabling the switch revokes active sessions. Emergency accounts cannot be renamed or deleted through the application. Create the local account before adding its username to the allowlist; reserved names cannot be reused by normal local registration or OAuth registration/binding.
+
+    Configure a dedicated emergency username in `conf/config.yaml`; keep it absent from AD/OpenLDAP:
+    ```yaml
+    ldap:
+      emergency-local-admin: true
+      emergency-local-admin-users:
+        - breakglass-admin
+    ```
+    Only LDAP user-not-found or directory search/service-bind outages permit fallback. A bad LDAP password, disabled directory account, denied group membership, or permission-sync failure never does. Successful fallback is denied if its independent audit insert fails. Administrators can query the read-only audit API at `GET /api/admin/emergency_auth_audit/list`.
   
 ### Web Client:
 

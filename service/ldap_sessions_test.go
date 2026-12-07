@@ -121,3 +121,115 @@ func TestLDAPSessionSourceBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_admin_session_revoke?mode=memory&cache=shared")
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	admin := true
+	user := model.User{
+		Username: "breakglass",
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin: &admin,
+		Status: model.COMMON_STATUS_ENABLE,
+	}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	if err := SyncEmergencyAdminAccounts(); err != nil {
+		t.Fatal(err)
+	}
+	addToken := func(token string) {
+		t.Helper()
+		if err := DB.Create(&model.UserToken{UserId: user.Id, Token: token, ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertRevoked := func(token string) {
+		t.Helper()
+		got, _ := us.InfoByAccessToken(token)
+		if got.Id != 0 {
+			t.Fatalf("emergency session %q remained valid: %+v", token, got)
+		}
+		var count int64
+		if err := DB.Model(&model.UserToken{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("emergency sessions after revocation = %d, err=%v", count, err)
+		}
+	}
+
+	addToken("before-demotion")
+	if got, _ := us.InfoByAccessToken("before-demotion"); got.Id != user.Id {
+		t.Fatalf("valid emergency session was rejected: %+v", got)
+	}
+	if err := DB.Model(&model.User{}).Where("id = ?", user.Id).Update("is_admin", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertRevoked("before-demotion")
+
+	if err := DB.Model(&model.User{}).Where("id = ?", user.Id).Update("is_admin", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	addToken("before-switch-disable")
+	cfg.EmergencyLocalAdmin = false
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	assertRevoked("before-switch-disable")
+}
+
+func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_admin_marker_persists?mode=memory&cache=shared")
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	admin := true
+	user := model.User{Username: "breakglass", AuthSource: model.AuthSourceLocal, IsAdmin: &admin, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	if err := SyncEmergencyAdminAccounts(); err != nil {
+		t.Fatal(err)
+	}
+	var marked model.User
+	if err := DB.First(&marked, user.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !marked.IsEmergencyAdmin {
+		t.Fatal("startup sync did not persist emergency account marker")
+	}
+	if err := DB.Create(&model.UserToken{UserId: user.Id, Token: "persisted-emergency-session", ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing the deployment allowlist must not erase the durable marker.
+	cfg.EmergencyLocalAdminUsers = nil
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	AllService.LdapService.reconcileEmergencySessions(context.Background())
+	if got, _ := us.InfoByAccessToken("persisted-emergency-session"); got.Id != 0 {
+		t.Fatalf("session survived emergency allowlist removal: %+v", got)
+	}
+	var count int64
+	if err := DB.Model(&model.UserToken{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("sessions after allowlist removal = %d, err=%v", count, err)
+	}
+	if err := us.Delete(&marked); err == nil {
+		t.Fatal("persistently reserved emergency account was deleted through the application")
+	}
+	if err := us.Update(&model.User{IdModel: model.IdModel{Id: user.Id}, Username: "renamed-emergency", IsAdmin: &admin}); err == nil {
+		t.Fatal("persistently reserved emergency account was renamed through the application")
+	}
+	AllService.OauthService = &OauthService{}
+	third := model.UserThird{UserId: user.Id, OauthUser: model.OauthUser{OpenId: "old-emergency-oauth"}, Op: "google"}
+	if err := DB.Create(&third).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := us.InfoByOauthId("google", "old-emergency-oauth"); got != nil {
+		t.Fatalf("persistently reserved emergency account was still accessible through OAuth: %+v", got)
+	}
+	if err := AllService.OauthService.BindOauthUser(user.Id, &model.OauthUser{OpenId: "new-emergency-oauth"}, "google"); !errors.Is(err, ErrEmergencyAdminOAuthBinding) {
+		t.Fatalf("OAuth binding after allowlist removal = %v, want ErrEmergencyAdminOAuthBinding", err)
+	}
+}

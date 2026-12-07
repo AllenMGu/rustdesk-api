@@ -462,3 +462,33 @@ func TestDeviceReleasePolicyMigrationRollsBackBeforeRecordingVersion(t *testing.
 		t.Fatalf("successful retry wrote incorrect policies: released=%+v other=%+v", released, other)
 	}
 }
+
+func TestEmergencyAdminIsolationMigrationInvalidatesExistingSessions(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:emergency_admin_isolation_migration?mode=memory&cache=shared")
+	Migrate(271)
+	user := model.User{Username: "legacy-local-admin", AuthSource: model.AuthSourceLocal}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := model.UserToken{UserId: user.Id, Token: "pre-isolation-session", ExpiredAt: time.Now().Add(time.Hour).Unix()}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	Migrate(emergencyAdminIsolationVersion)
+
+	var count int64
+	if err := db.Model(&model.UserToken{}).Where("token = ?", "pre-isolation-session").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("pre-isolation session count after migration = %d, want 0", count)
+	}
+	var version model.Version
+	if err := db.Order("version DESC").First(&version).Error; err != nil {
+		t.Fatal(err)
+	}
+	if version.Version != emergencyAdminIsolationVersion {
+		t.Fatalf("migration version = %d, want %d", version.Version, emergencyAdminIsolationVersion)
+	}
+}
