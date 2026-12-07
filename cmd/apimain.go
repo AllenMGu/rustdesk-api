@@ -27,6 +27,7 @@ import (
 // Preserve administrator release decisions independently of initial-claim state.
 const DatabaseVersion = 272
 const ldapSessionSourceVersion = 270
+const emergencyAdminIsolationVersion = 272
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
@@ -396,6 +397,20 @@ func Migrate(version uint) {
 			}
 			// Historical accounts have no reliable source marker. Invalidate
 			// pre-upgrade sessions once; require fresh authentication.
+			if previous == 0 {
+				if err := tx.Where("1 = 1").Delete(&model.UserToken{}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		if version >= emergencyAdminIsolationVersion {
+			var previous int64
+			if err := tx.Model(&model.Version{}).Where("version >= ?", emergencyAdminIsolationVersion).Count(&previous).Error; err != nil {
+				return err
+			}
+			// The previous broad emergency fallback may have issued local
+			// sessions before the explicit allowlist/marker existed. Invalidate
+			// every existing session once so no pre-isolation token survives.
 			if previous == 0 {
 				if err := tx.Where("1 = 1").Delete(&model.UserToken{}).Error; err != nil {
 					return err
