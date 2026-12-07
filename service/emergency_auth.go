@@ -39,9 +39,13 @@ func SyncEmergencyAdminAccounts() error {
 		if username == "" {
 			continue
 		}
-		if err := DB.Model(&model.User{}).Where("LOWER(username) = ?", username).
-			UpdateColumn("is_emergency_admin", true).Error; err != nil {
-			return fmt.Errorf("mark emergency administrator %q: %w", username, err)
+		result := DB.Model(&model.User{}).Where("LOWER(username) = ?", username).
+			UpdateColumn("is_emergency_admin", true)
+		if result.Error != nil {
+			return fmt.Errorf("mark emergency administrator %q: %w", username, result.Error)
+		}
+		if result.RowsAffected == 0 && Logger != nil {
+			Logger.WithField("username", username).Warn("configured emergency administrator account was not found; create it before enabling break-glass login")
 		}
 	}
 	return nil
