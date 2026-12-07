@@ -121,3 +121,56 @@ func TestLDAPSessionSourceBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_admin_session_revoke?mode=memory&cache=shared")
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	admin := true
+	user := model.User{
+		Username: "breakglass",
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin: &admin,
+		Status: model.COMMON_STATUS_ENABLE,
+	}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	addToken := func(token string) {
+		t.Helper()
+		if err := DB.Create(&model.UserToken{UserId: user.Id, Token: token, ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertRevoked := func(token string) {
+		t.Helper()
+		got, _ := us.InfoByAccessToken(token)
+		if got.Id != 0 {
+			t.Fatalf("emergency session %q remained valid: %+v", token, got)
+		}
+		var count int64
+		if err := DB.Model(&model.UserToken{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("emergency sessions after revocation = %d, err=%v", count, err)
+		}
+	}
+
+	addToken("before-demotion")
+	if got, _ := us.InfoByAccessToken("before-demotion"); got.Id != user.Id {
+		t.Fatalf("valid emergency session was rejected: %+v", got)
+	}
+	if err := DB.Model(&model.User{}).Where("id = ?", user.Id).Update("is_admin", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertRevoked("before-demotion")
+
+	if err := DB.Model(&model.User{}).Where("id = ?", user.Id).Update("is_admin", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	addToken("before-switch-disable")
+	cfg.EmergencyLocalAdmin = false
+	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
+	assertRevoked("before-switch-disable")
+}
