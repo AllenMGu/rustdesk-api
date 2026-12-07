@@ -157,11 +157,11 @@ func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
 	seenEmergencyUsers := make(map[string]struct{}, len(cfg.EmergencyLocalAdminUsers))
 	normalizedEmergencyUsers := make([]string, 0, len(cfg.EmergencyLocalAdminUsers))
 	for _, username := range cfg.EmergencyLocalAdminUsers {
-		username = strings.TrimSpace(username)
+		username = normalizeEmergencyUsername(username)
 		if username == "" {
 			continue
 		}
-		key := strings.ToLower(username)
+		key := username
 		if _, exists := seenEmergencyUsers[key]; exists {
 			continue
 		}
