@@ -513,6 +513,37 @@ class ArtifactCryptoTests(SimpleTestCase):
                     TEST_ZIP_PASSWORD,
                 )
 
+    def test_rejects_unencrypted_zip_wrapped_as_encrypted_artifact(self):
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("ExampleRustDesk.exe", b"exe")
+            archive.writestr("ExampleRustDesk.msi", b"msi")
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, "w") as archive:
+            archive.writestr("rdgen-artifact.aes.zip", inner.getvalue())
+
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root),
+            ZIP_PASSWORD=TEST_ZIP_PASSWORD,
+        ):
+            from .github_artifacts import _download_artifacts
+
+            github_run = GithubRun(
+                uuid=self.build_id,
+                platform="windows",
+                filename="ExampleRustDesk",
+            )
+            with patch("rdgenerator.github_artifacts.requests.get") as get:
+                response = Mock()
+                response.iter_content.return_value = [outer.getvalue()]
+                response.raise_for_status.return_value = None
+                get.return_value = response
+                with self.assertRaisesRegex(ValueError, "AES-256 encryption"):
+                    _download_artifacts(
+                        [{"archive_download_url": "https://api.github.test/plain-inner.zip"}],
+                        github_run,
+                    )
+
     def test_rejects_plaintext_actions_artifacts(self):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as output:
