@@ -274,7 +274,7 @@ func InitGlobal() {
 	global.RateLimiter = utils.NewRateLimiter()
 	global.DeviceRateLimiter = utils.NewRateLimiter()
 	DatabaseAutoUpdate()
-	if err := service.AllService.UserService.SyncEmergencyAdminAccounts(); err != nil {
+	if err := service.SyncEmergencyAdminAccounts(); err != nil {
 		global.Logger.Fatalf("sync emergency administrator accounts failed: %v", err)
 	}
 }
