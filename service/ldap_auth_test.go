@@ -160,6 +160,37 @@ func TestLDAPRoleSyncIsMandatoryWhenProfileSyncIsDisabled(t *testing.T) {
 	}
 }
 
+func TestLDAPKeepsLocallyManagedAdminWhenNoAdminGroupIsConfigured(t *testing.T) {
+	setupLoginTestEnv(t, "file:ldap_local_admin_compat?mode=memory&cache=shared")
+
+	admin := true
+	user := &model.User{Username: "local-admin", IsAdmin: &admin}
+	if err := DB.Create(user).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := ldapAuthTestConfig()
+	cfg.User.Sync = false
+	ldapService := NewLdapService(cfg, nil)
+	mapped, err := ldapService.mapToLocalUserWithRole(&cfg, &LdapUser{
+		Username: "local-admin",
+	}, false)
+	if err != nil {
+		t.Fatalf("map LDAP user: %v", err)
+	}
+	if mapped.IsAdmin == nil || !*mapped.IsAdmin {
+		t.Fatalf("locally managed administrator role was unexpectedly removed: %+v", mapped.IsAdmin)
+	}
+
+	var stored model.User
+	if err := DB.Where("username = ?", "local-admin").First(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.IsAdmin == nil || !*stored.IsAdmin {
+		t.Fatalf("stored local administrator role was unexpectedly removed: %+v", stored.IsAdmin)
+	}
+}
+
 func TestLDAPPermissionSyncFailureBlocksEmergencyLocalFallback(t *testing.T) {
 	setupLoginTestEnv(t, "file:ldap_permission_fallback?mode=memory&cache=shared")
 
