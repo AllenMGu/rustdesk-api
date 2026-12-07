@@ -235,22 +235,9 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 	if err != nil {
 		return nil, err
 	}
-	if !ldapUser.Enabled {
-		return nil, ErrLdapUserDisabled
-	}
-
-	isAdmin, err := ls.isUserAdmin(cfg, ldapUser)
+	isAdmin, err := ls.authorizeLDAPUser(cfg, ldapUser)
 	if err != nil {
-		return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
-	}
-	if !isAdmin && cfg.User.AllowGroup != "" {
-		allowed, err := ls.isUserInGroup(cfg, ldapUser, cfg.User.AllowGroup)
-		if err != nil {
-			return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
-		}
-		if !allowed {
-			return nil, ErrLdapUserNotAllowed
-		}
+		return nil, err
 	}
 	if err := ls.verifyCredentials(cfg, ldapUser.Dn, password); err != nil {
 		return nil, err
@@ -260,6 +247,27 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 		return nil, errors.Join(ErrLdapToLocalUserFailed, err)
 	}
 	return user, nil
+}
+
+// authorizeLDAPUser is shared by password login, mapping, and session checks.
+func (ls *LdapService) authorizeLDAPUser(cfg *config.Ldap, user *LdapUser) (bool, error) {
+	if user == nil || !user.Enabled {
+		return false, ErrLdapUserDisabled
+	}
+	isAdmin, err := ls.isUserAdmin(cfg, user)
+	if err != nil {
+		return false, errors.Join(ErrLdapPermissionSyncFailed, err)
+	}
+	if !isAdmin && strings.TrimSpace(cfg.User.AllowGroup) != "" {
+		allowed, err := ls.isUserInGroup(cfg, user, cfg.User.AllowGroup)
+		if err != nil {
+			return false, errors.Join(ErrLdapPermissionSyncFailed, err)
+		}
+		if !allowed {
+			return false, ErrLdapUserNotAllowed
+		}
+	}
+	return isAdmin, nil
 }
 
 func (ls *LdapService) resolveGroupDN(cfg *config.Ldap, group string) (string, error) {
@@ -350,9 +358,9 @@ func (ls *LdapService) isUserInGroup(cfg *config.Ldap, ldapUser *LdapUser, group
 }
 
 func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.User, error) {
-	isAdmin, err := ls.isUserAdmin(cfg, lu)
+	isAdmin, err := ls.authorizeLDAPUser(cfg, lu)
 	if err != nil {
-		return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
+		return nil, err
 	}
 	return ls.mapToLocalUserWithRole(cfg, lu, isAdmin)
 }
@@ -367,32 +375,59 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
 	}
 
-	userService := &UserService{}
 	localUser := &model.User{}
-	err := DB.Where("username = ?", lu.Username).First(localUser).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		newUser := lu.ToUser(nil)
-		newUser.IsAdmin = &isAdmin
-		newUser.GroupId = 1
-		if err := DB.Create(newUser).Error; err != nil {
-			return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapCreateUserFailed, err)
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		err := tx.Where("username = ?", lu.Username).First(localUser).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			localUser = lu.ToUser(nil)
+			localUser.AuthSource = model.AuthSourceLDAP
+			localUser.IsAdmin = &isAdmin
+			localUser.GroupId = 1
+			if err := tx.Create(localUser).Error; err != nil {
+				return errors.Join(ErrLdapCreateUserFailed, err)
+			}
+			return nil
 		}
-		return newUser, nil
-	}
+		if err != nil {
+			return err
+		}
+
+		// Never re-enable an account disabled by a local administrator.
+		oldAdmin := localUser.IsAdmin != nil && *localUser.IsAdmin
+		managedRole := strings.TrimSpace(cfg.User.AdminGroup) != ""
+		updates := map[string]interface{}{"auth_source": model.AuthSourceLDAP}
+		if cfg.User.Sync {
+			localUser.Email = lu.Email
+			localUser.Nickname = lu.Name()
+			updates["email"] = lu.Email
+			updates["nickname"] = lu.Name()
+		}
+		if managedRole || cfg.User.Sync {
+			if oldAdmin && !isAdmin {
+				var count int64
+				if err := tx.Model(&model.User{}).Where("is_admin = ?", true).Count(&count).Error; err != nil {
+					return err
+				}
+				if count <= 1 {
+					return errors.New("The last admin user cannot be disabled or demoted")
+				}
+			}
+			localUser.IsAdmin = &isAdmin
+			updates["is_admin"] = isAdmin
+		}
+		if localUser.AuthSource != model.AuthSourceLDAP || oldAdmin != (localUser.IsAdmin != nil && *localUser.IsAdmin) {
+			if err := tx.Where("user_id = ?", localUser.Id).Delete(&model.UserToken{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(localUser).Updates(updates).Error; err != nil {
+			return err
+		}
+		localUser.AuthSource = model.AuthSourceLDAP
+		return nil
+	})
 	if err != nil {
 		return nil, errors.Join(ErrLdapUserSyncFailed, err)
-	}
-
-	if cfg.User.Sync {
-		lu.ToUser(localUser)
-	}
-	currentAdmin := localUser.IsAdmin != nil && *localUser.IsAdmin
-	adminGroupConfigured := strings.TrimSpace(cfg.User.AdminGroup) != ""
-	if cfg.User.Sync || (adminGroupConfigured && (localUser.IsAdmin == nil || currentAdmin != isAdmin)) {
-		localUser.IsAdmin = &isAdmin
-		if err := userService.Update(localUser); err != nil {
-			return nil, errors.Join(ErrLdapUserSyncFailed, err)
-		}
 	}
 	return localUser, nil
 }
