@@ -17,6 +17,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/config"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 )
 
 var (
@@ -34,18 +35,32 @@ var (
 	ErrLdapToLocalUserFailed = errors.New("LdapToLocalUserFailed")
 	ErrLdapCreateUserFailed  = errors.New("LdapCreateUserFailed")
 	ErrLdapPasswordNotMatch  = errors.New("PasswordNotMatch")
-	ErrLdapGroupNotFound     = errors.New("LdapGroupNotFound")
+	ErrLdapGroupNotFound        = errors.New("LdapGroupNotFound")
+	ErrLdapGroupAmbiguous       = errors.New("LdapGroupAmbiguous")
+	ErrLdapGroupLookupFailed    = errors.New("LdapGroupLookupFailed")
+	ErrLdapPermissionSyncFailed = errors.New("LdapPermissionSyncFailed")
+	ErrLdapUserSyncFailed       = errors.New("LdapUserSyncFailed")
+	ErrLdapUserNotAllowed       = errors.New("LdapUserNotAllowed")
 )
 
 const activeDirectoryMatchingRuleInChain = "1.2.840.113556.1.4.1941"
 
 var ldapAttributePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.-]*$`)
 
+// ldapConnection is the subset of the LDAP client used by authentication.
+// Keeping it as an interface allows deterministic failure-path tests.
+type ldapConnection interface {
+	Bind(username, password string) error
+	Search(searchRequest *ldap.SearchRequest) (*ldap.SearchResult, error)
+	Close() error
+}
+
 // LdapService authenticates users against an atomic LDAP configuration
 // snapshot. The snapshot can be replaced by the admin settings API without
 // racing concurrent logins.
 type LdapService struct {
 	configManager *ldapConfigManager
+	dialer        func(*config.Ldap) (ldapConnection, error)
 }
 
 func NewLdapService(base config.Ldap, logger *log.Logger) *LdapService {
@@ -147,7 +162,14 @@ func (ls *LdapService) tlsConfig(cfg *config.Ldap, parsedURL *url.URL) (*tls.Con
 	return tlsConfig, nil
 }
 
-func (ls *LdapService) dial(cfg *config.Ldap) (*ldap.Conn, error) {
+func (ls *LdapService) dial(cfg *config.Ldap) (ldapConnection, error) {
+	if ls != nil && ls.dialer != nil {
+		return ls.dialer(cfg)
+	}
+	return ls.dialLDAP(cfg)
+}
+
+func (ls *LdapService) dialLDAP(cfg *config.Ldap) (ldapConnection, error) {
 	parsedURL, err := url.Parse(cfg.Url)
 	if err != nil {
 		return nil, errors.Join(ErrUrlParseFailed, err)
@@ -173,7 +195,7 @@ func (ls *LdapService) dial(cfg *config.Ldap) (*ldap.Conn, error) {
 	return conn, nil
 }
 
-func (ls *LdapService) connectAndBind(cfg *config.Ldap, username, password string) (*ldap.Conn, error) {
+func (ls *LdapService) connectAndBind(cfg *config.Ldap, username, password string) (ldapConnection, error) {
 	conn, err := ls.dial(cfg)
 	if err != nil {
 		return nil, err
@@ -217,14 +239,23 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 		return nil, ErrLdapUserDisabled
 	}
 
-	isAdmin := ls.isUserAdmin(cfg, ldapUser)
-	if !isAdmin && cfg.User.AllowGroup != "" && !ls.isUserInGroup(cfg, ldapUser, cfg.User.AllowGroup) {
-		return nil, errors.New("user not in allowed group")
+	isAdmin, err := ls.isUserAdmin(cfg, ldapUser)
+	if err != nil {
+		return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
+	}
+	if !isAdmin && cfg.User.AllowGroup != "" {
+		allowed, err := ls.isUserInGroup(cfg, ldapUser, cfg.User.AllowGroup)
+		if err != nil {
+			return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
+		}
+		if !allowed {
+			return nil, ErrLdapUserNotAllowed
+		}
 	}
 	if err := ls.verifyCredentials(cfg, ldapUser.Dn, password); err != nil {
 		return nil, err
 	}
-	user, err := ls.mapToLocalUser(cfg, ldapUser)
+	user, err := ls.mapToLocalUserWithRole(cfg, ldapUser, isAdmin)
 	if err != nil {
 		return nil, errors.Join(ErrLdapToLocalUserFailed, err)
 	}
@@ -252,20 +283,30 @@ func (ls *LdapService) resolveGroupDN(cfg *config.Ldap, group string) (string, e
 		nil,
 	)
 	result, err := ls.searchResult(cfg, request)
-	if err != nil || len(result.Entries) != 1 {
-		return "", ErrLdapGroupNotFound
+	if err != nil {
+		return "", errors.Join(ErrLdapGroupLookupFailed, err)
 	}
-	return result.Entries[0].DN, nil
+	switch len(result.Entries) {
+	case 0:
+		return "", ErrLdapGroupNotFound
+	case 1:
+		return result.Entries[0].DN, nil
+	default:
+		return "", ErrLdapGroupAmbiguous
+	}
 }
 
-func (ls *LdapService) isUserInGroup(cfg *config.Ldap, ldapUser *LdapUser, group string) bool {
+func (ls *LdapService) isUserInGroup(cfg *config.Ldap, ldapUser *LdapUser, group string) (bool, error) {
+	if ldapUser == nil {
+		return false, errors.New("LDAP user is required for group membership lookup")
+	}
 	groupDN, err := ls.resolveGroupDN(cfg, group)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, memberOf := range ldapUser.MemberOf {
 		if strings.EqualFold(memberOf, groupDN) {
-			return true
+			return true, nil
 		}
 	}
 
@@ -281,8 +322,12 @@ func (ls *LdapService) isUserInGroup(cfg *config.Ldap, ldapUser *LdapUser, group
 			[]string{"dn"},
 			nil,
 		)
-		if result, err := ls.searchResult(cfg, request); err == nil && len(result.Entries) > 0 {
-			return true
+		result, err := ls.searchResult(cfg, request)
+		if err != nil {
+			return false, errors.Join(ErrLdapGroupLookupFailed, err)
+		}
+		if len(result.Entries) > 0 {
+			return true, nil
 		}
 	}
 
@@ -298,35 +343,53 @@ func (ls *LdapService) isUserInGroup(cfg *config.Ldap, ldapUser *LdapUser, group
 		nil,
 	)
 	result, err := ls.searchResult(cfg, request)
-	return err == nil && len(result.Entries) > 0
+	if err != nil {
+		return false, errors.Join(ErrLdapGroupLookupFailed, err)
+	}
+	return len(result.Entries) > 0, nil
 }
 
 func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.User, error) {
+	isAdmin, err := ls.isUserAdmin(cfg, lu)
+	if err != nil {
+		return nil, errors.Join(ErrLdapPermissionSyncFailed, err)
+	}
+	return ls.mapToLocalUserWithRole(cfg, lu, isAdmin)
+}
+
+// mapToLocalUserWithRole persists the current LDAP authorization role before
+// returning a local account. Profile synchronization is optional, but role
+// synchronization is mandatory so stale local administrator privileges are
+// never reused for an LDAP session.
+func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
+	if lu == nil || strings.TrimSpace(lu.Username) == "" {
+		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
+	}
+
 	userService := &UserService{}
-	localUser := userService.InfoByUsername(lu.Username)
-	isAdmin := ls.isUserAdmin(cfg, lu)
-	if localUser.Id == 0 {
+	localUser := &model.User{}
+	err := DB.Where("username = ?", lu.Username).First(localUser).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		newUser := lu.ToUser(nil)
 		newUser.IsAdmin = &isAdmin
 		newUser.GroupId = 1
 		if err := DB.Create(newUser).Error; err != nil {
-			return nil, errors.Join(ErrLdapCreateUserFailed, err)
+			return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapCreateUserFailed, err)
 		}
-		return userService.InfoByUsername(lu.Username), nil
+		return newUser, nil
+	}
+	if err != nil {
+		return nil, errors.Join(ErrLdapUserSyncFailed, err)
 	}
 
 	if cfg.User.Sync {
-		originalEmail := localUser.Email
-		originalNickname := localUser.Nickname
-		originalIsAdmin := localUser.IsAdmin
-		originalStatus := localUser.Status
 		lu.ToUser(localUser)
+	}
+	currentAdmin := localUser.IsAdmin != nil && *localUser.IsAdmin
+	if cfg.User.Sync || localUser.IsAdmin == nil || currentAdmin != isAdmin {
 		localUser.IsAdmin = &isAdmin
 		if err := userService.Update(localUser); err != nil {
-			localUser.Email = originalEmail
-			localUser.Nickname = originalNickname
-			localUser.IsAdmin = originalIsAdmin
-			localUser.Status = originalStatus
+			return nil, errors.Join(ErrLdapUserSyncFailed, err)
 		}
 	}
 	return localUser, nil
@@ -543,8 +606,11 @@ func (ls *LdapService) baseDnUser(cfg *config.Ldap) string {
 	return cfg.User.BaseDn
 }
 
-func (ls *LdapService) isUserAdmin(cfg *config.Ldap, ldapUser *LdapUser) bool {
-	return cfg.User.AdminGroup != "" && ls.isUserInGroup(cfg, ldapUser, cfg.User.AdminGroup)
+func (ls *LdapService) isUserAdmin(cfg *config.Ldap, ldapUser *LdapUser) (bool, error) {
+	if strings.TrimSpace(cfg.User.AdminGroup) == "" {
+		return false, nil
+	}
+	return ls.isUserInGroup(cfg, ldapUser, cfg.User.AdminGroup)
 }
 
 func (ls *LdapService) isUserEnabled(cfg *config.Ldap, ldapUser *LdapUser) bool {
@@ -681,8 +747,19 @@ func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 	user := ls.userResultToLdapUser(&cfg, searchResult.Entries[0])
 	result.User = user
 	result.Steps = append(result.Steps, LdapTestStep{Name: "user_search", Success: true, Message: "user found"})
-	result.IsAdmin = ls.isUserAdmin(&cfg, user)
-	result.IsAllowed = result.IsAdmin || cfg.User.AllowGroup == "" || ls.isUserInGroup(&cfg, user, cfg.User.AllowGroup)
+	result.IsAdmin, err = ls.isUserAdmin(&cfg, user)
+	if err != nil {
+		result.Steps = append(result.Steps, LdapTestStep{Name: "group_access", Message: err.Error()})
+		return result
+	}
+	result.IsAllowed = result.IsAdmin || cfg.User.AllowGroup == ""
+	if !result.IsAllowed {
+		result.IsAllowed, err = ls.isUserInGroup(&cfg, user, cfg.User.AllowGroup)
+		if err != nil {
+			result.Steps = append(result.Steps, LdapTestStep{Name: "group_access", Message: err.Error()})
+			return result
+		}
+	}
 	if !result.IsAllowed {
 		result.Steps = append(result.Steps, LdapTestStep{Name: "group_access", Message: "user is not in an allowed group"})
 		return result
