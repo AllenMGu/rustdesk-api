@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -111,7 +112,7 @@ func (ls *LdapService) checkSessionAccount(user *model.User) bool {
 	}
 	// Do not accept a check that raced a settings change or account edit.
 	// Comparing the immutable config snapshots also covers live rollback.
-	if *ls.currentConfig() != *cfg {
+	if !reflect.DeepEqual(ls.currentConfig(), cfg) {
 		return false
 	}
 	var current model.User
