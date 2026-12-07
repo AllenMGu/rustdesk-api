@@ -13,7 +13,7 @@ type AuditFileLogIds struct {
 	Ids []uint `json:"ids" validate:"required"`
 }
 
-// EmergencyAuthAuditQuery filters immutable break-glass authentication events.
+// EmergencyAuthAuditQuery filters read-only break-glass authentication events.
 type EmergencyAuthAuditQuery struct {
 	Username string `form:"username"`
 	Outcome  string `form:"outcome"`
