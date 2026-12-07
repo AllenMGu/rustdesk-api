@@ -40,9 +40,9 @@ The allowlist is deliberately excluded from the web LDAP settings API. Only expl
 
 Fallback is allowed only when the directory user is not found or the LDAP user search/service bind is unavailable. A known LDAP user's invalid password, disabled status, group denial, or permission/profile synchronization failure never falls back to local authentication. If LDAP is disabled by an operator, normal local authentication behavior applies to local accounts; this is a separate maintenance mode, not the break-glass path.
 
-Successful and denied attempts for allowlisted names are written to the separate `emergency_auth_audits` table with username, local user ID when known, client IP/type/platform, outcome and a fixed reason code. Passwords and password hashes are never recorded. A successful emergency login is denied if the audit insert fails. The table is read-only through the application API; administrators can query it at `GET /api/admin/emergency_auth_audit/list` (admin privilege required).
+Successful allowlisted attempts and denied fallback attempts by allowlisted or existing local-administrator accounts are written to the separate `emergency_auth_audits` table with username, local user ID when known, client IP/type/platform, outcome and a fixed reason code. Passwords and password hashes are never recorded. A successful emergency login is denied if the audit insert fails. The table is read-only through the application API; administrators can query it at `GET /api/admin/emergency_auth_audit/list` (admin privilege required).
 
-Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`. The allowlist is deployment-owned; changes require reloading/restarting the API process.
+Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`, and `not_allowlisted`. The allowlist is deployment-owned; changes require reloading/restarting the API process.
 
 ## Rollback
 
