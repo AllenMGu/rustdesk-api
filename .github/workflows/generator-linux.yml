@@ -645,10 +645,16 @@ jobs:
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
+          mapfile -t package_outputs < <(find ./output -maxdepth 1 -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' \) -print)
+          if [ "${package_outputs[*]}" = "" ]; then
+            echo "No supported Linux package outputs found" >&2
+            exit 1
+          fi
           python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt \
             --build-uuid "${{ inputs.build_uuid }}" \
             --output ./rdgen-artifact.aes.zip \
-            --files ./output/*
+            --files "${package_outputs[@]}"
 
       - name: Upload encrypted Linux package artifacts
         uses: actions/upload-artifact@v4
