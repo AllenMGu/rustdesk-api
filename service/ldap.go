@@ -85,6 +85,34 @@ func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 	return ls.currentConfig().EmergencyLocalAdmin
 }
 
+// IsEmergencyLocalAdminUsername checks the deployment-owned exact username
+// allowlist. It reserves these names even while break-glass login is disabled.
+func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return false
+	}
+	for _, allowed := range ls.currentConfig().EmergencyLocalAdminUsers {
+		if strings.EqualFold(strings.TrimSpace(allowed), username) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ls *LdapService) EmergencyLocalAdminAllowed(username string) bool {
+	cfg := ls.currentConfig()
+	if !cfg.EmergencyLocalAdmin || strings.TrimSpace(username) == "" {
+		return false
+	}
+	for _, allowed := range cfg.EmergencyLocalAdminUsers {
+		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(username)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (ls *LdapService) SettingsDocument() LdapSettingsDocument {
 	return ls.configManager.document()
 }
@@ -235,6 +263,9 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 	if err != nil {
 		return nil, err
 	}
+	if ls.IsEmergencyLocalAdminUsername(ldapUser.Username) {
+		return nil, ErrLdapEmergencyAccountReserved
+	}
 	isAdmin, err := ls.authorizeLDAPUser(cfg, ldapUser)
 	if err != nil {
 		return nil, err
@@ -373,6 +404,9 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
+	}
+	if ls.IsEmergencyLocalAdminUsername(lu.Username) {
+		return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapEmergencyAccountReserved)
 	}
 
 	localUser := &model.User{}
