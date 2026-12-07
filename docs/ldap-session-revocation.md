@@ -2,7 +2,7 @@
 
 ## Upgrade
 
-Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
+Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table; version 272 adds the persistent `users.is_emergency_admin` marker. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
 
 A successful LDAP account mapping marks that account as LDAP-managed. New local and independently registered OAuth accounts receive their respective source. Historical unclassified accounts cannot obtain or use API sessions while LDAP is enabled. Do not infer their origin from a blank password or a directory lookup returning no match.
 
@@ -42,7 +42,7 @@ Fallback is allowed only when the directory user is not found or the LDAP user s
 
 Successful allowlisted attempts and denied fallback attempts by allowlisted or existing local-administrator accounts are written to the separate `emergency_auth_audits` table with username, local user ID when known, client IP/type/platform, outcome and a fixed reason code. Passwords and password hashes are never recorded. A successful emergency login is denied if the audit insert fails. The table is read-only through the application API; administrators can query it at `GET /api/admin/emergency_auth_audit/list` (admin privilege required).
 
-Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`, and `not_allowlisted`. The allowlist is deployment-owned; changes require reloading/restarting the API process.
+Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`, `emergency_marker_sync_failed`, and `not_allowlisted`. At API startup, every existing database account named in the allowlist is permanently marked as an emergency account. The marker is not cleared when a username is later removed from the allowlist. With LDAP enabled, removing the name or disabling the master switch causes existing sessions to be rejected and flushed on their next use. The application also prevents emergency accounts from being renamed or deleted, and prevents OAuth login/binding even after the allowlist entry is removed. When LDAP is explicitly disabled, the system returns to its normal local-authentication mode. The allowlist is deployment-owned; changes require reloading/restarting the API process.
 
 ## Rollback
 
