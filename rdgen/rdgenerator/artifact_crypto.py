@@ -38,7 +38,7 @@ def derive_artifact_password(master_password: str, build_uuid: str) -> bytes:
 def _require_aes256_encryption(member: zipfile.ZipInfo) -> None:
     """Reject ordinary ZIP entries; only WinZip AES-256 entries are accepted."""
     if not member.flag_bits & 0x1:
-        raise ValueError("Encrypted artifact entry is not encrypted")
+        raise ValueError("Encrypted artifact entry must use AES-256 encryption; entry is not encrypted")
     extra = member.extra or b""
     offset = 0
     while offset + 4 <= len(extra):
