@@ -2,7 +2,7 @@
 
 ## Upgrade
 
-Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table; version 272 adds the persistent `users.is_emergency_admin` marker. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
+Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table; version 272 adds the persistent `users.is_emergency_admin` marker and invalidates all existing database sessions once more. All clients must sign in again after this upgrade. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
 
 A successful LDAP account mapping marks that account as LDAP-managed. New local and independently registered OAuth accounts receive their respective source. Historical unclassified accounts cannot obtain or use API sessions while LDAP is enabled. Do not infer their origin from a blank password or a directory lookup returning no match.
 
