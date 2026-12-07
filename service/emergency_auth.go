@@ -71,11 +71,23 @@ func emergencyFallbackReason(err error) string {
 
 func (us *UserService) emergencyLocalLogin(username, password string, ldapErr error, meta EmergencyAuthMetadata) *model.User {
 	ldapService := AllService.LdapService
-	if ldapService == nil || !ldapService.IsEmergencyLocalAdminUsername(username) {
+	if ldapService == nil {
 		return &model.User{}
 	}
 
 	localAdmin := us.InfoByUsername(username)
+	if !ldapService.IsEmergencyLocalAdminUsername(username) {
+		// Record attempts by existing local administrators that try to use the
+		// fallback without being explicitly allowlisted.
+		if localAdmin.Id > 0 && localAdmin.AuthSource == model.AuthSourceLocal &&
+			localAdmin.IsAdmin != nil && *localAdmin.IsAdmin {
+			if err := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeDenied, "not_allowlisted"); err != nil && Logger != nil {
+				Logger.WithError(err).Error("failed to persist non-allowlisted emergency login audit")
+			}
+		}
+		return &model.User{}
+	}
+
 	reason := emergencyFallbackReason(ldapErr)
 	allowed := ldapService.EmergencyLocalAdminAllowed(username)
 	if !allowed {
