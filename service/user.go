@@ -47,44 +47,22 @@ func (us *UserService) InfoByOpenid(openid string) *model.User {
 }
 
 // InfoByUsernamePassword 根据用户名密码取用户信息
-func (us *UserService) InfoByUsernamePassword(username, password string) *model.User {
-	if AllService.LdapService.Enabled() {
+func (us *UserService) InfoByUsernamePassword(username, password string, metadata ...EmergencyAuthMetadata) *model.User {
+	var auditMeta EmergencyAuthMetadata
+	if len(metadata) > 0 {
+		auditMeta = metadata[0]
+	}
+	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.Enabled() {
 		u, err := AllService.LdapService.Authenticate(username, password)
 		if err == nil {
 			return u
 		}
-		Logger.Errorf("LDAP authentication failed, %v", err)
-		// Permission or local-user synchronization failures are not an LDAP
-		// availability event. A stale local administrator must never be issued
-		// a session when the current LDAP role could not be established.
-		if errors.Is(err, ErrLdapPermissionSyncFailed) || errors.Is(err, ErrLdapUserSyncFailed) {
-			return &model.User{}
+		if Logger != nil {
+			Logger.WithError(err).Warn("LDAP password authentication failed")
 		}
-
-		// LDAP failures must not silently fall back to an ordinary local user
-		// with the same name. Only an existing local administrator may use its
-		// local password as an explicitly enabled break-glass login.
-		localAdmin := us.InfoByUsername(username)
-		if !AllService.LdapService.EmergencyLocalAdminEnabled() ||
-			localAdmin.Id == 0 || localAdmin.AuthSource != model.AuthSourceLocal || localAdmin.IsAdmin == nil || !*localAdmin.IsAdmin {
-			return &model.User{}
-		}
-		Logger.Warn("LDAP authentication failed; trying the local emergency administrator")
+		return us.emergencyLocalLogin(username, password, err, auditMeta)
 	}
-	u := &model.User{}
-	DB.Where("username = ?", username).First(u)
-	if u.Id == 0 || u.AuthSource == model.AuthSourceLDAP {
-		return &model.User{}
-	}
-	ok, newHash, err := utils.VerifyPassword(u.Password, password)
-	if err != nil || !ok {
-		return &model.User{}
-	}
-	if newHash != "" {
-		DB.Model(u).Update("password", newHash)
-		u.Password = newHash
-	}
-	return u
+	return us.authenticateLocalPassword(username, password)
 }
 
 // InfoByAccesstoken 根据accesstoken取用户信息
