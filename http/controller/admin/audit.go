@@ -212,6 +212,19 @@ func (a *Audit) BatchFileDelete(c *gin.Context) {
 }
 
 // EmergencyAuthList exposes read-only break-glass login attempts to administrators.
+// @Tags 应急认证审计
+// @Summary 应急本地管理员认证审计列表
+// @Description 查询本地应急管理员认证成功及拒绝记录，只读。
+// @Accept json
+// @Produce json
+// @Param page query int false "页码"
+// @Param page_size query int false "每页数量，最大 100"
+// @Param username query string false "用户名模糊匹配"
+// @Param outcome query string false "success 或 denied"
+// @Success 200 {object} response.Response{data=model.EmergencyAuthAuditList}
+// @Failure 500 {object} response.Response
+// @Router /admin/emergency_auth_audit/list [get]
+// @Security token
 func (a *Audit) EmergencyAuthList(c *gin.Context) {
 	query := &admin.EmergencyAuthAuditQuery{}
 	if err := c.ShouldBindQuery(query); err != nil {
