@@ -104,6 +104,10 @@ func emergencyLocalAdminUsernameInConfig(cfg *config.Ldap, username string) bool
 	return false
 }
 
+func (ls *LdapService) IsEmergencyLocalAdminAccount(user *model.User) bool {
+	return user != nil && (user.IsEmergencyAdmin || emergencyLocalAdminUsernameInConfig(ls.currentConfig(), user.Username))
+}
+
 func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
 	if emergencyLocalAdminUsernameInConfig(ls.currentConfig(), username) {
 		return true
