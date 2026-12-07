@@ -309,3 +309,118 @@ func TestLDAPConfigurationTestFailsWhenGroupLookupFails(t *testing.T) {
 		t.Fatalf("group access step incorrectly succeeded: %+v", result.Steps)
 	}
 }
+
+func TestEmergencyLocalAdminRequiresExplicitAllowlistAndAuditsAttempts(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_local_allowlist?mode=memory&cache=shared")
+	password, err := utils.EncryptPassword("local-emergency-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	localAdmin := &model.User{
+		Username: "breakglass",
+		Password: password,
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin: &admin,
+		Status: model.COMMON_STATUS_ENABLE,
+	}
+	ordinaryAdmin := &model.User{
+		Username: "ordinary-admin",
+		Password: password,
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin: &admin,
+		Status: model.COMMON_STATUS_ENABLE,
+	}
+	for _, user := range []*model.User{localAdmin, ordinaryAdmin} {
+		if err := DB.Create(user).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"BreakGlass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return nil, errors.New("injected LDAP outage")
+	}, nil)
+	us := &UserService{}
+	meta := EmergencyAuthMetadata{ClientIP: "192.0.2.10", Client: model.LoginLogClientApp, Platform: "windows"}
+
+	got := us.InfoByUsernamePassword("breakglass", "local-emergency-password", meta)
+	if got.Id != localAdmin.Id {
+		t.Fatalf("allowlisted emergency admin was not authenticated: %+v", got)
+	}
+	var success model.EmergencyAuthAudit
+	if err := DB.Where("username = ?", "breakglass").First(&success).Error; err != nil {
+		t.Fatal(err)
+	}
+	if success.Outcome != emergencyAuthOutcomeSuccess || success.Reason != "ldap_unavailable" ||
+		success.UserId != localAdmin.Id || success.ClientIP != meta.ClientIP || success.Client != meta.Client {
+		t.Fatalf("unexpected emergency success audit: %+v", success)
+	}
+
+	// A local administrator not listed in config must never use the fallback.
+	if got := us.InfoByUsernamePassword("ordinary-admin", "local-emergency-password", meta); got.Id != 0 {
+		t.Fatalf("non-allowlisted local administrator used emergency fallback: %+v", got)
+	}
+	var count int64
+	if err := DB.Model(&model.EmergencyAuthAudit{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("audit count after non-allowlisted login = %d, err=%v", count, err)
+	}
+
+	// A wrong local password is denied and independently audited.
+	if got := us.InfoByUsernamePassword("breakglass", "wrong-password", meta); got.Id != 0 {
+		t.Fatalf("wrong emergency password was accepted: %+v", got)
+	}
+	var denied model.EmergencyAuthAudit
+	if err := DB.Where("outcome = ?", emergencyAuthOutcomeDenied).First(&denied).Error; err != nil {
+		t.Fatal(err)
+	}
+	if denied.Reason != "local_password_rejected" || denied.UserId != localAdmin.Id {
+		t.Fatalf("unexpected emergency denial audit: %+v", denied)
+	}
+}
+
+func TestEmergencyLocalAdminAuditFailureBlocksLogin(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_local_audit_failure?mode=memory&cache=shared")
+	password, err := utils.EncryptPassword("local-emergency-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	localAdmin := &model.User{Username: "breakglass", Password: password, AuthSource: model.AuthSourceLocal, IsAdmin: &admin, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(localAdmin).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Exec("CREATE TRIGGER fail_emergency_audit BEFORE INSERT ON emergency_auth_audits BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;").Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return nil, errors.New("injected LDAP outage")
+	}, nil)
+	if got := (&UserService{}).InfoByUsernamePassword("breakglass", "local-emergency-password"); got.Id != 0 {
+		t.Fatalf("emergency login succeeded without a durable audit record: %+v", got)
+	}
+}
+
+func TestLDAPCannotClaimReservedEmergencyLocalUsername(t *testing.T) {
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	bindCalls := 0
+	ldapService := newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return &ldap.SearchResult{Entries: []*ldap.Entry{ldap.NewEntry(
+			"uid=breakglass,OU=Users,DC=example,DC=test",
+			map[string][]string{"uid": {"breakglass"}},
+		)}}, nil
+	}, &bindCalls)
+	_, err := ldapService.Authenticate("breakglass", "directory-password")
+	if !errors.Is(err, ErrLdapEmergencyAccountReserved) {
+		t.Fatalf("Authenticate error = %v, want reserved emergency username", err)
+	}
+	if bindCalls != 0 {
+		t.Fatalf("reserved local emergency username reached LDAP password bind: %d", bindCalls)
+	}
+}
