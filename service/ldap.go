@@ -87,12 +87,12 @@ func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 
 // IsEmergencyLocalAdminUsername checks the deployment-owned exact username
 // allowlist. It reserves these names even while break-glass login is disabled.
-func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
+func emergencyLocalAdminUsernameInConfig(cfg *config.Ldap, username string) bool {
 	username = strings.TrimSpace(username)
-	if username == "" {
+	if cfg == nil || username == "" {
 		return false
 	}
-	for _, allowed := range ls.currentConfig().EmergencyLocalAdminUsers {
+	for _, allowed := range cfg.EmergencyLocalAdminUsers {
 		if strings.EqualFold(strings.TrimSpace(allowed), username) {
 			return true
 		}
@@ -100,17 +100,13 @@ func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
 	return false
 }
 
+func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
+	return emergencyLocalAdminUsernameInConfig(ls.currentConfig(), username)
+}
+
 func (ls *LdapService) EmergencyLocalAdminAllowed(username string) bool {
 	cfg := ls.currentConfig()
-	if !cfg.EmergencyLocalAdmin || strings.TrimSpace(username) == "" {
-		return false
-	}
-	for _, allowed := range cfg.EmergencyLocalAdminUsers {
-		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(username)) {
-			return true
-		}
-	}
-	return false
+	return cfg.EmergencyLocalAdmin && emergencyLocalAdminUsernameInConfig(cfg, username)
 }
 
 func (ls *LdapService) SettingsDocument() LdapSettingsDocument {
@@ -263,7 +259,7 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 	if err != nil {
 		return nil, err
 	}
-	if ls.IsEmergencyLocalAdminUsername(ldapUser.Username) {
+	if emergencyLocalAdminUsernameInConfig(cfg, ldapUser.Username) {
 		return nil, ErrLdapEmergencyAccountReserved
 	}
 	isAdmin, err := ls.authorizeLDAPUser(cfg, ldapUser)
@@ -405,7 +401,7 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
 	}
-	if ls.IsEmergencyLocalAdminUsername(lu.Username) {
+	if emergencyLocalAdminUsernameInConfig(cfg, lu.Username) {
 		return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapEmergencyAccountReserved)
 	}
 
@@ -705,6 +701,17 @@ func (ls *LdapService) isUserEnabled(cfg *config.Ldap, ldapUser *LdapUser) bool 
 }
 
 func (ls *LdapService) ValidateConfig(cfg *config.Ldap) error {
+	if cfg == nil {
+		return errors.New("LDAP configuration is required")
+	}
+	for _, username := range cfg.EmergencyLocalAdminUsers {
+		if username == "" || len(username) > 128 || strings.ContainsAny(username, "*?") {
+			return errors.New("emergency local admin usernames must be explicit values of 1-128 characters without wildcards")
+		}
+	}
+	if cfg.Enable && cfg.EmergencyLocalAdmin && len(cfg.EmergencyLocalAdminUsers) == 0 {
+		return errors.New("emergency local admin fallback requires at least one emergency-local-admin-users entry")
+	}
 	if cfg.ConnectTimeout < time.Second || cfg.ConnectTimeout > 120*time.Second {
 		return errors.New("connect timeout must be between 1 and 120 seconds")
 	}
