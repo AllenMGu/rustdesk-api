@@ -431,3 +431,32 @@ func TestLDAPCannotClaimReservedEmergencyLocalUsername(t *testing.T) {
 		t.Fatalf("reserved local emergency username reached LDAP password bind: %d", bindCalls)
 	}
 }
+
+func TestEmergencyLocalAdminDoesNotFallbackOnGenericLDAPSearchError(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_generic_search_error?mode=memory&cache=shared")
+	password, err := utils.EncryptPassword("local-emergency-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	localAdmin := &model.User{Username: "breakglass", Password: password, AuthSource: model.AuthSourceLocal, IsAdmin: &admin, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(localAdmin).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return nil, errors.New("injected non-transport LDAP search/configuration error")
+	}, nil)
+	if got := (&UserService{}).InfoByUsernamePassword("breakglass", "local-emergency-password"); got.Id != 0 {
+		t.Fatalf("generic LDAP search error incorrectly activated emergency fallback: %+v", got)
+	}
+	var audit model.EmergencyAuthAudit
+	if err := DB.Where("reason = ?", "ldap_search_failed").First(&audit).Error; err != nil {
+		t.Fatal(err)
+	}
+	if audit.Outcome != emergencyAuthOutcomeDenied {
+		t.Fatalf("generic LDAP search error was not audited as denied: %+v", audit)
+	}
+}
