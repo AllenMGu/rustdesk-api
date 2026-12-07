@@ -30,7 +30,7 @@ type EmergencyAuthMetadata struct {
 // SyncEmergencyAdminAccounts permanently marks any existing account whose
 // username is deployment-reserved. The marker survives allowlist removal so
 // already-issued sessions can be revoked and the account cannot be repurposed.
-func (us *UserService) SyncEmergencyAdminAccounts() error {
+func SyncEmergencyAdminAccounts() error {
 	if AllService == nil || AllService.LdapService == nil {
 		return nil
 	}
@@ -39,7 +39,7 @@ func (us *UserService) SyncEmergencyAdminAccounts() error {
 		if username == "" {
 			continue
 		}
-		if err := DB.Model(&model.User{}).Where("username = ?", username).
+		if err := DB.Model(&model.User{}).Where("LOWER(username) = ?", username).
 			UpdateColumn("is_emergency_admin", true).Error; err != nil {
 			return fmt.Errorf("mark emergency administrator %q: %w", username, err)
 		}
