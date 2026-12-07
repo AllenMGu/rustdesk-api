@@ -217,4 +217,18 @@ func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testi
 	if err := us.Delete(&marked); err == nil {
 		t.Fatal("persistently reserved emergency account was deleted through the application")
 	}
+	if err := us.Update(&model.User{Id: user.Id, Username: "renamed-emergency", IsAdmin: &admin}); err == nil {
+		t.Fatal("persistently reserved emergency account was renamed through the application")
+	}
+	AllService.OauthService = &OauthService{}
+	third := model.UserThird{UserId: user.Id, OauthUser: model.OauthUser{OpenId: "old-emergency-oauth"}, Op: "google"}
+	if err := DB.Create(&third).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := us.InfoByOauthId("google", "old-emergency-oauth"); got != nil {
+		t.Fatalf("persistently reserved emergency account was still accessible through OAuth: %+v", got)
+	}
+	if err := AllService.OauthService.BindOauthUser(user.Id, &model.OauthUser{OpenId: "new-emergency-oauth"}, "google"); !errors.Is(err, ErrEmergencyAdminOAuthBinding) {
+		t.Fatalf("OAuth binding after allowlist removal = %v, want ErrEmergencyAdminOAuthBinding", err)
+	}
 }
