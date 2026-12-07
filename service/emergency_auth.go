@@ -6,7 +6,6 @@ import (
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
-	"gorm.io/gorm"
 )
 
 var ErrLdapEmergencyAccountReserved = errors.New("LDAP username is reserved for a local emergency administrator")
@@ -97,27 +96,30 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 		ok, newHash, err := utils.VerifyPassword(localAdmin.Password, password)
 		if err != nil || !ok {
 			reason = "local_password_rejected"
-		} else if newHash != "" {
-			if err := DB.Model(localAdmin).Update("password", newHash).Error; err != nil {
-				reason = "local_password_upgrade_failed"
-			} else {
-				localAdmin.Password = newHash
-			}
 		} else {
-			if err := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeSuccess, "ldap_unavailable"); err != nil {
-				if Logger != nil {
-					Logger.WithError(err).Error("emergency local authentication denied because its audit record could not be persisted")
+			if newHash != "" {
+				if err := DB.Model(localAdmin).Update("password", newHash).Error; err != nil {
+					reason = "local_password_upgrade_failed"
+				} else {
+					localAdmin.Password = newHash
 				}
-				return &model.User{}
 			}
-			if Logger != nil {
-				Logger.WithFields(map[string]interface{}{
-					"user_id": localAdmin.Id,
-					"username": localAdmin.Username,
-					"client_ip": meta.ClientIP,
-				}).Warn("emergency local administrator authentication succeeded")
+			if reason != "local_password_upgrade_failed" {
+				if err := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeSuccess, reason); err != nil {
+					if Logger != nil {
+						Logger.WithError(err).Error("emergency local authentication denied because its audit record could not be persisted")
+					}
+					return &model.User{}
+				}
+				if Logger != nil {
+					Logger.WithFields(map[string]interface{}{
+						"user_id": localAdmin.Id,
+						"username": localAdmin.Username,
+						"client_ip": meta.ClientIP,
+					}).Warn("emergency local administrator authentication succeeded")
+				}
+				return localAdmin
 			}
-			return localAdmin
 		}
 	}
 
@@ -185,6 +187,3 @@ func ListEmergencyAuthAudits(page, pageSize uint, username, outcome string) (*mo
 	return result, nil
 }
 
-// Keep GORM's not-found sentinel available to tests that inject a missing
-// emergency account without leaking it into authentication response text.
-var _ = gorm.ErrRecordNotFound
