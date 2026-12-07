@@ -494,7 +494,9 @@ jobs:
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          CUSTOM_CONFIG: ${{ env.custom }}
         run: |
+          echo "::add-mask::$CUSTOM_CONFIG"
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
@@ -505,7 +507,7 @@ jobs:
             mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
             cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
             cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
-            echo -n "${{ env.custom }}" | cat > ./flutter/assets/custom_.txt
+            printf '%s' "$CUSTOM_CONFIG" > ./flutter/assets/custom_.txt
             #sed -i '/^    - assets\//a\    - assets/custom_.txt' ./flutter/pubspec.yaml
             # build flutter
             pushd flutter
@@ -516,7 +518,7 @@ jobs:
               mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
               cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
-              echo -n "${{ env.custom }}" | cat > ./flutter/assets/custom_.txt
+              printf '%s' "$CUSTOM_CONFIG" > ./flutter/assets/custom_.txt
               #sed -i '/^    - assets\//a\    - assets/custom_.txt' ./flutter/pubspec.yaml
               # build flutter
               pushd flutter
@@ -527,7 +529,7 @@ jobs:
               mkdir -p ./flutter/android/app/src/main/jniLibs/x86_64
               cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86_64/
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
-              echo -n "${{ env.custom }}" | cat > ./flutter/assets/custom_.txt
+              printf '%s' "$CUSTOM_CONFIG" > ./flutter/assets/custom_.txt
               #sed -i '/^    - assets\//a\    - assets/custom_.txt' ./flutter/pubspec.yaml
               # build flutter
               pushd flutter
@@ -538,7 +540,7 @@ jobs:
               mkdir -p ./flutter/android/app/src/main/jniLibs/x86
               cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/i686-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86/
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
-              echo -n "${{ env.custom }}" | cat > ./flutter/assets/custom_.txt
+              printf '%s' "$CUSTOM_CONFIG" > ./flutter/assets/custom_.txt
               #sed -i '/^    - assets\//a\    - assets/custom_.txt' ./flutter/pubspec.yaml
               # build flutter
               pushd flutter
@@ -566,11 +568,22 @@ jobs:
           # override default build-tools version (29.0.3) -- optional
           BUILD_TOOLS_VERSION: "30.0.2"
 
-      - name: Upload Android artifact
+      - name: Encrypt RDGEN client artifact
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files "./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk"
+
+      - name: Upload encrypted Android artifact
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}-android-${{ matrix.job.arch }}
-          path: ./signed-apk/${{ env.filename }}-${{ matrix.job.arch }}.apk
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
