@@ -24,7 +24,7 @@ func setupLoginTestEnv(t *testing.T, dsn string) {
 		t.Fatalf("db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.LoginLog{}, &model.Peer{}, &model.PeerOwnershipAudit{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.LoginLog{}, &model.Peer{}, &model.PeerOwnershipAudit{}, &model.EmergencyAuthAudit{}); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
 
