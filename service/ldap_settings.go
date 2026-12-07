@@ -154,6 +154,21 @@ func newLDAPConfigManager(base config.Ldap, logger *log.Logger) *ldapConfigManag
 }
 
 func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
+	seenEmergencyUsers := make(map[string]struct{}, len(cfg.EmergencyLocalAdminUsers))
+	normalizedEmergencyUsers := make([]string, 0, len(cfg.EmergencyLocalAdminUsers))
+	for _, username := range cfg.EmergencyLocalAdminUsers {
+		username = strings.TrimSpace(username)
+		if username == "" {
+			continue
+		}
+		key := strings.ToLower(username)
+		if _, exists := seenEmergencyUsers[key]; exists {
+			continue
+		}
+		seenEmergencyUsers[key] = struct{}{}
+		normalizedEmergencyUsers = append(normalizedEmergencyUsers, username)
+	}
+	cfg.EmergencyLocalAdminUsers = normalizedEmergencyUsers
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = 5 * time.Second
 	}
@@ -165,6 +180,7 @@ func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
 
 func cloneLDAPConfig(cfg config.Ldap) *config.Ldap {
 	copy := cfg
+	copy.EmergencyLocalAdminUsers = append([]string(nil), cfg.EmergencyLocalAdminUsers...)
 	return &copy
 }
 
@@ -557,6 +573,9 @@ func ldapLockedFields() []string {
 }
 
 func applyLDAPEnvironmentOverrides(dst *config.Ldap, env config.Ldap) {
+	// The emergency-account allowlist is deployment-owned and never writable
+	// through the LDAP settings UI. Preserve it across settings saves/rollbacks.
+	dst.EmergencyLocalAdminUsers = append([]string(nil), env.EmergencyLocalAdminUsers...)
 	if ldapFieldLocked("enable") {
 		dst.Enable = env.Enable
 	}
