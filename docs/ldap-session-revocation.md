@@ -36,7 +36,7 @@ ldap:
     - breakglass-admin
 ```
 
-The allowlist is deliberately excluded from the web LDAP settings API. Only explicitly listed usernames can enter the emergency path, and the local database account must be enabled, marked `AuthSource=local`, have `IsAdmin=true`, and have a configured local password. Reserve these names exclusively for local emergency accounts; the same usernames must not exist in AD/OpenLDAP. If a directory object with a reserved name is found, LDAP authentication is rejected and local fallback is not attempted.
+The allowlist is deliberately excluded from the web LDAP settings API. Only explicitly listed usernames can enter the emergency path, and the local database account must be enabled, marked `AuthSource=local`, have `IsAdmin=true`, and have a configured local password. Create the dedicated local account before adding its name to the allowlist. Once reserved, the name cannot be reused by local account creation or OAuth registration/binding; existing OAuth links to a reserved emergency account are not accepted for login. Reserve these names exclusively for local emergency accounts; the same usernames must not exist in AD/OpenLDAP. If a directory object with a reserved name is found, LDAP authentication is rejected and local fallback is not attempted.
 
 Fallback is allowed only when the directory user is not found or the LDAP user search/service bind is unavailable. A known LDAP user's invalid password, disabled status, group denial, or permission/profile synchronization failure never falls back to local authentication. If LDAP is disabled by an operator, normal local authentication behavior applies to local accounts; this is a separate maintenance mode, not the break-glass path.
 
