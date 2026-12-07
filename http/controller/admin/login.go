@@ -79,7 +79,11 @@ func (ct *Login) Login(c *gin.Context) {
 		return
 	}
 	defer finish()
-	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password)
+	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password, service.EmergencyAuthMetadata{
+		ClientIP: clientIp,
+		Client:   model.LoginLogClientWebAdmin,
+		Platform: f.Platform,
+	})
 
 	if u.Id == 0 {
 		global.Logger.Warn(fmt.Sprintf("Login Fail: %s %s %s", "UsernameOrPasswordError", c.RemoteIP(), clientIp))
