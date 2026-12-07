@@ -12,6 +12,7 @@ import (
 )
 
 var ErrLdapEmergencyAccountReserved = errors.New("LDAP username is reserved for a local emergency administrator")
+var ErrEmergencyAdminOAuthBinding = errors.New("OAuth binding is forbidden for a local emergency administrator")
 
 const (
 	emergencyAuthOutcomeSuccess = "success"
