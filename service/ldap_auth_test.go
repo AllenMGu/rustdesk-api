@@ -460,3 +460,35 @@ func TestEmergencyLocalAdminDoesNotFallbackOnGenericLDAPSearchError(t *testing.T
 		t.Fatalf("generic LDAP search error was not audited as denied: %+v", audit)
 	}
 }
+
+func TestEmergencyLocalAdminDoesNotFallbackOnAmbiguousLDAPIdentity(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_ambiguous_directory_identity?mode=memory&cache=shared")
+	password, err := utils.EncryptPassword("local-emergency-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	localAdmin := &model.User{Username: "breakglass", Password: password, AuthSource: model.AuthSourceLocal, IsAdmin: &admin, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(localAdmin).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return &ldap.SearchResult{Entries: []*ldap.Entry{
+			ldap.NewEntry("uid=breakglass,OU=One,DC=example,DC=test", map[string][]string{"uid": {"breakglass"}}),
+			ldap.NewEntry("uid=breakglass,OU=Two,DC=example,DC=test", map[string][]string{"uid": {"breakglass"}}),
+		}}, nil
+	}, nil)
+	if got := (&UserService{}).InfoByUsernamePassword("breakglass", "local-emergency-password"); got.Id != 0 {
+		t.Fatalf("ambiguous LDAP identity incorrectly activated emergency fallback: %+v", got)
+	}
+	var audit model.EmergencyAuthAudit
+	if err := DB.Where("reason = ?", "directory_identity_ambiguous").First(&audit).Error; err != nil {
+		t.Fatal(err)
+	}
+	if audit.Outcome != emergencyAuthOutcomeDenied {
+		t.Fatalf("ambiguous directory identity was not audited as denied: %+v", audit)
+	}
+}
