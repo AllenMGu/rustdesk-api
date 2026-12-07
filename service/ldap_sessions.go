@@ -26,8 +26,8 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 	if AllService != nil {
 		directory = AllService.LdapService
 	}
-	emergencyAccount := directory != nil && directory.Enabled() &&
-		(user.IsEmergencyAdmin || directory.IsEmergencyLocalAdminUsername(user.Username))
+	emergencyAccount := user.IsEmergencyAdmin ||
+		(directory != nil && directory.Enabled() && directory.IsEmergencyLocalAdminUsername(user.Username))
 	if !us.CheckUserEnable(user) {
 		if emergencyAccount {
 			us.revokeEmergencyAdminSessions(user)
@@ -35,10 +35,14 @@ func (us *UserService) sessionAccountAllowed(user *model.User) bool {
 		return false
 	}
 	if emergencyAccount {
-		allowed := directory.EmergencyLocalAdminAllowed(user.Username) &&
-			user.IsEmergencyAdmin &&
-			user.AuthSource == model.AuthSourceLocal &&
+		allowed := user.AuthSource == model.AuthSourceLocal &&
 			user.IsAdmin != nil && *user.IsAdmin
+		// When LDAP is enabled, the account must still be explicitly allowlisted
+		// and the break-glass master switch must remain enabled. When LDAP is
+		// disabled, local authentication is the configured normal auth mode.
+		if directory != nil && directory.Enabled() {
+			allowed = allowed && user.IsEmergencyAdmin && directory.EmergencyLocalAdminAllowed(user.Username)
+		}
 		if !allowed {
 			us.revokeEmergencyAdminSessions(user)
 			return false
