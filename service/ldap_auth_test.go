@@ -20,7 +20,7 @@ type ldapAuthTestConnection struct {
 
 func (c *ldapAuthTestConnection) Bind(username, password string) error {
 	if c.bindCalls != nil {
-		*c.bindCalls++
+		(*c.bindCalls)++
 	}
 	return c.bindErr
 }
@@ -86,6 +86,7 @@ func TestLDAPAuthenticateFailsClosedOnGroupLookupErrors(t *testing.T) {
 		allowGroup string
 	}{
 		{name: "admin group lookup", adminGroup: adminGroupDN},
+		{name: "admin group name resolution", adminGroup: "RustDesk Admins"},
 		{name: "allow group lookup", allowGroup: allowGroupDN},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -133,6 +134,7 @@ func TestLDAPRoleSyncIsMandatoryWhenProfileSyncIsDisabled(t *testing.T) {
 
 	cfg := ldapAuthTestConfig()
 	cfg.User.Sync = false
+	cfg.User.AdminGroup = "CN=RustDesk Admins,OU=Groups,DC=example,DC=test"
 	ldapService := NewLdapService(cfg, nil)
 	mapped, err := ldapService.mapToLocalUserWithRole(&cfg, &LdapUser{
 		Username:  "ldap-user",
