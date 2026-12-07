@@ -1,7 +1,10 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 	"strings"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
@@ -42,10 +45,23 @@ func (us *UserService) authenticateLocalPassword(username, password string) *mod
 func emergencyFallbackEligible(err error) bool {
 	// A known LDAP account with a bad password, disabled status, denied group
 	// membership, or failed permission sync must never fall back to local auth.
-	return errors.Is(err, ErrLdapUserNotFound) ||
-		errors.Is(err, ErrLdapSearchFailed) ||
+	if errors.Is(err, ErrLdapUserNotFound) ||
 		errors.Is(err, ErrLdapConnectFailed) ||
-		errors.Is(err, ErrLdapBindService)
+		errors.Is(err, ErrLdapBindService) {
+		return true
+	}
+	if !errors.Is(err, ErrLdapSearchFailed) {
+		return false
+	}
+	// A generic search/configuration error is not sufficient evidence that
+	// the directory is unavailable. Only transport failures and explicit
+	// LDAP busy/unavailable responses may activate the break-glass path.
+	var networkError net.Error
+	if errors.As(err, &networkError) || errors.Is(err, io.EOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return false
 }
 
 func emergencyFallbackReason(err error) string {
@@ -62,8 +78,13 @@ func emergencyFallbackReason(err error) string {
 		return "directory_password_rejected"
 	case errors.Is(err, ErrLdapUserNotFound):
 		return "ldap_user_not_found"
-	case errors.Is(err, ErrLdapSearchFailed), errors.Is(err, ErrLdapConnectFailed), errors.Is(err, ErrLdapBindService):
+	case errors.Is(err, ErrLdapConnectFailed), errors.Is(err, ErrLdapBindService):
 		return "ldap_unavailable"
+	case errors.Is(err, ErrLdapSearchFailed):
+		if emergencyFallbackEligible(err) {
+			return "ldap_unavailable"
+		}
+		return "ldap_search_failed"
 	default:
 		return "directory_auth_rejected"
 	}
