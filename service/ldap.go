@@ -496,10 +496,14 @@ func (ls *LdapService) getUserInfoByUsername(cfg *config.Ldap, username string) 
 	if err != nil {
 		return nil, errors.Join(ErrLdapSearchFailed, err)
 	}
-	if len(sr.Entries) != 1 {
+	switch len(sr.Entries) {
+	case 0:
 		return nil, ErrLdapUserNotFound
+	case 1:
+		return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
+	default:
+		return nil, ErrLdapUserAmbiguous
 	}
-	return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
 }
 
 func (ls *LdapService) GetUserInfoByUsernameLocal(username string) (*model.User, error) {
