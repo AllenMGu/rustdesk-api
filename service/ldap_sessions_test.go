@@ -190,7 +190,7 @@ func TestEmergencyAdminMarkerSurvivesAllowlistRemovalAndRevokesSessions(t *testi
 		t.Fatal(err)
 	}
 	us := &UserService{}
-	if err := us.SyncEmergencyAdminAccounts(); err != nil {
+	if err := SyncEmergencyAdminAccounts(); err != nil {
 		t.Fatal(err)
 	}
 	var marked model.User
