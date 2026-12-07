@@ -357,10 +357,11 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 	return ls.mapToLocalUserWithRole(cfg, lu, isAdmin)
 }
 
-// mapToLocalUserWithRole persists the current LDAP authorization role before
-// returning a local account. Profile synchronization is optional, but role
-// synchronization is mandatory so stale local administrator privileges are
-// never reused for an LDAP session.
+// mapToLocalUserWithRole persists LDAP-managed authorization before returning
+// a local account. Profile synchronization follows User.Sync. When an LDAP
+// admin group is configured, its role is always synchronized even when profile
+// synchronization is disabled. Without an admin group, local admin roles remain
+// locally managed for backward compatibility.
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
@@ -386,7 +387,8 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 		lu.ToUser(localUser)
 	}
 	currentAdmin := localUser.IsAdmin != nil && *localUser.IsAdmin
-	if cfg.User.Sync || localUser.IsAdmin == nil || currentAdmin != isAdmin {
+	adminGroupConfigured := strings.TrimSpace(cfg.User.AdminGroup) != ""
+	if cfg.User.Sync || (adminGroupConfigured && (localUser.IsAdmin == nil || currentAdmin != isAdmin)) {
 		localUser.IsAdmin = &isAdmin
 		if err := userService.Update(localUser); err != nil {
 			return nil, errors.Join(ErrLdapUserSyncFailed, err)
