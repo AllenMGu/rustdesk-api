@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -24,6 +25,26 @@ type EmergencyAuthMetadata struct {
 	ClientIP string
 	Client   string
 	Platform string
+}
+
+// SyncEmergencyAdminAccounts permanently marks any existing account whose
+// username is deployment-reserved. The marker survives allowlist removal so
+// already-issued sessions can be revoked and the account cannot be repurposed.
+func (us *UserService) SyncEmergencyAdminAccounts() error {
+	if AllService == nil || AllService.LdapService == nil {
+		return nil
+	}
+	for _, configured := range AllService.LdapService.currentConfig().EmergencyLocalAdminUsers {
+		username := us.formatUsername(configured)
+		if username == "" {
+			continue
+		}
+		if err := DB.Model(&model.User{}).Where("username = ?", username).
+			UpdateColumn("is_emergency_admin", true).Error; err != nil {
+			return fmt.Errorf("mark emergency administrator %q: %w", username, err)
+		}
+	}
+	return nil
 }
 
 func (us *UserService) authenticateLocalPassword(username, password string) *model.User {
@@ -102,6 +123,15 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 
 	username = us.formatUsername(username)
 	localAdmin := us.InfoByUsername(username)
+	if localAdmin.Id > 0 && ldapService.IsEmergencyLocalAdminUsername(username) && !localAdmin.IsEmergencyAdmin {
+		if err := DB.Model(localAdmin).UpdateColumn("is_emergency_admin", true).Error; err != nil {
+			if auditErr := us.recordEmergencyAuthAudit(localAdmin, username, meta, emergencyAuthOutcomeDenied, "emergency_marker_sync_failed"); auditErr != nil && Logger != nil {
+				Logger.WithError(auditErr).Error("failed to persist emergency marker failure audit")
+			}
+			return &model.User{}
+		}
+		localAdmin.IsEmergencyAdmin = true
+	}
 	if !ldapService.IsEmergencyLocalAdminUsername(username) {
 		// Record attempts by existing local administrators that try to use the
 		// fallback without being explicitly allowlisted.
