@@ -492,3 +492,23 @@ func TestEmergencyLocalAdminDoesNotFallbackOnAmbiguousLDAPIdentity(t *testing.T)
 		t.Fatalf("ambiguous directory identity was not audited as denied: %+v", audit)
 	}
 }
+
+func TestEmergencyLocalAdminMissingAccountIsDeniedAndAudited(t *testing.T) {
+	setupLoginTestEnv(t, "file:emergency_missing_local_account?mode=memory&cache=shared")
+	cfg := ldapAuthTestConfig()
+	cfg.EmergencyLocalAdmin = true
+	cfg.EmergencyLocalAdminUsers = []string{"breakglass"}
+	AllService.LdapService = newLDAPAuthTestService(cfg, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return &ldap.SearchResult{}, nil
+	}, nil)
+	if got := (&UserService{}).InfoByUsernamePassword("breakglass", "local-emergency-password"); got.Id != 0 {
+		t.Fatalf("missing local emergency account was authenticated: %+v", got)
+	}
+	var audit model.EmergencyAuthAudit
+	if err := DB.Where("reason = ?", "local_account_missing").First(&audit).Error; err != nil {
+		t.Fatal(err)
+	}
+	if audit.Outcome != emergencyAuthOutcomeDenied || audit.UserId != 0 {
+		t.Fatalf("missing emergency account attempt was not audited correctly: %+v", audit)
+	}
+}
