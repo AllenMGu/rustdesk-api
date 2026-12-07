@@ -1,8 +1,8 @@
-# LDAP session revocation (database version 270)
+# LDAP session revocation and emergency administrator isolation (database version 271)
 
 ## Upgrade
 
-Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
+Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
 
 A successful LDAP account mapping marks that account as LDAP-managed. New local and independently registered OAuth accounts receive their respective source. Historical unclassified accounts cannot obtain or use API sessions while LDAP is enabled. Do not infer their origin from a blank password or a directory lookup returning no match.
 
@@ -23,7 +23,26 @@ Only classify accounts after verifying their original identity and authorization
 - A worker begins a scan of LDAP accounts with unexpired sessions every minute, including idle clients. This is a sweep cadence, not a guaranteed completion bound; directory latency, account count and the bounded concurrency budget affect sweep time.
 - Requests started after the directory reflects a revocation must pass a fresh check; in-flight requests are not retroactively interrupted. Configure the enabled attribute correctly for the directory (AD: `userAccountControl`).
 - An independent hbbs instance that only validates a signed JWT cannot observe database token deletion. Its revocation delay can be as long as the remaining signed JWT lifetime; already established remote connections are not forcibly interrupted by this API change. Do not treat the API checks as an end-to-end remote-control revocation guarantee. The hbbs/JWT integration and token lifetime policy need separate validation under finding 16.
-- OAuth identity linking and dedicated emergency account isolation remain findings 04 and 03; these changes do not establish the trustworthiness of an existing OAuth identity link.
+- OAuth identity linking remains finding 04; these changes do not establish the trustworthiness of an existing OAuth identity link.
+
+## Emergency local administrator (finding 03)
+
+Emergency local fallback is disabled by default. To authorize a dedicated account, configure the deployment-owned allowlist in `conf/config.yaml`:
+
+```yaml
+ldap:
+  emergency-local-admin: true
+  emergency-local-admin-users:
+    - breakglass-admin
+```
+
+The allowlist is deliberately excluded from the web LDAP settings API. Only explicitly listed usernames can enter the emergency path, and the local database account must be enabled, marked `AuthSource=local`, have `IsAdmin=true`, and have a configured local password. Reserve these names exclusively for local emergency accounts; the same usernames must not exist in AD/OpenLDAP. If a directory object with a reserved name is found, LDAP authentication is rejected and local fallback is not attempted.
+
+Fallback is allowed only when the directory user is not found or the LDAP user search/service bind is unavailable. A known LDAP user's invalid password, disabled status, group denial, or permission/profile synchronization failure never falls back to local authentication. If LDAP is disabled by an operator, normal local authentication behavior applies to local accounts; this is a separate maintenance mode, not the break-glass path.
+
+Successful and denied attempts for allowlisted names are written to the separate `emergency_auth_audits` table with username, local user ID when known, client IP/type/platform, outcome and a fixed reason code. Passwords and password hashes are never recorded. A successful emergency login is denied if the audit insert fails. The table is read-only through the application API; administrators can query it at `GET /api/admin/emergency_auth_audit/list` (admin privilege required).
+
+Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`. The allowlist is deployment-owned; changes require reloading/restarting the API process.
 
 ## Rollback
 
