@@ -211,6 +211,21 @@ func (a *Audit) BatchFileDelete(c *gin.Context) {
 	return
 }
 
+// EmergencyAuthList exposes immutable break-glass login attempts to administrators.
+func (a *Audit) EmergencyAuthList(c *gin.Context) {
+	query := &admin.EmergencyAuthAuditQuery{}
+	if err := c.ShouldBindQuery(query); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
+		return
+	}
+	result, err := service.ListEmergencyAuthAudits(query.Page, query.PageSize, query.Username, query.Outcome)
+	if err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
+	}
+	response.Success(c, result)
+}
+
 // IngestionStatus exposes drop counters for monitoring through the admin audit API.
 func (a *Audit) IngestionStatus(c *gin.Context) {
 	response.Success(c, global.TelemetryDropCounts())
