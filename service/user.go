@@ -253,6 +253,12 @@ func (us *UserService) Logout(u *model.User, token string) error {
 
 // Delete 删除用户和oauth信息
 func (us *UserService) Delete(u *model.User) error {
+	if u == nil || u.Id == 0 {
+		return errors.New("Invalid user")
+	}
+	if current := us.InfoById(u.Id); current.Id != 0 {
+		u = current
+	}
 	if u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(u)) {
 		return errors.New("Emergency local administrator accounts cannot be deleted through the application")
 	}
