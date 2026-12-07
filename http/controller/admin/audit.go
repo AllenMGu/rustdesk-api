@@ -211,7 +211,7 @@ func (a *Audit) BatchFileDelete(c *gin.Context) {
 	return
 }
 
-// EmergencyAuthList exposes immutable break-glass login attempts to administrators.
+// EmergencyAuthList exposes read-only break-glass login attempts to administrators.
 func (a *Audit) EmergencyAuthList(c *gin.Context) {
 	query := &admin.EmergencyAuthAuditQuery{}
 	if err := c.ShouldBindQuery(query); err != nil {
