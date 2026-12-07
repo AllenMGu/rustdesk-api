@@ -120,7 +120,7 @@ displaying data.Frontend code is available at [rustdesk-api-web](https://github.
     * Custom commands can be added
     * Custom commands can be executed
 
-11. **LDAP Support**: LDAP and Active Directory users can log in after an administrator configures the service. Saved settings are applied immediately, the bind password is encrypted with `RUSTDESK_API_SETTINGS_KEY`, environment-owned fields remain read-only, and user-supplied LDAP filter values are escaped. LDAP failures never fall back to ordinary local users. Break-glass login is disabled by default and requires an exact deployment-owned username allowlist, a dedicated enabled local admin account, and a separate immutable audit record.
+11. **LDAP Support**: LDAP and Active Directory users can log in after an administrator configures the service. Saved settings are applied immediately, the bind password is encrypted with `RUSTDESK_API_SETTINGS_KEY`, environment-owned fields remain read-only, and user-supplied LDAP filter values are escaped. LDAP failures never fall back to ordinary local users. Break-glass login is disabled by default and requires an exact deployment-owned username allowlist, a dedicated enabled local admin account, and a separate read-only application audit trail.
 
     Configure a dedicated emergency username in `conf/config.yaml`; keep it absent from AD/OpenLDAP:
     ```yaml
