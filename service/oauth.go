@@ -361,6 +361,13 @@ func (os *OauthService) UserThirdInfo(op string, openId string) *model.UserThird
 
 // BindOauthUser: Bind third party account
 func (os *OauthService) BindOauthUser(userId uint, oauthUser *model.OauthUser, op string) error {
+	var user model.User
+	if err := DB.First(&user, userId).Error; err != nil {
+		return err
+	}
+	if AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(user.Username) {
+		return ErrEmergencyAdminOAuthBinding
+	}
 	utr := &model.UserThird{}
 	err, oauthType := os.GetTypeByOp(op)
 	if err != nil {
