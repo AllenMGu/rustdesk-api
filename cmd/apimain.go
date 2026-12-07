@@ -25,7 +25,7 @@ import (
 )
 
 // Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 270
+const DatabaseVersion = 271
 const ldapSessionSourceVersion = 270
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
@@ -355,6 +355,7 @@ func Migrate(version uint) {
 		&model.Version{},
 		&model.User{},
 		&model.UserToken{},
+		&model.EmergencyAuthAudit{},
 		&model.Tag{},
 		&model.AddressBook{},
 		&model.Peer{},
