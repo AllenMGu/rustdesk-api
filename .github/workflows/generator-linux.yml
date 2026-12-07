@@ -273,6 +273,8 @@ jobs:
           
       - name: allow custom.txt
         uses: nick-fields/retry@v3
+        env:
+          CUSTOM_CONFIG: ${{ env.custom }}
         with:
           timeout_minutes: 1
           max_attempts: 3
@@ -284,7 +286,8 @@ jobs:
             python allowCustom.py
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/removeSetupServerTip.diff
             git apply removeSetupServerTip.diff
-            echo -n "${{ env.custom }}" | cat > ./custom_.txt
+            echo "::add-mask::$CUSTOM_CONFIG"
+            printf '%s' "$CUSTOM_CONFIG" > ./custom_.txt
             # sed -i '/intl:/a \ \ archive: ^3.6.1' ./flutter/pubspec.yaml
             sed -i -e 's|https://admin.rustdesk.com|${{ env.apiServer }}|' ./src/common.rs
           
@@ -616,18 +619,42 @@ jobs:
         run: |
           cp ./res/rustdesk-${{ env.VERSION }}-0-x86_64.pkg.tar.zst ./output/${{ env.filename }}-${{ matrix.job.arch }}.pkg.tar.zst
 
-      - name: Upload deb
+      - name: Encrypt DEB for downstream package jobs
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files "./output/${{ env.filename }}-${{ matrix.job.arch }}.deb"
+
+      - name: Upload encrypted deb for downstream package jobs
         uses: actions/upload-artifact@v4
         if: env.UPLOAD_ARTIFACT == 'true'
         with:
           name: ${{ env.filename }}-${{ matrix.job.arch }}.deb
-          path: ./output/${{ env.filename }}-${{ matrix.job.arch }}.deb
+          path: ./rdgen-artifact.aes.zip
+          if-no-files-found: error
 
-      - name: Upload Linux package artifacts
+      - name: Encrypt Linux package artifacts
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files ./output/*
+
+      - name: Upload encrypted Linux package artifacts
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}-linux-${{ matrix.job.arch }}
-          path: ./output/*
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -662,6 +689,12 @@ jobs:
             exit 1
           fi
 
+      - name: Preserve RDGEN artifact crypto helper
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rdgen"
+          cp rdgen/rdgenerator/artifact_crypto.py "$RUNNER_TEMP/rdgen/artifact_crypto.py"
+
       - name: Checkout source code
         uses: actions/checkout@v4
         with:
@@ -674,6 +707,17 @@ jobs:
         with:
           name: ${{ env.filename }}-${{ matrix.job.arch }}.deb
           path: .
+
+      - name: Decrypt Linux DEB
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          python "$RUNNER_TEMP/rdgen/artifact_crypto.py" decrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --input ./rdgen-artifact.aes.zip \
+            --output-dir .
 
       - name: Rename Binary
         run: |
@@ -730,11 +774,21 @@ jobs:
           sudo appimage-builder --skip-tests --recipe ./AppImageBuilder-${{ matrix.job.arch }}.yml
           sudo mv ./${{ env.filename }}-${{ env.VERSION }}-${{ matrix.job.arch }}.AppImage ./${{ env.filename }}-${{ matrix.job.arch }}.AppImage
 
-      - name: Upload AppImage artifact
+      - name: Encrypt AppImage artifact
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python "$RUNNER_TEMP/rdgen/artifact_crypto.py" encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files "./appimage/${{ env.filename }}-${{ matrix.job.arch }}.AppImage"
+
+      - name: Upload encrypted AppImage artifact
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}-appimage-${{ matrix.job.arch }}
-          path: ./appimage/${{ env.filename }}-${{ matrix.job.arch }}.AppImage
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -783,6 +837,12 @@ jobs:
             exit 1
           fi
 
+      - name: Preserve RDGEN artifact crypto helper
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rdgen"
+          cp rdgen/rdgenerator/artifact_crypto.py "$RUNNER_TEMP/rdgen/artifact_crypto.py"
+
       - name: Checkout source code
         uses: actions/checkout@v4
         with:
@@ -795,6 +855,17 @@ jobs:
         with:
           name: ${{ env.filename }}-${{ matrix.job.arch }}.deb
           path: .
+
+      - name: Decrypt Linux DEB
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          python "$RUNNER_TEMP/rdgen/artifact_crypto.py" decrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --input ./rdgen-artifact.aes.zip \
+            --output-dir .
 
       - name: Rename Binary
         run: |
@@ -829,11 +900,21 @@ jobs:
             flatpak-builder --user --install-deps-from=flathub -y --force-clean --repo=repo ./build ./rustdesk.json
             flatpak build-bundle ./repo ${{ env.filename }}-${{ matrix.job.arch }}.flatpak com.rustdesk.RustDesk
 
-      - name: Upload Flatpak artifact
+      - name: Encrypt Flatpak artifact
+        shell: bash
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python "$RUNNER_TEMP/rdgen/artifact_crypto.py" encrypt \
+            --build-uuid "${{ inputs.build_uuid }}" \
+            --output ./rdgen-artifact.aes.zip \
+            --files "./flatpak/${{ env.filename }}-${{ matrix.job.arch }}.flatpak"
+
+      - name: Upload encrypted Flatpak artifact
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}-flatpak-${{ matrix.job.arch }}
-          path: ./flatpak/${{ env.filename }}-${{ matrix.job.arch }}.flatpak
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
