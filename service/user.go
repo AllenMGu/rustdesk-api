@@ -356,7 +356,7 @@ func (us *UserService) InfoByOauthId(op string, openId string) *model.User {
 		return nil
 	}
 	u := us.InfoById(ut.UserId)
-	if u.Id == 0 {
+	if u.Id == 0 || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(u.Username)) {
 		return nil
 	}
 	return u
@@ -368,7 +368,11 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	defer Lock.UnLock("registerByOauth")
 	ut := AllService.OauthService.UserThirdInfo(op, oauthUser.OpenId)
 	if ut.Id != 0 {
-		return nil, us.InfoById(ut.UserId)
+		existing := us.InfoById(ut.UserId)
+		if existing.Id > 0 && AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(existing.Username) {
+			return ErrEmergencyAdminOAuthBinding, nil
+		}
+		return nil, existing
 	}
 	err, oauthType := AllService.OauthService.GetTypeByOp(op)
 	if err != nil {
@@ -392,6 +396,9 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 			user = us.InfoByEmail(email)
 		}
 		if user.Id != 0 {
+			if AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(user.Username) {
+				return ErrEmergencyAdminOAuthBinding, user
+			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
 			DB.Create(ut)
 			return nil, user
@@ -556,6 +563,9 @@ func (us *UserService) VerifyJWT(token string) (uint, error) {
 
 // IsUsernameExists 判断用户名是否存在, it will check the internal database and LDAP(if enabled)
 func (us *UserService) IsUsernameExists(username string) bool {
+	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(username) {
+		return true
+	}
 	return us.IsUsernameExistsLocal(username) || AllService.LdapService.IsUsernameExists(username)
 }
 
