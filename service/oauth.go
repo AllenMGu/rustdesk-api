@@ -365,7 +365,7 @@ func (os *OauthService) BindOauthUser(userId uint, oauthUser *model.OauthUser, o
 	if err := DB.First(&user, userId).Error; err != nil {
 		return err
 	}
-	if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminUsername(user.Username)) {
+	if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(&user)) {
 		return ErrEmergencyAdminOAuthBinding
 	}
 	utr := &model.UserThird{}
