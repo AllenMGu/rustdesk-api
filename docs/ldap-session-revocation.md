@@ -45,6 +45,15 @@ Successful allowlisted attempts and denied fallback attempts by allowlisted or e
 
 Example reason codes include `ldap_unavailable`, `ldap_user_not_found`, `directory_name_conflict`, `local_password_rejected`, and `emergency_fallback_disabled`, `emergency_marker_sync_failed`, and `not_allowlisted`. At API startup, every existing database account named in the allowlist is permanently marked as an emergency account. The marker is not cleared when a username is later removed from the allowlist. With LDAP enabled, removing the name or disabling the master switch causes existing sessions to be rejected and flushed on their next use. The application also prevents emergency accounts from being renamed or deleted, and prevents OAuth login/binding even after the allowlist entry is removed. When LDAP is explicitly disabled, the system returns to its normal local-authentication mode. The allowlist is deployment-owned; changes require reloading/restarting the API process.
 
+## LDAP settings recovery (finding 08)
+
+The web-saved LDAP settings live in an encrypted file (`data/ldap-settings.json` by default) protected by `RUSTDESK_API_SETTINGS_KEY`. A first start without that file is normal and uses `conf/config.yaml`/environment values. If a saved file exists but cannot be loaded or decrypted (corruption, wrong/missing key, tampering), the service enters an explicit safe recovery state instead of silently downgrading authentication to the baseline:
+
+- `Authenticate`, directory lookups, email mapping, and the configuration test fail closed with `LdapSettingsRecoveryRequired`; the settings document reports `recovery_active` and `load_error`.
+- Emergency local fallback does NOT activate: unreadable settings are not a directory outage, and the denial is audited with reason `ldap_settings_recovery`.
+- Saving and rollback stay blocked while the file is unreadable, so recoverable data is never overwritten.
+- Recovery procedure: restore the original `RUSTDESK_API_SETTINGS_KEY` (or repair the file) and restart; if the saved configuration is lost, move the settings file aside and save a fresh configuration through the admin API. Note that while recovery is active, the baseline `conf/config.yaml` still governs whether directory authentication is attempted at all — deployments that rely on web-saved LDAP settings should monitor the ERROR-level recovery log at startup.
+
 ## Rollback
 
 Restore the pre-upgrade database backup and application version together if required. Old code does not enforce the new source marker; an application-only downgrade removes the new authorization checks. Existing clients should reauthenticate after recovery.

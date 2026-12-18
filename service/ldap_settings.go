@@ -75,6 +75,11 @@ type LdapSettingsDocument struct {
 	CanRollback        bool               `json:"can_rollback"`
 	LoadError          string             `json:"load_error,omitempty"`
 	UpdatedAt          *time.Time         `json:"updated_at,omitempty"`
+	// RecoveryActive marks the explicit safe recovery state of Issue #30
+	// finding 08: a saved LDAP settings file exists but could not be loaded
+	// or decrypted. Directory authentication fails closed until the operator
+	// resolves the settings file or key.
+	RecoveryActive bool `json:"recovery_active,omitempty"`
 }
 
 type LdapSaveRequest struct {
@@ -134,7 +139,7 @@ func newLDAPConfigManager(base config.Ldap, logger *log.Logger) *ldapConfigManag
 	if err := m.load(); err != nil {
 		m.loadErr = err.Error()
 		if logger != nil {
-			logger.WithError(err).Warn("LDAP saved settings could not be loaded; using environment/config.yaml")
+			logger.WithError(err).Error("LDAP saved settings could not be loaded; entering safe recovery state: directory authentication is denied until the settings file is repaired or removed and the service is restarted")
 		}
 	} else if m.state.Current != nil {
 		if effective, err := m.effectiveConfig(m.state.Current); err == nil {
@@ -145,12 +150,20 @@ func newLDAPConfigManager(base config.Ldap, logger *log.Logger) *ldapConfigManag
 			m.state = ldapSettingsFile{Version: ldapSettingsVersion}
 			m.loadErr = err.Error()
 			if logger != nil {
-				logger.WithError(err).Warn("LDAP saved password could not be decrypted; using environment/config.yaml")
+				logger.WithError(err).Error("LDAP saved password could not be decrypted; entering safe recovery state: directory authentication is denied until the settings key or file is restored and the service is restarted")
 			}
 		}
 	}
 	m.current.Store(cloneLDAPConfig(initial))
 	return m
+}
+
+// recoveryActive reports the safe recovery state: a saved LDAP settings file
+// exists but is unreadable or undecryptable (Issue #30 finding 08). Callers
+// must fail closed instead of silently applying the config.yaml/environment
+// baseline, which could downgrade directory authentication.
+func (m *ldapConfigManager) recoveryActive() bool {
+	return m.loadErr != ""
 }
 
 func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
@@ -237,6 +250,7 @@ func (m *ldapConfigManager) document() LdapSettingsDocument {
 		CanSavePassword:    len(m.key) > 0,
 		CanRollback:        m.state.Previous != nil,
 		LoadError:          m.loadErr,
+		RecoveryActive:     m.recoveryActive(),
 	}
 	if m.state.Current != nil {
 		updatedAt := m.state.Current.UpdatedAt
@@ -349,6 +363,7 @@ func (m *ldapConfigManager) documentUnlocked() LdapSettingsDocument {
 		CanSavePassword:    len(m.key) > 0,
 		CanRollback:        m.state.Previous != nil,
 		LoadError:          m.loadErr,
+		RecoveryActive:     m.recoveryActive(),
 	}
 	if m.state.Current != nil {
 		updatedAt := m.state.Current.UpdatedAt

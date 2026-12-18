@@ -105,6 +105,11 @@ func emergencyFallbackEligible(err error) bool {
 
 func emergencyFallbackReason(err error) string {
 	switch {
+	case errors.Is(err, ErrLdapSettingsRecoveryRequired):
+		// Issue #30 finding 08: unreadable saved settings are not a directory
+		// outage; no fallback may activate, the operator must recover the
+		// settings file or key.
+		return "ldap_settings_recovery"
 	case errors.Is(err, ErrLdapEmergencyAccountReserved):
 		return "directory_name_conflict"
 	case errors.Is(err, ErrLdapUserAmbiguous):
@@ -198,8 +203,8 @@ func (us *UserService) emergencyLocalLogin(username, password string, ldapErr er
 				}
 				if Logger != nil {
 					Logger.WithFields(map[string]interface{}{
-						"user_id": localAdmin.Id,
-						"username": localAdmin.Username,
+						"user_id":   localAdmin.Id,
+						"username":  localAdmin.Username,
 						"client_ip": meta.ClientIP,
 					}).Warn("emergency local administrator authentication succeeded")
 				}

@@ -41,6 +41,11 @@ var (
 	ErrLdapPermissionSyncFailed = errors.New("LdapPermissionSyncFailed")
 	ErrLdapUserSyncFailed       = errors.New("LdapUserSyncFailed")
 	ErrLdapUserNotAllowed       = errors.New("LdapUserNotAllowed")
+	// ErrLdapSettingsRecoveryRequired marks the safe recovery state of
+	// Issue #30 finding 08: saved LDAP settings exist but are unreadable, so
+	// directory authentication fails closed instead of silently falling back
+	// to the config.yaml/environment baseline.
+	ErrLdapSettingsRecoveryRequired = errors.New("LdapSettingsRecoveryRequired")
 )
 
 const activeDirectoryMatchingRuleInChain = "1.2.840.113556.1.4.1941"
@@ -83,6 +88,13 @@ func (ls *LdapService) Enabled() bool {
 
 func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 	return ls.currentConfig().EmergencyLocalAdmin
+}
+
+// SettingsRecoveryActive reports whether saved LDAP settings are unreadable
+// and the service is in the explicit safe recovery state (Issue #30 finding
+// 08). While active, directory authentication and mapping fail closed.
+func (ls *LdapService) SettingsRecoveryActive() bool {
+	return ls != nil && ls.configManager != nil && ls.configManager.recoveryActive()
 }
 
 // IsEmergencyLocalAdminUsername checks the deployment-owned exact username
@@ -273,6 +285,9 @@ func (ls *LdapService) verifyCredentials(cfg *config.Ldap, username, password st
 }
 
 func (ls *LdapService) Authenticate(username, password string) (*model.User, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	cfg := ls.currentConfig()
 	ldapUser, err := ls.getUserInfoByUsername(cfg, username)
 	if err != nil {
@@ -512,6 +527,9 @@ func (ls *LdapService) GetUserInfoByUsernameLdap(username string) (*LdapUser, er
 }
 
 func (ls *LdapService) getUserInfoByUsername(cfg *config.Ldap, username string) (*LdapUser, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	if !cfg.Enable {
 		return nil, ErrLdapNotEnabled
 	}
@@ -543,6 +561,9 @@ func (ls *LdapService) GetUserInfoByEmailLdap(email string) (*LdapUser, error) {
 }
 
 func (ls *LdapService) getUserInfoByEmail(cfg *config.Ldap, email string) (*LdapUser, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	if !cfg.Enable {
 		return nil, ErrLdapNotEnabled
 	}
@@ -822,6 +843,10 @@ type LdapTestResult struct {
 
 func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 	result := LdapTestResult{Success: false}
+	if ls.SettingsRecoveryActive() {
+		result.Steps = append(result.Steps, LdapTestStep{Name: "recovery", Message: "saved LDAP settings are unreadable; restore the settings file or key and restart before testing or saving configuration"})
+		return result
+	}
 	cfg := ldapConfigFromEditable(req.Config)
 	current := ls.currentConfig()
 	if req.BindPassword != "" {
