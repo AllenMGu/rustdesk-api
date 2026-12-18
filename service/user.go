@@ -533,8 +533,13 @@ func (us *UserService) TokenList(page uint, size uint, f func(tx *gorm.DB)) *mod
 		f(tx)
 	}
 	tx.Count(&res.Total)
-	tx.Scopes(Paginate(page, size))
-	tx.Find(&res.UserTokens)
+	var tokens []model.UserToken
+	tx.Scopes(Paginate(page, size)).Find(&tokens)
+	// Issue #30 finding 06: management APIs never serialize the full session
+	// credential; project each row onto the masked DTO.
+	for i := range tokens {
+		res.UserTokens = append(res.UserTokens, model.NewUserTokenDTO(&tokens[i]))
+	}
 	return res
 }
 

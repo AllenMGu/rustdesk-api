@@ -6542,13 +6542,43 @@ const docTemplateadmin = `{
                 }
             }
         },
+        "model.UserTokenDTO": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "device_id": {
+                    "type": "string"
+                },
+                "device_uuid": {
+                    "type": "string"
+                },
+                "expired_at": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "token": {
+                    "type": "string",
+                    "description": "masked credential; only the last four characters are returned"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "integer"
+                }
+            }
+        },
         "model.UserTokenList": {
             "type": "object",
             "properties": {
                 "list": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/model.UserToken"
+                        "$ref": "#/definitions/model.UserTokenDTO"
                     }
                 },
                 "page": {
