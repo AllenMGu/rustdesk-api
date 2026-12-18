@@ -497,12 +497,17 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 		}
 		if managedRole || cfg.User.Sync {
 			if oldAdmin && !isAdmin {
-				var count int64
-				if err := tx.Model(&model.User{}).Where("is_admin = ?", true).Count(&count).Error; err != nil {
-					return err
-				}
-				if count <= 1 {
-					return errors.New("The last admin user cannot be disabled or demoted")
+				// Issue #30 finding 11: block demoting the last enabled
+				// administrator; disabled admin rows do not count as effective
+				// coverage. The count runs inside the mapping transaction.
+				if localUser.Status == model.COMMON_STATUS_ENABLE {
+					adminIDs, err := lockedEnabledAdminIDs(tx)
+					if err != nil {
+						return err
+					}
+					if otherEnabledAdmins(adminIDs, localUser.Id) == 0 {
+						return errors.New("The last admin user cannot be disabled or demoted")
+					}
 				}
 			}
 			localUser.IsAdmin = &isAdmin

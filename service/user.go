@@ -13,6 +13,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type UserService struct {
@@ -239,8 +240,54 @@ func (us *UserService) CheckUserEnable(u *model.User) bool {
 	return u.Status == model.COMMON_STATUS_ENABLE
 }
 
+// validAccountStatus strictly validates the account status enum (Issue #30
+// finding 11). Only ENABLE and DISABLED are meaningful: any other value
+// would make an account invisible to both CheckUserEnable and the
+// effective-admin count, silently producing an account-less administrator.
+func validAccountStatus(status model.StatusCode) bool {
+	return status == model.COMMON_STATUS_ENABLE || status == model.COMMON_STATUS_DISABLED
+}
+
+// lockedEnabledAdminIDs returns the IDs of enabled administrators inside a
+// transaction (Issue #30 finding 11). Disabled administrator rows do not
+// count as effective coverage. On MySQL/PostgreSQL the rows are locked with
+// SELECT ... FOR UPDATE so the last-admin check serializes against
+// concurrent deletion/demotion/disablement of other administrators;
+// SQLite serializes writers natively.
+func lockedEnabledAdminIDs(tx *gorm.DB) ([]uint, error) {
+	query := tx.Model(&model.User{}).
+		Where("is_admin = ? AND status = ?", true, model.COMMON_STATUS_ENABLE)
+	switch tx.Dialector.Name() {
+	case "mysql", "postgres":
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var admins []model.User
+	if err := query.Find(&admins).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]uint, 0, len(admins))
+	for i := range admins {
+		ids = append(ids, admins[i].Id)
+	}
+	return ids, nil
+}
+
+// otherEnabledAdmins counts enabled administrators other than excludeID.
+func otherEnabledAdmins(ids []uint, excludeID uint) int {
+	count := 0
+	for _, id := range ids {
+		if id != excludeID {
+			count++
+		}
+	}
+	return count
+}
+
 // Create 创建
 func (us *UserService) Create(u *model.User) error {
+	if !validAccountStatus(u.Status) {
+		return errors.New("Invalid account status")
+	}
 	// The initial username should be formatted, and the username should be unique
 	if us.IsUsernameExists(u.Username) {
 		return errors.New("UsernameExists")
@@ -282,37 +329,49 @@ func (us *UserService) Delete(u *model.User) error {
 	if u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(u)) {
 		return errors.New("Emergency local administrator accounts cannot be deleted through the application")
 	}
-	userCount := us.getAdminUserCount()
-	if userCount <= 1 && us.IsAdmin(u) {
-		return errors.New("The last admin user cannot be deleted")
-	}
-	tx := DB.Begin()
-	// 删除用户
-	if err := tx.Delete(u).Error; err != nil {
-		tx.Rollback()
+	// Issue #30 finding 11: the last-admin check and the deletion run in one
+	// transaction against the committed database state, based on enabled
+	// administrators only. Disabled admin rows no longer count as effective
+	// coverage, and concurrent deletions serialize on the locked admin rows.
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		current := &model.User{}
+		if err := tx.First(current, u.Id).Error; err != nil {
+			return err
+		}
+		if current.IsAdmin != nil && *current.IsAdmin && current.Status == model.COMMON_STATUS_ENABLE {
+			adminIDs, err := lockedEnabledAdminIDs(tx)
+			if err != nil {
+				return err
+			}
+			if otherEnabledAdmins(adminIDs, current.Id) == 0 {
+				return errors.New("The last admin user cannot be deleted")
+			}
+		}
+		// 删除用户
+		if err := tx.Delete(current).Error; err != nil {
+			return err
+		}
+		// 删除关联的 OAuth 信息
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.UserThird{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的ab
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBook{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的abc
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollection{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的abcr
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	// 删除关联的 OAuth 信息
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.UserThird{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的ab
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBook{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的abc
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBookCollection{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的abcr
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	tx.Commit()
 	// 删除关联的peer
 	if err := AllService.PeerService.EraseUserId(u.Id); err != nil {
 		Logger.Warn("User deleted successfully, but failed to unlink peer.")
@@ -332,15 +391,32 @@ func (us *UserService) Update(u *model.User) error {
 		u.Username != currentUser.Username {
 		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
 	}
-	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
-	if us.IsAdmin(currentUser) {
-		adminCount := us.getAdminUserCount()
-		// 如果这是唯一的管理员，确保不能禁用或取消管理员权限
-		if adminCount <= 1 && (!us.IsAdmin(u) || u.Status == model.COMMON_STATUS_DISABLED) {
-			return errors.New("The last admin user cannot be disabled or demoted")
-		}
+	if u.Status != 0 && !validAccountStatus(u.Status) {
+		return errors.New("Invalid account status")
 	}
-	return DB.Model(u).Updates(u).Error
+	// Issue #30 finding 11: the check and the modification run in one
+	// transaction against the committed database state, based on enabled
+	// administrators only. A nil IsAdmin means "no change" (GORM struct
+	// updates ignore zero values) and is not mistaken for a demotion.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		current := &model.User{}
+		if err := tx.First(current, u.Id).Error; err != nil {
+			return err
+		}
+		currentEnabledAdmin := current.IsAdmin != nil && *current.IsAdmin && current.Status == model.COMMON_STATUS_ENABLE
+		demoting := u.IsAdmin != nil && !*u.IsAdmin
+		disabling := u.Status == model.COMMON_STATUS_DISABLED
+		if currentEnabledAdmin && (demoting || disabling) {
+			adminIDs, err := lockedEnabledAdminIDs(tx)
+			if err != nil {
+				return err
+			}
+			if otherEnabledAdmins(adminIDs, current.Id) == 0 {
+				return errors.New("The last admin user cannot be disabled or demoted")
+			}
+		}
+		return tx.Model(u).Updates(u).Error
+	})
 }
 
 // FlushToken 清空token
@@ -584,13 +660,6 @@ func (us *UserService) formatUsername(username string) string {
 func (us *UserService) getUserCount() int64 {
 	var count int64
 	DB.Model(&model.User{}).Count(&count)
-	return count
-}
-
-// helper functions, getAdminUserCount
-func (us *UserService) getAdminUserCount() int64 {
-	var count int64
-	DB.Model(&model.User{}).Where("is_admin = ?", true).Count(&count)
 	return count
 }
 
