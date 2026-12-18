@@ -26,6 +26,15 @@ import (
 type OauthService struct {
 }
 
+// Issue #30 finding 04: OAuth auto-linking must not silently inherit an
+// existing account from provider-supplied data alone. These errors force an
+// explicit, authenticated bind for sensitive targets.
+var (
+	ErrOauthAdminAutoLinkRestricted = errors.New("administrator accounts cannot be auto-linked to OAuth identities; an explicit administrator bind is required")
+	ErrOauthLDAPAutoLinkRestricted  = errors.New("directory-managed accounts cannot be auto-linked to OAuth identities")
+	ErrOauthSubjectMismatch         = errors.New("OIDC subject does not match the verified identity")
+)
+
 // Define a struct to parse the .well-known/openid-configuration response
 type OidcEndpoint struct {
 	Issuer   string `json:"issuer"`
@@ -232,7 +241,7 @@ func getHTTPClientWithProxy() *http.Client {
 	}
 	return http.DefaultClient
 }
-func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.Provider, code string, verifier string, nonce string, userData interface{}) (err error, client *http.Client) {
+func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.Provider, code string, verifier string, nonce string, userData interface{}) (err error, client *http.Client, idToken *oidc.IDToken) {
 
 	// 设置代理客户端
 	httpClient := getHTTPClientWithProxy()
@@ -247,7 +256,7 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 
 	if err != nil {
 		Logger.Warn("oauthConfig.Exchange() failed: ", err)
-		return errors.New("GetOauthTokenError"), nil
+		return errors.New("GetOauthTokenError"), nil, nil
 	}
 
 	// 获取 ID Token， github没有id_token
@@ -255,10 +264,11 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	if ok && rawIDToken != "" {
 		// 验证 ID Token
 		v := provider.Verifier(&oidc.Config{ClientID: oauthConfig.ClientID})
-		idToken, err2 := v.Verify(ctx, rawIDToken)
+		var err2 error
+		idToken, err2 = v.Verify(ctx, rawIDToken)
 		if err2 != nil {
 			Logger.Warn("IdTokenVerifyError: ", err2)
-			return errors.New("IdTokenVerifyError"), nil
+			return errors.New("IdTokenVerifyError"), nil, nil
 		}
 		if nonce != "" {
 			// 验证 nonce
@@ -267,12 +277,12 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 			}
 			if err2 = idToken.Claims(&claims); err2 != nil {
 				Logger.Warn("Failed to parse ID Token claims: ", err)
-				return errors.New("IDTokenClaimsError"), nil
+				return errors.New("IDTokenClaimsError"), nil, nil
 			}
 
 			if claims.Nonce != nonce {
 				Logger.Warn("Nonce does not match")
-				return errors.New("NonceDoesNotMatch"), nil
+				return errors.New("NonceDoesNotMatch"), nil, nil
 			}
 		}
 	}
@@ -282,7 +292,7 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	resp, err := client.Get(provider.UserInfoEndpoint())
 	if err != nil {
 		Logger.Warn("failed getting user info: ", err)
-		return errors.New("GetOauthUserInfoError"), nil
+		return errors.New("GetOauthUserInfoError"), nil, nil
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -293,16 +303,16 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	// 解析用户信息
 	if err = json.NewDecoder(resp.Body).Decode(userData); err != nil {
 		Logger.Warn("failed decoding user info: ", err)
-		return errors.New("DecodeOauthUserInfoError"), nil
+		return errors.New("DecodeOauthUserInfoError"), nil, nil
 	}
 
-	return nil, client
+	return nil, client, idToken
 }
 
 // githubCallback github回调
 func (os *OauthService) githubCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.GithubUser{}
-	err, client := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	err, client, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
 	if err != nil {
 		return err, nil
 	}
@@ -316,7 +326,7 @@ func (os *OauthService) githubCallback(oauthConfig *oauth2.Config, provider *oid
 // linuxdoCallback linux.do回调
 func (os *OauthService) linuxdoCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.LinuxdoUser{}
-	err, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	err, _, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
 	if err != nil {
 		return err, nil
 	}
@@ -326,8 +336,25 @@ func (os *OauthService) linuxdoCallback(oauthConfig *oauth2.Config, provider *oi
 // oidcCallback oidc回调, 通过code获取用户信息
 func (os *OauthService) oidcCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.OidcUser{}
-	if err, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user); err != nil {
+	err, _, idToken := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	if err != nil {
 		return err, nil
+	}
+	// Issue #30 finding 04: the userinfo subject must match the subject inside
+	// the verified ID token, so the userinfo endpoint cannot substitute a
+	// different identity for the authenticated one.
+	if idToken != nil {
+		var claims struct {
+			Subject string `json:"sub"`
+		}
+		if err := idToken.Claims(&claims); err != nil {
+			Logger.Warn("Failed to parse ID Token subject: ", err)
+			return errors.New("IDTokenClaimsError"), nil
+		}
+		if claims.Subject == "" || claims.Subject != user.Sub {
+			Logger.Warn("OIDC subject mismatch between ID token and userinfo response")
+			return ErrOauthSubjectMismatch, nil
+		}
 	}
 	return nil, user.ToOauthUser()
 }

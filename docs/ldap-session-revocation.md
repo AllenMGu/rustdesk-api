@@ -24,7 +24,7 @@ Only classify accounts after verifying their original identity and authorization
 - A worker begins a scan of LDAP-managed and persistently marked emergency-administrator accounts with unexpired sessions every minute, including idle clients. It revokes idle emergency sessions after the allowlist, master switch, account status, or administrator role is withdrawn. This is a sweep cadence, not a guaranteed completion bound; directory latency, account count and the bounded concurrency budget affect sweep time.
 - Requests started after the directory reflects a revocation must pass a fresh check; in-flight requests are not retroactively interrupted. Configure the enabled attribute correctly for the directory (AD: `userAccountControl`).
 - An independent hbbs instance that only validates a signed JWT cannot observe database token deletion. Its revocation delay can be as long as the remaining signed JWT lifetime; already established remote connections are not forcibly interrupted by this API change. Do not treat the API checks as an end-to-end remote-control revocation guarantee. The hbbs/JWT integration and token lifetime policy need separate validation under finding 16.
-- OAuth identity linking remains finding 04; these changes do not establish the trustworthiness of an existing OAuth identity link.
+- OAuth auto-linking is now bounded (finding 04): only provider-verified emails can auto-link an existing account, and administrator or directory-managed accounts are never auto-linked (an explicit authenticated bind is required); the userinfo subject must match the verified ID token subject. The trustworthiness of pre-existing OAuth identity links and the full OIDC state machine remain separate findings.
 
 ## Emergency local administrator (finding 03)
 

@@ -402,6 +402,12 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 		email = strings.ToLower(email)
 		// update email to oauthUser, in case it contain upper case
 		oauthUser.Email = email
+	}
+	// Issue #30 finding 04: an unverified provider email cannot establish
+	// ownership of an existing account. Auto-linking is restricted to
+	// provider-verified emails; unverified identities fall through to fresh
+	// registration instead of inheriting a local account.
+	if email != "" && oauthUser.VerifiedEmail {
 		// call this, if find user by email, it will update the email to local database
 		user, ldapErr := AllService.LdapService.GetUserInfoByEmailLocal(email)
 		// If we enable ldap, and the error is not ErrLdapUserNotFound, return the error because we could not sure if the user is not found in ldap
@@ -416,18 +422,32 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 			if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(user)) {
 				return ErrEmergencyAdminOAuthBinding, user
 			}
+			// Issue #30 finding 04: align with the LDAP authorization boundary —
+			// an OAuth identity must never silently inherit a directory-managed
+			// account, whose authorization is owned by the directory.
+			if user.AuthSource == model.AuthSourceLDAP {
+				return ErrOauthLDAPAutoLinkRestricted, user
+			}
+			// Issue #30 finding 04: administrator accounts require an explicit
+			// bind by an authenticated administrator; auto-linking would let any
+			// IdP account presenting a matching verified email gain admin access.
+			if us.IsAdmin(user) {
+				return ErrOauthAdminAutoLinkRestricted, user
+			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
 			DB.Create(ut)
 			return nil, user
 		}
 	}
 
+	// Compute the unique username before opening the transaction: the lookup
+	// queries the database and must not compete with the open transaction for
+	// pooled connections.
+	username := us.formatUsername(oauthUser.Username)
+	usernameUnique := us.GenerateUsernameByOauth(username)
 	tx := DB.Begin()
 	ut = &model.UserThird{}
 	ut.FromOauthUser(0, oauthUser, oauthType, op)
-	// The initial username should be formatted
-	username := us.formatUsername(oauthUser.Username)
-	usernameUnique := us.GenerateUsernameByOauth(username)
 	user := &model.User{
 		Username:   usernameUnique,
 		GroupId:    1,
