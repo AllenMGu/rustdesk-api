@@ -188,6 +188,26 @@ func (us *UserService) List(page, pageSize uint, where func(tx *gorm.DB)) (res *
 	return
 }
 
+// ListDTO is the minimal-field directory projection used by the admin user
+// list (Issue #30 finding 07). Contact details and internal remarks stay on
+// the admin-only Detail record.
+func (us *UserService) ListDTO(page, pageSize uint, where func(tx *gorm.DB)) (res *model.UserDTOList) {
+	res = &model.UserDTOList{}
+	res.Page = int64(page)
+	res.PageSize = int64(pageSize)
+	tx := DB.Model(&model.User{})
+	if where != nil {
+		where(tx)
+	}
+	tx.Count(&res.Total)
+	var users []model.User
+	tx.Scopes(Paginate(page, pageSize)).Find(&users)
+	for i := range users {
+		res.Users = append(res.Users, model.NewUserDTO(&users[i]))
+	}
+	return
+}
+
 func (us *UserService) ListByIds(ids []uint) (res []*model.User) {
 	DB.Where("id in ?", ids).Find(&res)
 	return res

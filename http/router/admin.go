@@ -100,17 +100,20 @@ func UserBind(rg *gin.RouterGroup) {
 		aR.POST("/changeCurPwd", cont.ChangeCurPwd)
 		aR.POST("/myOauth", cont.MyOauth)
 		//aR.GET("/myPeer", cont.MyPeer)
-		aR.POST("/groupUsers", cont.GroupUsers)
-	}
-	aRP := rg.Group("/user").Use(middleware.AdminPrivilege())
-	{
-		cont := &admin.User{}
-		aRP.GET("/list", cont.List)
-		aRP.GET("/detail/:id", cont.Detail)
-		aRP.POST("/create", cont.Create)
-		aRP.POST("/update", cont.Update)
-		aRP.POST("/delete", cont.Delete)
-		aRP.POST("/changePwd", cont.UpdatePassword)
+		aRP := rg.Group("/user").Use(middleware.AdminPrivilege())
+		{
+			cont := &admin.User{}
+			aRP.GET("/list", cont.List)
+			aRP.GET("/detail/:id", cont.Detail)
+			aRP.POST("/create", cont.Create)
+			aRP.POST("/update", cont.Update)
+			aRP.POST("/delete", cont.Delete)
+			aRP.POST("/changePwd", cont.UpdatePassword)
+			// Issue #30 finding 07: the group/user directory dump is an
+			// administrator operation; it must not be reachable by ordinary
+			// logged-in users.
+			aRP.POST("/groupUsers", cont.GroupUsers)
+		}
 	}
 }
 

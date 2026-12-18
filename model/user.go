@@ -43,6 +43,36 @@ type UserList struct {
 	Pagination
 }
 
+// UserDTO is the minimal-field projection of an account for directory
+// listing (Issue #30 finding 07). Contact details and internal remarks stay
+// on the admin-only Detail record used by the edit form.
+type UserDTO struct {
+	Id       uint       `json:"id"`
+	Username string     `json:"username"`
+	Nickname string     `json:"nickname"`
+	GroupId  uint       `json:"group_id"`
+	IsAdmin  *bool      `json:"is_admin"`
+	Status   StatusCode `json:"status"`
+	TimeModel
+}
+
+func NewUserDTO(u *User) UserDTO {
+	return UserDTO{
+		Id:        u.Id,
+		Username:  u.Username,
+		Nickname:  u.Nickname,
+		GroupId:   u.GroupId,
+		IsAdmin:   u.IsAdmin,
+		Status:    u.Status,
+		TimeModel: u.TimeModel,
+	}
+}
+
+type UserDTOList struct {
+	Users []UserDTO `json:"list,omitempty"`
+	Pagination
+}
+
 var UserRouteNames = []string{
 	"MyTagList", "MyAddressBookList", "MyInfo", "MyAddressBookCollection", "MyPeer", "MyShareRecordList", "MyLoginLog",
 }
