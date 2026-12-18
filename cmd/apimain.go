@@ -25,9 +25,10 @@ import (
 )
 
 // Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 272
+const DatabaseVersion = 273
 const ldapSessionSourceVersion = 270
 const emergencyAdminIsolationVersion = 272
+const ldapAdminSourceVersion = 273
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
@@ -274,13 +275,18 @@ func InitGlobal() {
 	// 匿名遥测端点（sysinfo/audit）限流器
 	global.RateLimiter = utils.NewRateLimiter()
 	global.DeviceRateLimiter = utils.NewRateLimiter()
-	DatabaseAutoUpdate()
+	// Migration failures must stop startup: the version transactions invalidate
+	// pre-upgrade sessions and record the schema version, and serving traffic
+	// against a half-migrated schema could issue unrevoked legacy sessions.
+	if err := DatabaseAutoUpdate(); err != nil {
+		global.Logger.Fatalf("database migration failed: %v", err)
+	}
 	if err := service.SyncEmergencyAdminAccounts(); err != nil {
 		global.Logger.Fatalf("sync emergency administrator accounts failed: %v", err)
 	}
 }
 
-func DatabaseAutoUpdate() {
+func DatabaseAutoUpdate() error {
 	version := DatabaseVersion
 
 	db := global.DB
@@ -305,8 +311,7 @@ func DatabaseAutoUpdate() {
 			// 获取底层的 *sql.DB 对象，并确保在程序退出时关闭连接
 			sqlDBWithoutDB, err := dbWithoutDB.DB()
 			if err != nil {
-				global.Logger.Errorf("获取底层 *sql.DB 对象失败: %v", err)
-				return
+				return fmt.Errorf("open mysql helper connection: %w", err)
 			}
 			defer func() {
 				if err := sqlDBWithoutDB.Close(); err != nil {
@@ -316,20 +321,21 @@ func DatabaseAutoUpdate() {
 
 			err = dbWithoutDB.Exec("CREATE DATABASE IF NOT EXISTS " + dbName + " DEFAULT CHARSET utf8mb4").Error
 			if err != nil {
-				global.Logger.Error(err)
-				return
+				return fmt.Errorf("create mysql database: %w", err)
 			}
 		}
 	}
 
 	if !db.Migrator().HasTable(&model.Version{}) {
-		Migrate(uint(version))
+		return Migrate(uint(version))
 	} else {
 		//查找最后一个version
 		var v model.Version
 		db.Last(&v)
 		if v.Version < uint(version) {
-			Migrate(uint(version))
+			if err := Migrate(uint(version)); err != nil {
+				return err
+			}
 		}
 
 		// 245迁移
@@ -351,9 +357,10 @@ func DatabaseAutoUpdate() {
 			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null")
 		}
 	}
-
+	return nil
 }
-func Migrate(version uint) {
+
+func Migrate(version uint) error {
 	global.Logger.Info("Migrating....", version)
 	err := global.DB.AutoMigrate(
 		&model.Version{},
@@ -377,12 +384,11 @@ func Migrate(version uint) {
 		&model.DeviceGroup{},
 	)
 	if err != nil {
-		global.Logger.Error("migrate err :=>", err)
-		return
+		return fmt.Errorf("auto migrate: %w", err)
 	}
 	// Record the version only after the device ID constraint is verified.
 	if version >= peersUniqueIndexVersion && !ensurePeersIdUniqueIndex() {
-		return
+		return fmt.Errorf("peers.id unique index verification failed; repair the data and restart to retry migration")
 	}
 	if err := global.DB.Transaction(func(tx *gorm.DB) error {
 		if version >= deviceReleasePolicyVersion {
@@ -417,10 +423,26 @@ func Migrate(version uint) {
 				}
 			}
 		}
+		if version >= ldapAdminSourceVersion {
+			var previous int64
+			if err := tx.Model(&model.Version{}).Where("version >= ?", ldapAdminSourceVersion).Count(&previous).Error; err != nil {
+				return err
+			}
+			// Backfill the role-origin marker for existing LDAP-managed
+			// administrators. If the admin group is later removed from the
+			// configuration, session checks fail closed for these accounts
+			// instead of keeping an unverifiable administrator role forever.
+			if previous == 0 {
+				if err := tx.Model(&model.User{}).
+					Where("auth_source = ? AND is_admin = ?", model.AuthSourceLDAP, true).
+					Update("ldap_admin_managed", true).Error; err != nil {
+					return err
+				}
+			}
+		}
 		return tx.Create(&model.Version{Version: version}).Error
 	}); err != nil {
-		global.Logger.Error("save database version failed: ", err)
-		return
+		return fmt.Errorf("save database version: %w", err)
 	}
 	//如果是初次则创建一个默认用户
 	var vc int64
@@ -447,12 +469,12 @@ func Migrate(version uint) {
 		//是true
 		is_admin := true
 		admin := &model.User{
-			Username: "admin",
+			Username:   "admin",
 			AuthSource: model.AuthSourceLocal,
-			Nickname: "Admin",
-			Status:   model.COMMON_STATUS_ENABLE,
-			IsAdmin:  &is_admin,
-			GroupId:  1,
+			Nickname:   "Admin",
+			Status:     model.COMMON_STATUS_ENABLE,
+			IsAdmin:    &is_admin,
+			GroupId:    1,
 		}
 
 		// 生成随机密码
@@ -463,8 +485,11 @@ func Migrate(version uint) {
 		if err != nil {
 			global.Logger.Fatalf("failed to generate admin password: %v", err)
 		}
-		global.DB.Create(admin)
+		if err := global.DB.Create(admin).Error; err != nil {
+			return fmt.Errorf("create default admin: %w", err)
+		}
 	}
+	return nil
 
 }
 

@@ -304,8 +304,12 @@ func (us *UserService) Delete(u *model.User) error {
 // Update 更新
 func (us *UserService) Update(u *model.User) error {
 	currentUser := us.InfoById(u.Id)
+	// Compare the raw username exactly: formatUsername would strip spaces and
+	// lowercase, letting a caller smuggle "break glass-admin" or
+	// "BREAKGLASS-ADMIN" past the guard while Updates() still persisted the
+	// un-normalized name into the database.
 	if (currentUser.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(currentUser))) &&
-		us.formatUsername(u.Username) != currentUser.Username {
+		u.Username != currentUser.Username {
 		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
 	}
 	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
@@ -425,8 +429,8 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	username := us.formatUsername(oauthUser.Username)
 	usernameUnique := us.GenerateUsernameByOauth(username)
 	user := &model.User{
-		Username: usernameUnique,
-		GroupId:  1,
+		Username:   usernameUnique,
+		GroupId:    1,
 		AuthSource: model.AuthSourceOAuth,
 	}
 	oauthUser.ToUser(user, false)

@@ -38,7 +38,7 @@ func SyncEmergencyAdminAccounts() error {
 		return errors.New("database migration 272 is required before starting the API")
 	}
 	if !DB.Migrator().HasTable(&model.EmergencyAuthAudit{}) {
-		return errors.New("emergency authentication audit table is missing; database migration 271 is required")
+		return errors.New("emergency authentication audit table is missing; database migration 272 is required")
 	}
 	for _, configured := range AllService.LdapService.currentConfig().EmergencyLocalAdminUsers {
 		username := normalizeEmergencyUsername(configured)
@@ -271,4 +271,3 @@ func ListEmergencyAuthAudits(page, pageSize uint, username, outcome string) (*mo
 	result.Total = total
 	return result, nil
 }
-

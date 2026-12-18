@@ -65,9 +65,9 @@ func TestLDAPSessionRevocation(t *testing.T) {
 		}
 	}
 	for _, test := range []struct {
-		name string
-		mode string
-		sweep bool
+		name      string
+		mode      string
+		sweep     bool
 		remaining int64
 	}{
 		{"valid", "admin", false, 1},
@@ -96,13 +96,94 @@ func TestLDAPSessionRevocation(t *testing.T) {
 	}
 }
 
+// TestLDAPAdminRoleUnverifiableAfterAdminGroupRemoval 覆盖方案 A 的回归：
+// LDAP 管理员组被授予的管理员角色带有 ldap_admin_managed 持久标记；组配置被
+// 移除后目录无法再验证该角色，会话必须 fail closed 撤销，而本地管理员与
+// 无标记账号不受影响；重新配置管理员组后验证恢复正常。
+func TestLDAPAdminRoleUnverifiableAfterAdminGroupRemoval(t *testing.T) {
+	setupLoginTestEnv(t, "file:ldap_admin_group_removed?mode=memory&cache=shared")
+	admin := true
+	markedUser := model.User{Username: "alice", AuthSource: model.AuthSourceLDAP, IsAdmin: &admin, LdapAdminManaged: true}
+	if err := DB.Create(&markedUser).Error; err != nil {
+		t.Fatal(err)
+	}
+	localAdmin := model.User{Username: "local-admin", AuthSource: model.AuthSourceLocal, IsAdmin: &admin}
+	if err := DB.Create(&localAdmin).Error; err != nil {
+		t.Fatal(err)
+	}
+	search := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+		if strings.Contains(req.Filter, "(uid=alice)") {
+			return &ldap.SearchResult{Entries: []*ldap.Entry{ldap.NewEntry(
+				"uid=alice,DC=example,DC=test",
+				map[string][]string{"uid": {"alice"}, "memberOf": {"CN=Admins,DC=example,DC=test"}},
+			)}}, nil
+		}
+		return &ldap.SearchResult{}, nil
+	}
+	us := &UserService{}
+	addToken := func(userId uint, token string) {
+		t.Helper()
+		if err := DB.Create(&model.UserToken{UserId: userId, Token: token, ExpiredAt: time.Now().Add(time.Hour).Unix()}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokenCount := func(userId uint) int64 {
+		t.Helper()
+		var n int64
+		if err := DB.Model(&model.UserToken{}).Where("user_id = ?", userId).Count(&n).Error; err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Admin group removed: the marked LDAP admin cannot keep a session.
+	cfg := ldapAuthTestConfig()
+	AllService.LdapService = newLDAPAuthTestService(cfg, search, nil)
+	addToken(markedUser.Id, "marked-admin-session")
+	if got, _ := us.InfoByAccessToken("marked-admin-session"); got.Id != 0 {
+		t.Fatalf("unverifiable LDAP admin session was accepted: %+v", got)
+	}
+	if n := tokenCount(markedUser.Id); n != 0 {
+		t.Fatalf("marked admin sessions after fail-closed revocation = %d, want 0", n)
+	}
+	// A fresh login is denied while the role cannot be verified.
+	if _, err := us.Login(&markedUser, &model.LoginLog{UserId: markedUser.Id}); err == nil {
+		t.Fatal("login succeeded for an LDAP admin whose role cannot be verified")
+	}
+
+	// Control: the same account without the marker keeps working.
+	if err := DB.Model(&model.User{}).Where("id = ?", markedUser.Id).Update("ldap_admin_managed", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	addToken(markedUser.Id, "unmarked-session")
+	if got, _ := us.InfoByAccessToken("unmarked-session"); got.Id != markedUser.Id {
+		t.Fatalf("unmarked LDAP admin session was rejected: %+v", got)
+	}
+	// Local administrators are unaffected by the missing admin group.
+	addToken(localAdmin.Id, "local-session")
+	if got, _ := us.InfoByAccessToken("local-session"); got.Id != localAdmin.Id {
+		t.Fatalf("local admin session was rejected: %+v", got)
+	}
+
+	// Reconfiguring the admin group restores directory verification.
+	cfg.User.AdminGroup = "CN=Admins,DC=example,DC=test"
+	AllService.LdapService = newLDAPAuthTestService(cfg, search, nil)
+	if err := DB.Model(&model.User{}).Where("id = ?", markedUser.Id).Update("ldap_admin_managed", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	addToken(markedUser.Id, "reverified-session")
+	if got, _ := us.InfoByAccessToken("reverified-session"); got.Id != markedUser.Id {
+		t.Fatalf("reverified LDAP admin session was rejected: %+v", got)
+	}
+}
+
 func TestLDAPSessionSourceBoundary(t *testing.T) {
 	setupLoginTestEnv(t, "file:ldap_session_source_boundary?mode=memory&cache=shared")
 	cfg := ldapAuthTestConfig()
 	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
 	us := &UserService{}
 	for _, tc := range []struct {
-		source string
+		source  string
 		allowed bool
 	}{
 		{model.AuthSourceLocal, true},
@@ -130,10 +211,10 @@ func TestEmergencyAdminSessionsRevokeWhenAdminRoleOrSwitchIsRemoved(t *testing.T
 	AllService.LdapService = newLDAPAuthTestService(cfg, nil, nil)
 	admin := true
 	user := model.User{
-		Username: "breakglass",
+		Username:   "breakglass",
 		AuthSource: model.AuthSourceLocal,
-		IsAdmin: &admin,
-		Status: model.COMMON_STATUS_ENABLE,
+		IsAdmin:    &admin,
+		Status:     model.COMMON_STATUS_ENABLE,
 	}
 	if err := DB.Create(&user).Error; err != nil {
 		t.Fatal(err)

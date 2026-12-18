@@ -21,20 +21,20 @@ import (
 )
 
 var (
-	ErrUrlParseFailed        = errors.New("UrlParseFailed")
-	ErrFileReadFailed        = errors.New("FileReadFailed")
-	ErrLdapNotEnabled        = errors.New("LdapNotEnabled")
-	ErrLdapUserDisabled      = errors.New("UserDisabledAtLdap")
-	ErrLdapUserNotFound      = errors.New("UserNotFound")
-	ErrLdapMailNotMatch      = errors.New("MailNotMatch")
-	ErrLdapConnectFailed     = errors.New("LdapConnectFailed")
-	ErrLdapSearchFailed      = errors.New("LdapSearchRequestFailed")
-	ErrLdapTlsFailed         = errors.New("LdapStartTLSFailed")
-	ErrLdapBindService       = errors.New("LdapBindServiceFailed")
-	ErrLdapBindFailed        = errors.New("LdapBindFailed")
-	ErrLdapToLocalUserFailed = errors.New("LdapToLocalUserFailed")
-	ErrLdapCreateUserFailed  = errors.New("LdapCreateUserFailed")
-	ErrLdapPasswordNotMatch  = errors.New("PasswordNotMatch")
+	ErrUrlParseFailed           = errors.New("UrlParseFailed")
+	ErrFileReadFailed           = errors.New("FileReadFailed")
+	ErrLdapNotEnabled           = errors.New("LdapNotEnabled")
+	ErrLdapUserDisabled         = errors.New("UserDisabledAtLdap")
+	ErrLdapUserNotFound         = errors.New("UserNotFound")
+	ErrLdapMailNotMatch         = errors.New("MailNotMatch")
+	ErrLdapConnectFailed        = errors.New("LdapConnectFailed")
+	ErrLdapSearchFailed         = errors.New("LdapSearchRequestFailed")
+	ErrLdapTlsFailed            = errors.New("LdapStartTLSFailed")
+	ErrLdapBindService          = errors.New("LdapBindServiceFailed")
+	ErrLdapBindFailed           = errors.New("LdapBindFailed")
+	ErrLdapToLocalUserFailed    = errors.New("LdapToLocalUserFailed")
+	ErrLdapCreateUserFailed     = errors.New("LdapCreateUserFailed")
+	ErrLdapPasswordNotMatch     = errors.New("PasswordNotMatch")
 	ErrLdapGroupNotFound        = errors.New("LdapGroupNotFound")
 	ErrLdapGroupAmbiguous       = errors.New("LdapGroupAmbiguous")
 	ErrLdapGroupLookupFailed    = errors.New("LdapGroupLookupFailed")
@@ -414,8 +414,11 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 // mapToLocalUserWithRole persists LDAP-managed authorization before returning
 // a local account. Profile synchronization follows User.Sync. When an LDAP
 // admin group is configured, its role is always synchronized even when profile
-// synchronization is disabled. Without an admin group, local admin roles remain
-// locally managed for backward compatibility.
+// synchronization is disabled, and the role-origin marker records that the
+// directory granted it. Without an admin group, local admin roles remain
+// locally managed for backward compatibility; accounts whose role was granted
+// by a previously configured admin group keep the marker, and session checks
+// fail closed for them until the group is reconfigured or they are demoted.
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
@@ -431,6 +434,7 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			localUser = lu.ToUser(nil)
 			localUser.AuthSource = model.AuthSourceLDAP
 			localUser.IsAdmin = &isAdmin
+			localUser.LdapAdminManaged = isAdmin && strings.TrimSpace(cfg.User.AdminGroup) != ""
 			localUser.GroupId = 1
 			if err := tx.Create(localUser).Error; err != nil {
 				return errors.Join(ErrLdapCreateUserFailed, err)
@@ -463,6 +467,10 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			}
 			localUser.IsAdmin = &isAdmin
 			updates["is_admin"] = isAdmin
+			// Record the role origin so a later removal of the admin group
+			// configuration can be detected and fail closed for accounts whose
+			// administrator role was granted by the directory.
+			updates["ldap_admin_managed"] = isAdmin
 		}
 		if localUser.AuthSource != model.AuthSourceLDAP || oldAdmin != (localUser.IsAdmin != nil && *localUser.IsAdmin) {
 			if err := tx.Where("user_id = ?", localUser.Id).Delete(&model.UserToken{}).Error; err != nil {

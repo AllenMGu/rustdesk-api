@@ -99,6 +99,14 @@ func (ls *LdapService) checkSessionAccount(user *model.User) bool {
 	denied := errors.Is(err, ErrLdapUserNotFound) ||
 		errors.Is(err, ErrLdapUserDisabled) ||
 		errors.Is(err, ErrLdapUserNotAllowed)
+	// The administrator role was granted by an LDAP admin group that is no
+	// longer configured; the directory cannot re-verify it. Fail closed instead
+	// of keeping an unverifiable administrator session alive.
+	if !denied && err == nil && user.LdapAdminManaged &&
+		strings.TrimSpace(cfg.User.AdminGroup) == "" &&
+		user.IsAdmin != nil && *user.IsAdmin {
+		denied = true
+	}
 	managedRole := cfg.User.Sync || strings.TrimSpace(cfg.User.AdminGroup) != ""
 	roleChanged := err == nil && managedRole && (user.IsAdmin == nil || *user.IsAdmin != admin)
 	if denied || roleChanged {

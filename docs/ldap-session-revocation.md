@@ -1,8 +1,8 @@
-# LDAP session revocation and emergency administrator isolation (database version 271)
+# LDAP session revocation and emergency administrator isolation (database version 273)
 
 ## Upgrade
 
-Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 271 adds the independent `emergency_auth_audits` table; version 272 adds the persistent `users.is_emergency_admin` marker and invalidates all existing database sessions once more. All clients must sign in again after this upgrade. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata. Clients must sign in again.
+Back up the database and configuration, and schedule a maintenance window. Version 270 adds the internal `users.auth_source` field; version 272 adds the independent `emergency_auth_audits` table and the persistent `users.is_emergency_admin` marker, and invalidates all existing database sessions once more (there is no version 271); version 273 adds the `users.ldap_admin_managed` role-origin marker and backfills it for existing LDAP-managed administrators. All clients must sign in again after this upgrade. All existing database sessions are revoked once, in the migration transaction, because old records have no trustworthy authentication-source metadata.
 
 A successful LDAP account mapping marks that account as LDAP-managed. New local and independently registered OAuth accounts receive their respective source. Historical unclassified accounts cannot obtain or use API sessions while LDAP is enabled. Do not infer their origin from a blank password or a directory lookup returning no match.
 
@@ -19,6 +19,7 @@ Only classify accounts after verifying their original identity and authorization
 
 - Desktop and administrative API token validation and session issuance check directory-managed accounts against current directory status and allowed/admin group policy. The check uses no cached positive authorization result.
 - Directory deletion, disabled account, removal from allowed groups, or a managed admin-role mismatch revokes existing API sessions. A changed role requires reauthentication. Local account disablement is never automatically reversed by directory profile sync.
+- When the LDAP admin group is removed from the configuration, accounts whose administrator role was granted by that group (the persistent `ldap_admin_managed` marker) can no longer be verified against the directory: their sessions are revoked and fresh logins are denied until the operator reconfigures the admin group or demotes the account through the application. Administrators whose role was granted locally are unaffected.
 - Directory outages or group lookup errors deny the request but do not delete every session solely because of a transient outage. Revalidation is also performed on login.
 - A worker begins a scan of LDAP-managed and persistently marked emergency-administrator accounts with unexpired sessions every minute, including idle clients. It revokes idle emergency sessions after the allowlist, master switch, account status, or administrator role is withdrawn. This is a sweep cadence, not a guaranteed completion bound; directory latency, account count and the bounded concurrency budget affect sweep time.
 - Requests started after the directory reflects a revocation must pass a fresh check; in-flight requests are not retroactively interrupted. Configure the enabled attribute correctly for the directory (AD: `userAccountControl`).
