@@ -38,10 +38,13 @@ var (
 // and the encrypted settings file. Durations are seconds to keep the JSON easy
 // to inspect and edit with deployment tooling.
 type LdapEditableConfig struct {
-	Enable                  bool                   `json:"enable"`
-	URL                     string                 `json:"url"`
-	TLSCAFile               string                 `json:"tls_ca_file"`
-	TLSVerify               bool                   `json:"tls_verify"`
+	Enable    bool   `json:"enable"`
+	URL       string `json:"url"`
+	TLSCAFile string `json:"tls_ca_file"`
+	// TLSVerify mirrors the optional certificate-verification setting
+	// (Issue #30 finding 09): null/absent defaults to verifying under
+	// ldaps://, false is an explicit compatibility opt-out, true verifies.
+	TLSVerify               *bool                  `json:"tls_verify"`
 	BaseDN                  string                 `json:"base_dn"`
 	BindDN                  string                 `json:"bind_dn"`
 	ConnectTimeoutSeconds   int                    `json:"connect_timeout_seconds"`
@@ -194,6 +197,10 @@ func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
 func cloneLDAPConfig(cfg config.Ldap) *config.Ldap {
 	copy := cfg
 	copy.EmergencyLocalAdminUsers = append([]string(nil), cfg.EmergencyLocalAdminUsers...)
+	if cfg.TlsVerify != nil {
+		verify := *cfg.TlsVerify
+		copy.TlsVerify = &verify
+	}
 	return &copy
 }
 
@@ -491,7 +498,7 @@ func editableLDAPConfig(cfg config.Ldap) LdapEditableConfig {
 		Enable:                  cfg.Enable,
 		URL:                     cfg.Url,
 		TLSCAFile:               cfg.TlsCaFile,
-		TLSVerify:               cfg.TlsVerify,
+		TLSVerify:               copyBoolPointer(cfg.TlsVerify),
 		BaseDN:                  cfg.BaseDn,
 		BindDN:                  cfg.BindDn,
 		ConnectTimeoutSeconds:   int(cfg.ConnectTimeout / time.Second),
@@ -512,6 +519,14 @@ func editableLDAPConfig(cfg config.Ldap) LdapEditableConfig {
 			AllowGroup:      cfg.User.AllowGroup,
 		},
 	}
+}
+
+func copyBoolPointer(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 func ldapConfigFromEditable(editable LdapEditableConfig) config.Ldap {

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -51,6 +52,19 @@ var (
 const activeDirectoryMatchingRuleInChain = "1.2.840.113556.1.4.1941"
 
 var ldapAttributePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.-]*$`)
+
+// warnPlaintextLDAP limits the plaintext-scheme notice to one line per
+// process; plaintext LDAP stays an explicit, optional compatibility choice
+// (Issue #30 finding 09) rather than an enforced rejection.
+var warnPlaintextLDAP sync.Once
+
+// ldapTlsVerifyEnabled resolves the optional certificate-verification
+// setting: unset (nil) defaults to verifying when TLS is used, and an
+// explicit false remains available as a compatibility opt-out for
+// self-signed or test directories.
+func ldapTlsVerifyEnabled(cfg *config.Ldap) bool {
+	return cfg == nil || cfg.TlsVerify == nil || *cfg.TlsVerify
+}
 
 // ldapConnection is the subset of the LDAP client used by authentication.
 // Keeping it as an interface allows deterministic failure-path tests.
@@ -200,7 +214,7 @@ func (ls *LdapService) tlsConfig(cfg *config.Ldap, parsedURL *url.URL) (*tls.Con
 	tlsConfig := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         parsedURL.Hostname(),
-		InsecureSkipVerify: !cfg.TlsVerify, // #nosec G402 -- explicitly controlled by the administrator.
+		InsecureSkipVerify: !ldapTlsVerifyEnabled(cfg), // #nosec G402 -- explicitly controlled by the administrator.
 	}
 	if cfg.TlsCaFile == "" {
 		return tlsConfig, nil
@@ -231,6 +245,17 @@ func (ls *LdapService) dialLDAP(cfg *config.Ldap) (ldapConnection, error) {
 	}
 	if parsedURL.Host == "" || (parsedURL.Scheme != "ldap" && parsedURL.Scheme != "ldaps") {
 		return nil, errors.Join(ErrUrlParseFailed, errors.New("LDAP URL must use ldap:// or ldaps:// and include a host"))
+	}
+	if parsedURL.Scheme == "ldap" {
+		// Issue #30 finding 09: plaintext LDAP is not enforced away — it
+		// remains an explicit deployment choice for compatibility — but the
+		// operator is warned once that credentials and directory data travel
+		// unencrypted. A TLS connection failure is never retried as plaintext.
+		warnPlaintextLDAP.Do(func() {
+			if Logger != nil {
+				Logger.Warn("LDAP is configured with the plaintext ldap:// scheme; credentials and directory data are not encrypted. Prefer ldaps:// (optionally with tls-ca-file), or keep this explicit compatibility choice.")
+			}
+		})
 	}
 
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}

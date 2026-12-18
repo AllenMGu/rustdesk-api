@@ -75,9 +75,12 @@ jwt:
   expire-duration: 168h
 ldap:
   enable: false
+  # TLS 为可选：ldap:// 明文与 ldaps:// 加密均由此处显式选择，不强制加密。
+  # 使用 ldaps:// 时证书校验默认开启（tls-verify 省略或 true）；显式 false
+  # 仅用于自签/测试环境的兼容场景。TLS 连接失败不会回退明文。
   url: "ldap://ldap.example.com:389"
   tls-ca-file: ""
-  tls-verify: false
+  tls-verify: true
   base-dn: "dc=example,dc=com"
   bind-dn: ""
   bind-password: ""
