@@ -66,10 +66,13 @@ jobs:
           shell: pwsh
           command: |
             cd RustDeskTempTopMostWindow && git checkout 53b548a5398624f7149a382000397993542ad796
-            if ($env:privacylink_url-ne "false") {
+            # Issue #30 finding 34: fix the malformed condition (missing space)
+            # and fail the build when the privacy-screen patch script fails.
+            if ($env:privacylink_url -and $env:privacylink_url -ne "false") {
               Copy-Item ../assets/privacy.png ./privacy.png
               Copy-Item ../.github/patches/privacyScreen.py ./privacyScreen.py
               python privacyScreen.py
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               rm ./WindowInjection/img.cpp
               mv img.cpp ./WindowInjection/img.cpp
             }

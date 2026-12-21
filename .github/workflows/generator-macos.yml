@@ -219,19 +219,26 @@ jobs:
           sed -i -e 's|rs-ny.rustdesk.com|${{ env.server }}|' ./libs/hbb_common/src/config.rs
           sed -i -e 's|OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=|${{ env.key }}|' ./libs/hbb_common/src/config.rs
           sed -i -e 's|https://admin.rustdesk.com|${{ env.apiServer }}|' ./src/common.rs
-          
-          wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/allowCustom.py
-          python allowCustom.py
-          wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/removeSetupServerTip.diff
-          git apply removeSetupServerTip.diff
-            
           # Update pubspec.yaml with proper YAML formatting
           cp ./flutter/pubspec.yaml ./flutter/pubspec.yaml.bak
           echo "  archive: ^3.6.1" > ./flutter/temp_dependency.txt
           awk '/intl:/{print;system("cat ./flutter/temp_dependency.txt");next}1' ./flutter/pubspec.yaml > ./flutter/pubspec.yaml.tmp
           mv ./flutter/pubspec.yaml.tmp ./flutter/pubspec.yaml
           rm ./flutter/temp_dependency.txt 
-          
+
+      - name: allow custom.txt
+        # Issue #30 finding 34: the custom-config patch must run unconditionally
+        # (it was previously nested inside the download-link step, which only
+        # runs for custom download links and swallowed failures), and any
+        # patch failure must end the build.
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/allowCustom.py
+          python allowCustom.py
+          wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/removeSetupServerTip.diff
+          git apply removeSetupServerTip.diff
+
       - name: Install build runtime
         run: |
           brew install llvm create-dmg
@@ -260,10 +267,15 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - name: Patch flutter
-        continue-on-error: true
         run: |
-            cd $(dirname $(dirname $(which flutter)))
-            [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply .rdgen-workflow/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          # Issue #30 finding 34: when the Flutter version matches, the patch
+          # must apply and any failure ends the build; other versions skip
+          # cleanly with exit 0.
+          set -euo pipefail
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == "${{env.FLUTTER_VERSION}}" ]]; then
+            git apply .rdgen-workflow/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
       
       - name: Workaround for flutter issue
         shell: bash
@@ -438,23 +450,26 @@ jobs:
           sed -i -e 's|!key.is_empty()|false|' ./src/client.rs
 
       - name: add cycle monitors to toolbar
-        continue-on-error: true
         if: env.cycleMonitor == 'true'
         run: |
+          # Issue #30 finding 34: a failed patch must end the build.
+          set -euo pipefail
           wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor.diff
           git apply cycle_monitor.diff
   
       - name: use X for offline display instead of orange circle
-        continue-on-error: true
         if: env.xOffline == 'true'
         run: |
+          # Issue #30 finding 34: a failed patch must end the build.
+          set -euo pipefail
           wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/xoffline.diff
           git apply xoffline.diff
 
       - name: hide-cm
-        continue-on-error: true
         if: env.hidecm == 'true'
         run: |
+          # Issue #30 finding 34: a failed patch must end the build.
+          set -euo pipefail
           wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/hidecm.diff
           git apply hidecm.diff
 

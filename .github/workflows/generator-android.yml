@@ -201,10 +201,15 @@ jobs:
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
 
       - name: Patch flutter
-        continue-on-error: true
         run: |
+          # Issue #30 finding 34: when the Flutter version matches, the patch
+          # must apply and any failure ends the build; other versions skip
+          # cleanly with exit 0.
+          set -euo pipefail
           cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]] && git apply .rdgen-workflow/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if [[ "3.24.5" == "${{env.ANDROID_FLUTTER_VERSION}}" ]]; then
+            git apply .rdgen-workflow/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
   
 
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
@@ -399,8 +404,9 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: bash
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build.
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor.diff
             git apply cycle_monitor.diff
 
@@ -411,8 +417,9 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: bash
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build.
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/xoffline.diff
             git apply xoffline.diff
 
@@ -423,8 +430,9 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: bash
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build.
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/hidecm.diff
             git apply hidecm.diff
 

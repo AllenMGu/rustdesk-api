@@ -217,9 +217,12 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: pwsh
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build instead
+            # of being swallowed; check exit codes explicitly.
+            $ErrorActionPreference = 'Stop'
             git apply .rdgen-workflow/.github/patches/allowCustom.diff
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install LLVM and Clang
         uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce

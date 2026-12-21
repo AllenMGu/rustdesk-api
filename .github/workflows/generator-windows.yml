@@ -262,9 +262,14 @@ jobs:
           max_attempts: 3
           shell: pwsh
           command: |
+            # Issue #30 finding 34: native command failures do not stop pwsh
+            # by default; check exit codes so patch failures end the build.
+            $ErrorActionPreference = 'Stop'
             python .rdgen-workflow/.github/patches/allowCustom.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             # Remove Setup Server Tip
             git apply .rdgen-workflow/.github/patches/removeSetupServerTip.diff
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@be40c5af3a4adc3e4a03199995ab73aa37536712 # v1.9.0
@@ -289,9 +294,15 @@ jobs:
       - name: Patch flutter
         shell: bash
         run: |
+          # Issue #30 finding 34: when the Flutter version matches, the patch
+          # must apply and any failure ends the build; other versions skip
+          # cleanly with exit 0.
+          set -euo pipefail
           cp .rdgen-workflow/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if [[ "3.24.5" == "${{env.FLUTTER_VERSION}}" ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -376,9 +387,11 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: pwsh
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build.
+            $ErrorActionPreference = 'Stop'
             git apply .rdgen-workflow/.github/patches/cycle_monitor.diff
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: use X for offline display instead of orange circle
         if: env.xOffline == 'true'
@@ -387,9 +400,11 @@ jobs:
           timeout_minutes: 1
           max_attempts: 3
           shell: pwsh
-          continue_on_error: true
           command: |
+            # Issue #30 finding 34: a failed patch must end the build.
+            $ErrorActionPreference = 'Stop'
             git apply .rdgen-workflow/.github/patches/xoffline.diff
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: removeNewVersionNotif
         continue-on-error: true

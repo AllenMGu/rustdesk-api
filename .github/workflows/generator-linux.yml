@@ -278,6 +278,7 @@ jobs:
           max_attempts: 3
           shell: bash
           command: |
+            set -euo pipefail
             sed -i -e 's|rs-ny.rustdesk.com|${{ env.server }}|' ./libs/hbb_common/src/config.rs
             sed -i -e 's|OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=|${{ env.key }}|' ./libs/hbb_common/src/config.rs
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/allowCustom.py
@@ -325,6 +326,7 @@ jobs:
           max_attempts: 3
           shell: bash
           command: |
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor.diff
             git apply cycle_monitor.diff
 
@@ -336,6 +338,7 @@ jobs:
           max_attempts: 3
           shell: bash
           command: |
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/xoffline.diff
             git apply xoffline.diff
 
@@ -347,6 +350,7 @@ jobs:
           max_attempts: 3
           shell: bash
           command: |
+            set -euo pipefail
             wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/hidecm.diff
             git apply hidecm.diff
         
