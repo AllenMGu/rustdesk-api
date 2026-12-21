@@ -518,6 +518,7 @@ class ArtifactStorageTests(SimpleTestCase):
         with TemporaryDirectory() as artifact_root, override_settings(
             ARTIFACT_ROOT=Path(artifact_root),
             UPLOAD_TOKEN="test-upload-token",
+            RDGEN_INTERNAL_TOKEN="test-internal-token",
         ):
             response = self.client.post(
                 "/save_custom_client",
@@ -531,11 +532,15 @@ class ArtifactStorageTests(SimpleTestCase):
             saved = Path(artifact_root) / self.build_id / "client.exe"
             self.assertEqual(b"binary", saved.read_bytes())
 
-            listing = self.client.get(f"/artifacts?build={self.build_id}")
+            listing = self.client.get(
+                f"/artifacts?build={self.build_id}",
+                HTTP_X_RDGEN_TOKEN="test-internal-token",
+            )
             self.assertContains(listing, "client.exe")
 
             json_listing = self.client.get(
-                f"/artifacts?build={self.build_id}&format=json"
+                f"/artifacts?build={self.build_id}&format=json",
+                HTTP_X_RDGEN_TOKEN="test-internal-token",
             )
             self.assertEqual(200, json_listing.status_code)
             payload = json_listing.json()
@@ -549,7 +554,8 @@ class ArtifactStorageTests(SimpleTestCase):
             )
 
             download = self.client.get(
-                f"/download?uuid={self.build_id}&filename=client.exe"
+                f"/download?uuid={self.build_id}&filename=client.exe",
+                HTTP_X_RDGEN_TOKEN="test-internal-token",
             )
             self.assertEqual(200, download.status_code)
             self.assertEqual(b"binary", b"".join(download.streaming_content))
@@ -559,13 +565,15 @@ class ArtifactStorageTests(SimpleTestCase):
         self.assertIsNone(_safe_artifact_name("client.txt"))
 
     def test_rejects_image_path_traversal(self):
-        response = self.client.get(
-            "/get_png",
-            {
-                "uuid": self.build_id,
-                "filename": "/proc/self/environ",
-            },
-        )
+        with override_settings(RDGEN_INTERNAL_TOKEN="test-internal-token"):
+            response = self.client.get(
+                "/get_png",
+                {
+                    "uuid": self.build_id,
+                    "filename": "/proc/self/environ",
+                },
+                HTTP_X_RDGEN_TOKEN="test-internal-token",
+            )
         self.assertEqual(400, response.status_code)
 
     def test_admin_can_delete_a_saved_build_directory(self):
@@ -616,6 +624,45 @@ class ArtifactStorageTests(SimpleTestCase):
             )
             self.assertEqual(200, allowed.status_code)
             self.assertEqual(b"binary", b"".join(allowed.streaming_content))
+
+    def test_internal_endpoints_fail_closed_without_token(self):
+        """Issue #30 finding 29: with RDGEN_INTERNAL_TOKEN unconfigured the
+        internal endpoints must reject every request (503) instead of serving
+        artifacts — default-deny, never default-allow."""
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root),
+            RDGEN_INTERNAL_TOKEN="",
+        ):
+            directory = Path(artifact_root) / self.build_id
+            directory.mkdir()
+            (directory / "client.exe").write_bytes(b"binary")
+            for path in (
+                f"/download?uuid={self.build_id}&filename=client.exe",
+                f"/artifacts?build={self.build_id}",
+                f"/check_for_file?uuid={self.build_id}&filename=client.exe&platform=windows",
+                f"/get_png?uuid={self.build_id}&filename=client.exe",
+            ):
+                with self.subTest(path=path):
+                    response = self.client.get(path)
+                    self.assertEqual(503, response.status_code)
+
+    def test_internal_endpoints_reject_wrong_token(self):
+        """Issue #30 finding 29: a configured token still rejects wrong or
+        missing tokens with 403."""
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root),
+            RDGEN_INTERNAL_TOKEN="test-internal-token",
+        ):
+            directory = Path(artifact_root) / self.build_id
+            directory.mkdir()
+            (directory / "client.exe").write_bytes(b"binary")
+            for headers in ({}, {"HTTP_X_RDGEN_TOKEN": "wrong-token"}):
+                with self.subTest(headers=headers):
+                    response = self.client.get(
+                        f"/download?uuid={self.build_id}&filename=client.exe",
+                        **headers,
+                    )
+                    self.assertEqual(403, response.status_code)
 
 
 class GitHubInputBlobTests(SimpleTestCase):

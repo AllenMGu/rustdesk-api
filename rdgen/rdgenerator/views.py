@@ -147,10 +147,24 @@ def _authorized_internal(request):
     )
 
 
-def _require_internal_if_configured(view):
+def _require_internal(view):
+    """Issue #30 finding 29: internal endpoints fail closed by default.
+
+    A valid X-RDGEN-Token is always required. When RDGEN_INTERNAL_TOKEN is
+    not configured, every request is rejected (503) instead of being allowed
+    through — an unconfigured deployment must never expose artifact
+    download/listing/status endpoints. Set RDGEN_INTERNAL_TOKEN on both the
+    Go API proxy and RDGen (see docker-compose.yml and
+    docs/full-s6-generator.md)."""
+
     @wraps(view)
     def wrapped(request, *args, **kwargs):
-        if _settings.RDGEN_INTERNAL_TOKEN and not _authorized_internal(request):
+        if not _settings.RDGEN_INTERNAL_TOKEN:
+            return JsonResponse(
+                {"error": "Internal authentication is not configured"},
+                status=503,
+            )
+        if not _authorized_internal(request):
             return JsonResponse({"error": "Invalid internal token"}, status=403)
         return view(request, *args, **kwargs)
 
@@ -259,7 +273,6 @@ def _apply_default_permanent_password(cleaned_data):
     return cleaned_data
 
 
-@_require_internal_if_configured
 def _mark_dispatch_failed(gh_run, message):
     """Persist a terminal state for a dispatch attempt (Issue #30 finding 27).
 
@@ -619,7 +632,7 @@ def _render_build_state(request, gh_run, filename, platform):
     })
 
 
-@_require_internal_if_configured
+@_require_internal
 def check_for_file(request):
     filename = request.GET.get('filename')
     uuid = request.GET.get('uuid')
@@ -630,7 +643,7 @@ def check_for_file(request):
         return JsonResponse(_build_state_json(gh_run))
     return _render_build_state(request, gh_run, filename, platform)
 
-@_require_internal_if_configured
+@_require_internal
 def download(request):
     build_id = _normalize_build_id(request.GET.get('uuid'))
     filename = _safe_artifact_name(request.GET.get('filename'))
@@ -651,13 +664,9 @@ def download(request):
     )
 
 
-@_require_internal_if_configured
+@_require_internal
 def artifacts(request):
     requested_build = request.GET.get("build")
-    if not requested_build and not (
-        _authorized_internal(request) or _authorized_upload(request)
-    ):
-        return JsonResponse({"error": "Authentication required"}, status=401)
     if requested_build:
         build_ids = [_normalize_build_id(requested_build)]
         if not build_ids[0]:
@@ -706,7 +715,7 @@ def delete_artifact_build(request):
     return HttpResponse(status=204)
 
 
-@_require_internal_if_configured
+@_require_internal
 def get_png(request):
     build_id = _normalize_build_id(request.GET.get("uuid"))
     filename = request.GET.get("filename")

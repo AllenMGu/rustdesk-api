@@ -64,7 +64,7 @@ The relevant variables are:
 | `RUSTDESK_API_JWT_KEY` | Shared HS256 key used by the API issuer and hbbs verifier; generate with `openssl rand -hex 32` and keep unchanged | required when `MUST_LOGIN=Y` |
 | `RUSTDESK_API_SETTINGS_KEY` | Encrypts LDAP bind passwords saved in API Web; generate with `openssl rand -hex 32` and keep unchanged | required for UI password saves |
 | `RDGEN_SECRET_KEY` | Unique Django secret; generate with `openssl rand -hex 32` | required |
-| `RDGEN_INTERNAL_TOKEN` | Authenticates the API proxy to the internal RDGen service | required |
+| `RDGEN_INTERNAL_TOKEN` | Authenticates the API proxy to the internal RDGen service. RDGen internal endpoints fail closed (Issue #30 finding 29): without this token the API and RDGen must share the same value, and unconfigured RDGen rejects all internal requests with 503 | required |
 | `RDGEN_GITHUB_USER` | Owner of this repository | `AllenMGu` |
 | `RDGEN_GITHUB_REPOSITORY` | Repository containing API and RDGen | `rustdesk-api` |
 | `RDGEN_GITHUB_BRANCH` | Branch containing the dispatched RDGen workflows | `master` |
