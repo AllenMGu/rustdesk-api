@@ -60,6 +60,26 @@ type OauthCacheItem struct {
 	Nonce      string `json:"nonce"`
 }
 
+// OauthCachePublicView is the restricted projection of a cached
+// authorization state returned to API consumers (Issue #30 finding 10).
+// One-time secrets (Verifier, Nonce), internal device identifiers, and the
+// bound user id are never serialized.
+type OauthCachePublicView struct {
+	Op       string `json:"op"`
+	Username string `json:"username,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Email    string `json:"email,omitempty"`
+}
+
+func (oci *OauthCacheItem) PublicView() OauthCachePublicView {
+	return OauthCachePublicView{
+		Op:       oci.Op,
+		Username: oci.Username,
+		Name:     oci.Name,
+		Email:    oci.Email,
+	}
+}
+
 func (oci *OauthCacheItem) ToOauthUser() *model.OauthUser {
 	return &model.OauthUser{
 		OpenId:   oci.OpenId,
@@ -102,6 +122,22 @@ func (os *OauthService) SetOauthCache(key string, item *OauthCacheItem, expire u
 
 func (os *OauthService) DeleteOauthCache(key string) {
 	OauthCache.Delete(key)
+}
+
+// ConsumeOauthCache atomically removes and returns the cached
+// authorization state (Issue #30 finding 10). One-time states must not be
+// consumable twice: concurrent holders of the same state race on a single
+// LoadAndDelete, and exactly one caller receives the item.
+func (os *OauthService) ConsumeOauthCache(key string) (*OauthCacheItem, bool) {
+	v, ok := OauthCache.LoadAndDelete(key)
+	if !ok {
+		return nil, false
+	}
+	item, ok := v.(*OauthCacheItem)
+	if !ok {
+		return nil, false
+	}
+	return item, true
 }
 
 func (os *OauthService) BeginAuth(op string) (error error, state, verifier, nonce, url string) {
@@ -340,21 +376,26 @@ func (os *OauthService) oidcCallback(oauthConfig *oauth2.Config, provider *oidc.
 	if err != nil {
 		return err, nil
 	}
+	// Issue #30 finding 10: OIDC requires a verified ID token; the userinfo
+	// response alone is not an authenticated assertion and must not create
+	// or link an identity.
+	if idToken == nil {
+		Logger.Warn("OIDC provider returned no id_token; rejecting the callback")
+		return errors.New("IdTokenRequired"), nil
+	}
 	// Issue #30 finding 04: the userinfo subject must match the subject inside
 	// the verified ID token, so the userinfo endpoint cannot substitute a
 	// different identity for the authenticated one.
-	if idToken != nil {
-		var claims struct {
-			Subject string `json:"sub"`
-		}
-		if err := idToken.Claims(&claims); err != nil {
-			Logger.Warn("Failed to parse ID Token subject: ", err)
-			return errors.New("IDTokenClaimsError"), nil
-		}
-		if claims.Subject == "" || claims.Subject != user.Sub {
-			Logger.Warn("OIDC subject mismatch between ID token and userinfo response")
-			return ErrOauthSubjectMismatch, nil
-		}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err := idToken.Claims(&claims); err != nil {
+		Logger.Warn("Failed to parse ID Token subject: ", err)
+		return errors.New("IDTokenClaimsError"), nil
+	}
+	if claims.Subject == "" || claims.Subject != user.Sub {
+		Logger.Warn("OIDC subject mismatch between ID token and userinfo response")
+		return ErrOauthSubjectMismatch, nil
 	}
 	return nil, user.ToOauthUser()
 }

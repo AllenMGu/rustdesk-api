@@ -78,6 +78,15 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 		return nil, nil
 	}
 
+	// Issue #30 finding 10: only completed LOGIN authorizations may produce
+	// a session here. A leaked or misrouted BIND state must never log
+	// anyone in through this public endpoint.
+	if v.Action != service.OauthActionTypeLogin {
+		service.AllService.OauthService.DeleteOauthCache(q.Code)
+		response.Error(c, response.TranslateMsg(c, "OauthExpired"))
+		return nil, nil
+	}
+
 	// 如果 UserId 为 0，说明还在授权中
 	if v.UserId == 0 {
 		//fix: 1.4.2 webclient oidc
@@ -85,25 +94,30 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 		return nil, nil
 	}
 
+	// Issue #30 finding 10: consume the one-time state atomically so
+	// concurrent polls cannot both mint sessions from the same authorization.
+	consumed, ok := service.AllService.OauthService.ConsumeOauthCache(q.Code)
+	if !ok || consumed.Action != service.OauthActionTypeLogin || consumed.UserId == 0 {
+		response.Error(c, response.TranslateMsg(c, "OauthExpired"))
+		return nil, nil
+	}
+
 	// 获取用户信息
-	u = service.AllService.UserService.InfoById(v.UserId)
+	u = service.AllService.UserService.InfoById(consumed.UserId)
 	if u == nil {
 		response.Error(c, response.TranslateMsg(c, "UserNotFound"))
 		return nil, nil
 	}
 
-	// 删除 OAuth 缓存
-	service.AllService.OauthService.DeleteOauthCache(q.Code)
-
 	// 创建登录日志并生成用户令牌
 	ut, lerr := service.AllService.UserService.Login(u, &model.LoginLog{
 		UserId:   u.Id,
-		Client:   v.DeviceType,
-		DeviceId: v.Id,
-		Uuid:     v.Uuid,
+		Client:   consumed.DeviceType,
+		DeviceId: consumed.Id,
+		Uuid:     consumed.Uuid,
 		Ip:       c.ClientIP(),
 		Type:     model.LoginLogTypeOauth,
-		Platform: v.DeviceOs,
+		Platform: consumed.DeviceOs,
 	})
 	if lerr != nil {
 		// token 生成失败：登录失败关闭，不落 token/登录日志
@@ -201,6 +215,12 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 			})
 			return
 		}
+		if user.Id == 0 {
+			c.HTML(http.StatusOK, "oauth_fail.html", gin.H{
+				"message": "ItemNotFound",
+			})
+			return
+		}
 		//绑定
 		err := oauthService.BindOauthUser(userId, oauthUser, op)
 		if err != nil {
@@ -209,6 +229,9 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 			})
 			return
 		}
+		// Issue #30 finding 10: the bind state is one-time; consume it so a
+		// replayed callback cannot re-trigger the bind step.
+		oauthService.DeleteOauthCache(cacheKey)
 		c.HTML(http.StatusOK, "oauth_success.html", gin.H{
 			"message": "BindSuccess",
 		})

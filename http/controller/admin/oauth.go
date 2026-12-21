@@ -26,7 +26,10 @@ func (o *Oauth) Info(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
-	response.Success(c, v)
+	// Issue #30 finding 10: only the restricted projection of the cached
+	// state is serialized; one-time secrets (PKCE verifier, nonce) and
+	// internal device identifiers never leave the server.
+	response.Success(c, v.PublicView())
 }
 
 func (o *Oauth) ToBind(c *gin.Context) {
@@ -81,10 +84,16 @@ func (o *Oauth) Confirm(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "OauthExpired"))
 		return
 	}
+	// Issue #30 finding 10: confirming is a LOGIN-state operation; a bind
+	// state must not be repurposed into a login grant.
+	if v.Action != service.OauthActionTypeLogin {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	u := service.AllService.UserService.CurUser(c)
 	v.UserId = u.Id
 	service.AllService.OauthService.SetOauthCache(j.Code, v, 0)
-	response.Success(c, v)
+	response.Success(c, v.PublicView())
 }
 
 func (o *Oauth) BindConfirm(c *gin.Context) {
@@ -104,7 +113,19 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "OauthExpired"))
 		return
 	}
+	// Issue #30 finding 10: binding is a BIND-state operation; the two
+	// flows must not be cross-consumed.
+	if oauthCache.Action != service.OauthActionTypeBind {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	oauthUser := oauthCache.ToOauthUser()
+	// Issue #30 finding 10: an empty OpenId would create a junk binding
+	// row; require a completed identity before binding.
+	if oauthUser.OpenId == "" {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	user := service.AllService.UserService.CurUser(c)
 	err = oauthService.BindOauthUser(user.Id, oauthUser, oauthCache.Op)
 	if err != nil {
@@ -112,9 +133,11 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 		return
 	}
 
+	// Issue #30 finding 10: consume the one-time bind state so it cannot be
+	// replayed.
+	oauthService.DeleteOauthCache(j.Code)
 	oauthCache.UserId = user.Id
-	oauthService.SetOauthCache(j.Code, oauthCache, 0)
-	response.Success(c, oauthCache)
+	response.Success(c, oauthCache.PublicView())
 }
 
 func (o *Oauth) Unbind(c *gin.Context) {
