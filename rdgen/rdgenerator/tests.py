@@ -1,10 +1,14 @@
 import json
 import io
+import hashlib
+import os
 import requests
 import zipfile
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
+import uuid
 from unittest.mock import Mock, call, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -19,6 +23,7 @@ from .github_artifacts import (
     _delete_artifact,
     _required_output_names,
     _valid_output_for_run,
+    prune_old_artifacts,
     sync_github_run,
 )
 from .models import GithubRun
@@ -1043,3 +1048,267 @@ class GitHubArtifactPollingTests(TestCase):
                 sync_github_run(github_run)
 
         delete_artifact.assert_not_called()
+
+
+class ArtifactCapacityTests(TestCase):
+    """Issue #30 finding 28: download/extraction capacity limits, SHA-256
+    verification, disk-space guarding, and the local retention policy."""
+
+    build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
+
+    def _windows_run(self, uuid_value=None):
+        return GithubRun.objects.create(
+            uuid=uuid_value or self.build_id,
+            status="in_progress",
+            github_run_id=12345,
+            platform="windows",
+            filename="ExampleRustDesk",
+        )
+
+    def _artifact_response(self, data, digest=None):
+        artifact = {
+            "id": 1,
+            "name": f"rdgen-{self.build_id}",
+            "expired": False,
+            "archive_download_url": "https://api.github.test/artifact.zip",
+        }
+        if digest is not None:
+            artifact["digest"] = digest
+        response = Mock()
+        response.iter_content.return_value = [data]
+        response.raise_for_status.return_value = None
+        return response, artifact
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts.MAX_ARTIFACT_DOWNLOAD_BYTES", 10)
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_download_size_limit_rejects_oversized_archive(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
+        response, artifact = self._artifact_response(archive.getvalue())
+        get.return_value = response
+        request_json.side_effect = [
+            {"status": "completed", "conclusion": "success"},
+            {"artifacts": [artifact]},
+        ]
+        github_run = self._windows_run()
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root)
+        ):
+            with self.assertRaisesRegex(ValueError, "capacity limit"):
+                sync_github_run(github_run)
+            self.assertFalse((Path(artifact_root) / self.build_id).exists())
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts.MAX_EXTRACTED_BYTES_PER_FILE", 2)
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_extraction_limit_rejects_oversized_output(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
+        response, artifact = self._artifact_response(archive.getvalue())
+        get.return_value = response
+        request_json.side_effect = [
+            {"status": "completed", "conclusion": "success"},
+            {"artifacts": [artifact]},
+        ]
+        github_run = self._windows_run()
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root)
+        ):
+            with self.assertRaisesRegex(ValueError, "per-file capacity limit"):
+                sync_github_run(github_run)
+            self.assertFalse((Path(artifact_root) / self.build_id).exists())
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts.MAX_COMPRESSION_RATIO", 0.5)
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_compression_ratio_rejects_zip_bomb(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
+        response, artifact = self._artifact_response(archive.getvalue())
+        get.return_value = response
+        request_json.side_effect = [
+            {"status": "completed", "conclusion": "success"},
+            {"artifacts": [artifact]},
+        ]
+        github_run = self._windows_run()
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root)
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "implausible compression ratio"
+            ):
+                sync_github_run(github_run)
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_digest_verification_accepts_matching_sha256(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe")
+            output.writestr("ExampleRustDesk.msi", b"msi")
+        data = archive.getvalue()
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        response, artifact = self._artifact_response(data, digest=digest)
+        get.return_value = response
+        request_json.side_effect = [
+            {"status": "completed", "conclusion": "success"},
+            {"artifacts": [artifact]},
+        ]
+        github_run = self._windows_run()
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root)
+        ):
+            self.assertTrue(sync_github_run(github_run))
+            destination = Path(artifact_root) / self.build_id
+            self.assertEqual(b"exe", (destination / "ExampleRustDesk.exe").read_bytes())
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_digest_verification_rejects_mismatch_and_malformed(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe")
+            output.writestr("ExampleRustDesk.msi", b"msi")
+        data = archive.getvalue()
+        cases = [
+            ("sha256:" + "0" * 64, "SHA-256 integrity verification"),
+            ("not-a-digest", "invalid artifact digest"),
+        ]
+        for index, (digest, expected) in enumerate(cases):
+            with self.subTest(digest=digest):
+                response, artifact = self._artifact_response(data, digest=digest)
+                get.return_value = response
+                request_json.side_effect = [
+                    {"status": "completed", "conclusion": "success"},
+                    {"artifacts": [artifact]},
+                ]
+                github_run = self._windows_run(uuid_value=str(uuid.uuid4()))
+                with TemporaryDirectory() as artifact_root, override_settings(
+                    ARTIFACT_ROOT=Path(artifact_root)
+                ):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        sync_github_run(github_run)
+                    self.assertFalse(
+                        (Path(artifact_root) / github_run.uuid).exists()
+                    )
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+    )
+    @patch("rdgenerator.github_artifacts.MIN_FREE_DISK_BYTES", 10**15)
+    @patch("rdgenerator.github_artifacts._delete_artifact")
+    @patch("rdgenerator.github_artifacts.requests.get")
+    @patch("rdgenerator.github_artifacts._request_json")
+    def test_insufficient_disk_space_refuses_download(
+        self, request_json, get, delete_artifact
+    ):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("ExampleRustDesk.exe", b"exe")
+        response, artifact = self._artifact_response(archive.getvalue())
+        get.return_value = response
+        request_json.side_effect = [
+            {"status": "completed", "conclusion": "success"},
+            {"artifacts": [artifact]},
+        ]
+        github_run = self._windows_run()
+        with TemporaryDirectory() as artifact_root, override_settings(
+            ARTIFACT_ROOT=Path(artifact_root)
+        ):
+            with self.assertRaisesRegex(ValueError, "insufficient disk space"):
+                sync_github_run(github_run)
+        get.assert_not_called()
+
+    def test_prune_old_artifacts_retention(self):
+        day = 24 * 3600
+        with TemporaryDirectory() as artifact_root:
+            root = Path(artifact_root)
+            now = time.time()
+            old_one = root / "old-one"
+            old_two = root / "old-two"
+            recent = root / "recent"
+            staging = root / ".hidden.download"
+            for directory in (old_one, old_two, recent, staging):
+                directory.mkdir()
+            (old_one / "file").write_text("x", encoding="utf-8")
+            os.utime(old_one, (now - 40 * day, now - 40 * day))
+            os.utime(old_two, (now - 40 * day, now - 40 * day))
+            link = root / "link"
+            try:
+                link.symlink_to(old_one)
+            except (OSError, NotImplementedError):
+                link = None
+
+            deleted = prune_old_artifacts(
+                root=root, max_age_seconds=30 * day, keep_latest=0
+            )
+            self.assertEqual(sorted(["old-one", "old-two"]), sorted(deleted))
+            self.assertFalse(old_one.exists())
+            self.assertFalse(old_two.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(staging.exists())
+            if link is not None:
+                self.assertTrue(link.is_symlink())
+
+    def test_prune_keeps_newest_even_when_old(self):
+        day = 24 * 3600
+        with TemporaryDirectory() as artifact_root:
+            root = Path(artifact_root)
+            now = time.time()
+            old_a = root / "old-a"
+            old_b = root / "old-b"
+            for directory in (old_a, old_b):
+                directory.mkdir()
+            os.utime(old_a, (now - 40 * day, now - 40 * day))
+            os.utime(old_b, (now - 40 * day, now - 40 * day))
+            deleted = prune_old_artifacts(
+                root=root, max_age_seconds=30 * day, keep_latest=1
+            )
+            self.assertEqual(1, len(deleted))
+            self.assertTrue(old_a.exists() or old_b.exists())

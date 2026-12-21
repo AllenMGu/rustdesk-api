@@ -1,13 +1,18 @@
+import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
+import time
 import zipfile
 from pathlib import Path
 
 import requests
 from django.conf import settings
+
+logger = logging.getLogger(__name__)
 
 
 SUPPORTED_OUTPUTS = {
@@ -32,6 +37,19 @@ TERMINAL_FAILURES = {
     "stale",
     "timed_out",
 }
+
+# Issue #30 finding 28: capacity limits and retention policy for artifacts.
+# A malicious or compromised artifact source must not be able to exhaust the
+# disk (download size, extracted size, zip bombs) or keep plaintext build
+# outputs forever (local retention).
+MAX_ARTIFACT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # per artifact zip
+MAX_EXTRACTED_BYTES_PER_FILE = 2 * 1024 * 1024 * 1024  # single output
+MAX_TOTAL_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024  # all outputs combined
+MAX_COMPRESSION_RATIO = 100  # zip-bomb guard
+MIN_FREE_DISK_BYTES = 256 * 1024 * 1024  # refuse downloads below this
+DISK_WARN_FREE_BYTES = 512 * 1024 * 1024  # warn below this
+ARTIFACT_RETENTION_SECONDS = 30 * 24 * 3600  # local retention window
+ARTIFACT_KEEP_LATEST = 5  # never prune the newest build directories
 
 
 def _headers():
@@ -162,9 +180,107 @@ def _delete_run_artifacts(artifacts):
             _delete_artifact(artifact_id)
 
 
+def _check_disk_space(root):
+    """Issue #30 finding 28: refuse downloads that would exhaust the disk and
+    warn when free space is running low."""
+    usage = shutil.disk_usage(root)
+    if usage.free < MIN_FREE_DISK_BYTES:
+        raise ValueError(
+            f"insufficient disk space for artifacts: {usage.free} bytes free, "
+            f"minimum {MIN_FREE_DISK_BYTES} bytes required"
+        )
+    if usage.free < DISK_WARN_FREE_BYTES:
+        logger.warning(
+            "artifact disk space low: %d bytes free (warning threshold %d)",
+            usage.free,
+            DISK_WARN_FREE_BYTES,
+        )
+
+
+def _check_extraction_limits(members):
+    """Issue #30 finding 28: declared-size and compression-ratio bounds that
+    reject oversized outputs and zip bombs before any bytes are written."""
+    total = 0
+    for member in members:
+        name = Path(member.filename).name
+        if member.file_size > MAX_EXTRACTED_BYTES_PER_FILE:
+            raise ValueError(
+                f"GitHub artifact output {name} exceeds the per-file capacity limit"
+            )
+        total += member.file_size
+        if total > MAX_TOTAL_EXTRACTED_BYTES:
+            raise ValueError(
+                "GitHub artifact extraction exceeds the total capacity limit"
+            )
+        if (
+            member.compress_size > 0
+            and member.file_size / member.compress_size > MAX_COMPRESSION_RATIO
+        ):
+            raise ValueError(
+                f"GitHub artifact output {name} has an implausible compression ratio"
+            )
+
+
+def _verify_archive_digest(archive_path, artifact):
+    """Issue #30 finding 28: verify the downloaded archive against the
+    artifact's SHA-256 digest when GitHub provides one. A missing digest
+    (older API responses) skips verification; a malformed or mismatching
+    digest fails the build."""
+    digest = artifact.get("digest") if isinstance(artifact, dict) else None
+    if not digest:
+        return
+    digest = str(digest).strip()
+    if digest.lower().startswith("sha256:"):
+        digest = digest.split(":", 1)[1]
+    digest = digest.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("GitHub returned an invalid artifact digest")
+    sha256 = hashlib.sha256()
+    with archive_path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            sha256.update(chunk)
+    if not secrets.compare_digest(sha256.hexdigest(), digest):
+        raise ValueError("GitHub artifact failed SHA-256 integrity verification")
+
+
+def prune_old_artifacts(root=None, max_age_seconds=ARTIFACT_RETENTION_SECONDS,
+                        keep_latest=ARTIFACT_KEEP_LATEST):
+    """Issue #30 finding 28: local retention policy. Build directories older
+    than max_age_seconds are deleted, always keeping the newest keep_latest
+    directories. Dotted staging names (in-progress downloads) and symlinks
+    are never touched. Returns the list of deleted directory names."""
+    artifact_root = Path(root or settings.ARTIFACT_ROOT)
+    if not artifact_root.is_dir():
+        return []
+    now = time.time()
+    candidates = []
+    for entry in artifact_root.iterdir():
+        if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+            continue
+        try:
+            candidates.append((entry.stat().st_mtime, entry))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    deleted = []
+    for index, (mtime, entry) in enumerate(candidates):
+        if index < keep_latest:
+            continue
+        if now - mtime <= max_age_seconds:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        deleted.append(entry.name)
+    if deleted:
+        logger.info("pruned %d old artifact directories", len(deleted))
+    return deleted
+
+
 def _download_artifacts(artifacts, github_run):
     artifact_root = Path(settings.ARTIFACT_ROOT)
     artifact_root.mkdir(parents=True, exist_ok=True)
+    # Issue #30 finding 28: refuse the download when the disk is already too
+    # full (and warn when it is running low).
+    _check_disk_space(artifact_root)
     destination = artifact_root / str(github_run.uuid)
     token = secrets.token_hex(8)
     staging = artifact_root / f".{github_run.uuid}.{token}.download"
@@ -184,28 +300,69 @@ def _download_artifacts(artifacts, github_run):
                 timeout=(30, 900),
             )
             response.raise_for_status()
+            # Issue #30 finding 28: reject oversized downloads before any
+            # bytes are written (Content-Length is advisory; the streamed
+            # counter below is authoritative).
+            headers = getattr(response, "headers", None)
+            declared = headers.get("Content-Length") if headers is not None else None
+            if (
+                isinstance(declared, str)
+                and declared.isdigit()
+                and int(declared) > MAX_ARTIFACT_DOWNLOAD_BYTES
+            ):
+                raise ValueError(
+                    "GitHub artifact download exceeds the capacity limit"
+                )
+            downloaded = 0
             try:
                 with archive_path.open("wb") as target:
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
                         if chunk:
+                            downloaded += len(chunk)
+                            if downloaded > MAX_ARTIFACT_DOWNLOAD_BYTES:
+                                raise ValueError(
+                                    "GitHub artifact download exceeds the capacity limit"
+                                )
                             target.write(chunk)
 
+                # Issue #30 finding 28: integrity check against GitHub's
+                # digest before extracting anything.
+                _verify_archive_digest(archive_path, artifact)
+
                 with zipfile.ZipFile(archive_path) as archive:
-                    for member in archive.infolist():
+                    outputs = [
+                        member
+                        for member in archive.infolist()
+                        if not member.is_dir()
+                        and _valid_output_for_run(
+                            Path(member.filename).name, github_run
+                        )
+                    ]
+                    # Issue #30 finding 28: bound extraction before writing —
+                    # declared sizes, per-file/total capacity, zip-bomb ratio.
+                    _check_extraction_limits(outputs)
+                    total_written = 0
+                    for member in outputs:
                         name = Path(member.filename).name
-                        if member.is_dir() or not _valid_output_for_run(
-                            name, github_run
-                        ):
-                            continue
                         if name in saved:
                             raise ValueError(
                                 f"GitHub artifact contains duplicate output {name}"
                             )
                         output = staging / name
+                        written = 0
                         with archive.open(member) as source, output.open(
                             "wb"
                         ) as target:
                             while chunk := source.read(1024 * 1024):
+                                written += len(chunk)
+                                total_written += len(chunk)
+                                if (
+                                    written > MAX_EXTRACTED_BYTES_PER_FILE
+                                    or total_written > MAX_TOTAL_EXTRACTED_BYTES
+                                ):
+                                    raise ValueError(
+                                        "GitHub artifact extraction exceeds the capacity limit"
+                                    )
                                 target.write(chunk)
                         saved.add(name)
             except (zipfile.BadZipFile, EOFError) as exc:

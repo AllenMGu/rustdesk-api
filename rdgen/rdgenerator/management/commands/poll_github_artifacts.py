@@ -5,7 +5,11 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from rdgenerator.github_artifacts import TERMINAL_FAILURES, sync_github_run
+from rdgenerator.github_artifacts import (
+    TERMINAL_FAILURES,
+    prune_old_artifacts,
+    sync_github_run,
+)
 from rdgenerator.models import GithubRun
 
 
@@ -75,6 +79,13 @@ class Command(BaseCommand):
                     self.stderr.write(
                         f"rdgen poll failed for {github_run.uuid}: {exc}"
                     )
+            # Issue #30 finding 28: local retention policy — prune old
+            # artifact directories after every polling cycle so build outputs
+            # are not kept indefinitely.
+            try:
+                prune_old_artifacts()
+            except OSError as exc:
+                self.stderr.write(f"artifact pruning failed: {exc}")
             if options["once"]:
                 return
             time.sleep(interval)
