@@ -14,15 +14,15 @@ import (
 
 func testLDAPConfig() config.Ldap {
 	return config.Ldap{
-		Enable:              true,
-		Url:                 "ldap://ldap.example.com:389",
-		BaseDn:              "DC=example,DC=com",
-		BindDn:              "CN=svc,OU=Service,DC=example,DC=com",
-		BindPassword:        "yaml-secret",
-		ConnectTimeout:      5 * time.Second,
-		OperationTimeout:    10 * time.Second,
-		NestedGroups:        true,
-		EmergencyLocalAdmin: true,
+		Enable:                   true,
+		Url:                      "ldap://ldap.example.com:389",
+		BaseDn:                   "DC=example,DC=com",
+		BindDn:                   "CN=svc,OU=Service,DC=example,DC=com",
+		BindPassword:             "yaml-secret",
+		ConnectTimeout:           5 * time.Second,
+		OperationTimeout:         10 * time.Second,
+		NestedGroups:             true,
+		EmergencyLocalAdmin:      true,
 		EmergencyLocalAdminUsers: []string{"breakglass"},
 		User: config.LdapUser{
 			Filter:     "(objectClass=user)",

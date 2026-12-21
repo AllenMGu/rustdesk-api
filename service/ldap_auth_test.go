@@ -318,18 +318,18 @@ func TestEmergencyLocalAdminRequiresExplicitAllowlistAndAuditsAttempts(t *testin
 	}
 	admin := true
 	localAdmin := &model.User{
-		Username: "breakglass",
-		Password: password,
+		Username:   "breakglass",
+		Password:   password,
 		AuthSource: model.AuthSourceLocal,
-		IsAdmin: &admin,
-		Status: model.COMMON_STATUS_ENABLE,
+		IsAdmin:    &admin,
+		Status:     model.COMMON_STATUS_ENABLE,
 	}
 	ordinaryAdmin := &model.User{
-		Username: "ordinary-admin",
-		Password: password,
+		Username:   "ordinary-admin",
+		Password:   password,
 		AuthSource: model.AuthSourceLocal,
-		IsAdmin: &admin,
-		Status: model.COMMON_STATUS_ENABLE,
+		IsAdmin:    &admin,
+		Status:     model.COMMON_STATUS_ENABLE,
 	}
 	for _, user := range []*model.User{localAdmin, ordinaryAdmin} {
 		if err := DB.Create(user).Error; err != nil {
