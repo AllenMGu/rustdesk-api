@@ -864,11 +864,23 @@ type LdapTestStep struct {
 }
 
 type LdapTestResult struct {
-	Success   bool           `json:"success"`
-	Steps     []LdapTestStep `json:"steps"`
-	User      *LdapUser      `json:"user,omitempty"`
-	IsAdmin   bool           `json:"is_admin"`
-	IsAllowed bool           `json:"is_allowed"`
+	Success bool           `json:"success"`
+	Steps   []LdapTestStep `json:"steps"`
+	User    *LdapUser      `json:"user,omitempty"`
+	IsAdmin bool           `json:"is_admin"`
+
+	// IsAllowed reports whether the account passes the group authorization
+	// rules used by real logins.
+	IsAllowed bool `json:"is_allowed"`
+
+	// AccountEnabled explicitly reports whether the directory account passed
+	// the enable check that real logins enforce (Issue #30 finding 20).
+	AccountEnabled bool `json:"account_enabled"`
+
+	// PasswordTested explicitly reports whether the supplied test password
+	// was verified against the directory (Issue #30 finding 20). Every real
+	// login verifies credentials even when a configuration test omits them.
+	PasswordTested bool `json:"password_tested"`
 }
 
 func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
@@ -915,6 +927,27 @@ func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 	user := ls.userResultToLdapUser(&cfg, searchResult.Entries[0])
 	result.User = user
 	result.Steps = append(result.Steps, LdapTestStep{Name: "user_search", Success: true, Message: "user found"})
+
+	// Issue #30 finding 20: mirror the real login rules so a passing test
+	// implies a passing login. Authenticate rejects reserved emergency
+	// usernames and disabled directory accounts before group authorization.
+	if ls.IsEmergencyLocalAdminUsername(user.Username) {
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "reserved_account",
+			Message: ErrLdapEmergencyAccountReserved.Error() + ": reserved emergency-local-admin usernames cannot authenticate through LDAP",
+		})
+		return result
+	}
+	result.AccountEnabled = user.Enabled
+	if !result.AccountEnabled {
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "account_status",
+			Message: ErrLdapUserDisabled.Error() + ": the directory account is disabled; logins will be rejected",
+		})
+		return result
+	}
+	result.Steps = append(result.Steps, LdapTestStep{Name: "account_status", Success: true, Message: "account is enabled"})
+
 	result.IsAdmin, err = ls.isUserAdmin(&cfg, user)
 	if err != nil {
 		result.Steps = append(result.Steps, LdapTestStep{Name: "group_access", Message: err.Error()})
@@ -938,7 +971,16 @@ func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 			result.Steps = append(result.Steps, LdapTestStep{Name: "user_bind", Message: err.Error()})
 			return result
 		}
+		result.PasswordTested = true
 		result.Steps = append(result.Steps, LdapTestStep{Name: "user_bind", Success: true, Message: "user credentials are valid"})
+	} else {
+		// Issue #30 finding 20: state explicitly that the password was not
+		// verified — real logins always verify credentials.
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "user_bind",
+			Success: true,
+			Message: "password not provided; every login verifies the user's credentials",
+		})
 	}
 	result.Success = true
 	return result
