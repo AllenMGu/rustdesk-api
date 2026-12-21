@@ -136,3 +136,95 @@ func TestEmergencyFallbackDeniedInRecoveryState(t *testing.T) {
 		t.Fatalf("ordinary account authenticated during settings recovery: %+v", got)
 	}
 }
+
+// TestPasswordLoginDeniedInRecoveryWhenBaseLdapDisabled 回归 Issue #30 复审 P1-2：
+// 基础配置关闭 LDAP（仅管理页保存配置启用）时，保存配置损坏进入安全恢复状态，
+// 密码登录入口必须在 Enabled() 判断前 fail closed——不得静默降级到本地密码认证。
+// 拒绝写入独立审计（reason=ldap_settings_recovery）。
+func TestPasswordLoginDeniedInRecoveryWhenBaseLdapDisabled(t *testing.T) {
+	setupLoginTestEnv(t, "file:ldap_recovery_base_disabled?mode=memory&cache=shared")
+	cfg := testLDAPConfig()
+	cfg.Enable = false // 基础配置（config.yaml）关闭 LDAP
+	path := filepath.Join(t.TempDir(), "ldap-settings.json")
+	t.Setenv(settingsPathEnvironment, path)
+	t.Setenv(settingsKeyEnvironment, "recovery-base-disabled-key-001")
+	if err := os.WriteFile(path, []byte("{corrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	AllService.LdapService = NewLdapService(cfg, nil)
+	if !AllService.LdapService.SettingsRecoveryActive() {
+		t.Fatal("test setup did not enter the recovery state")
+	}
+	if AllService.LdapService.Enabled() {
+		t.Fatal("base config Enable=false must report LDAP disabled")
+	}
+	// 凭据完全正确的本地管理员：恢复状态下也不得经本地密码认证降级登录。
+	password, err := utils.EncryptPassword("correct-local-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	if err := DB.Create(&model.User{
+		Username:   "localadmin",
+		Password:   password,
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin:    &admin,
+		Status:     model.COMMON_STATUS_ENABLE,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	if got := us.InfoByUsernamePassword("localadmin", "correct-local-password"); got.Id != 0 {
+		t.Fatalf("password login downgraded to local auth during recovery: %+v", got)
+	}
+	var audit model.EmergencyAuthAudit
+	if err := DB.Where("reason = ?", "ldap_settings_recovery").First(&audit).Error; err != nil {
+		t.Fatalf("recovery denial was not audited: %v", err)
+	}
+	if audit.Outcome != emergencyAuthOutcomeDenied || audit.Username != "localadmin" {
+		t.Fatalf("unexpected recovery audit record: %+v", audit)
+	}
+}
+
+// TestPasswordLoginDeniedInRecoveryWhenBaseLdapDisabledWrongKey 回归复审 P1-2：
+// 设置密钥错误同样进入安全恢复状态，基础配置关闭 LDAP 时密码登录入口一致 fail closed。
+func TestPasswordLoginDeniedInRecoveryWhenBaseLdapDisabledWrongKey(t *testing.T) {
+	setupLoginTestEnv(t, "file:ldap_recovery_base_wrongkey?mode=memory&cache=shared")
+	cfg := testLDAPConfig()
+	cfg.Enable = false
+	path := filepath.Join(t.TempDir(), "ldap-settings.json")
+	t.Setenv(settingsPathEnvironment, path)
+	t.Setenv(settingsKeyEnvironment, "recovery-key-original-00000000001")
+	mgr := newLDAPConfigManager(cfg, nil)
+	if _, err := mgr.save(LdapSaveRequest{Config: editableLDAPConfig(cfg), BindPassword: "saved-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	// 重新加载时密钥不匹配 → 解密失败 → 恢复状态。
+	t.Setenv(settingsKeyEnvironment, "recovery-key-wrong-------0000000001")
+	AllService.LdapService = NewLdapService(cfg, nil)
+	if !AllService.LdapService.SettingsRecoveryActive() {
+		t.Fatal("wrong settings key did not enter the recovery state")
+	}
+	password, err := utils.EncryptPassword("correct-local-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := true
+	if err := DB.Create(&model.User{
+		Username:   "localadmin2",
+		Password:   password,
+		AuthSource: model.AuthSourceLocal,
+		IsAdmin:    &admin,
+		Status:     model.COMMON_STATUS_ENABLE,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	if got := us.InfoByUsernamePassword("localadmin2", "correct-local-password"); got.Id != 0 {
+		t.Fatalf("password login downgraded to local auth during recovery (wrong key): %+v", got)
+	}
+	var audit model.EmergencyAuthAudit
+	if err := DB.Where("reason = ? AND username = ?", "ldap_settings_recovery", "localadmin2").First(&audit).Error; err != nil {
+		t.Fatalf("recovery denial (wrong key) was not audited: %v", err)
+	}
+}

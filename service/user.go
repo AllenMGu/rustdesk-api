@@ -53,15 +53,32 @@ func (us *UserService) InfoByUsernamePassword(username, password string, metadat
 	if len(metadata) > 0 {
 		auditMeta = metadata[0]
 	}
-	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.Enabled() {
-		u, err := AllService.LdapService.Authenticate(username, password)
-		if err == nil {
-			return u
+	if AllService != nil && AllService.LdapService != nil {
+		// Issue #30 re-review P1-2: the safe recovery state (saved LDAP settings
+		// exist but are unreadable/undecryptable) must be handled fail closed
+		// BEFORE the Enabled() check. When LDAP is enabled only through saved
+		// (admin-page) settings while config.yaml keeps ldap.enable=false,
+		// Enabled() falls back to the baseline and the login would silently
+		// downgrade to local password authentication. Deny and audit instead.
+		if AllService.LdapService.SettingsRecoveryActive() {
+			if Logger != nil {
+				Logger.Warn("LDAP settings are in safe recovery state; denying password login until the settings file is repaired or removed and the service is restarted")
+			}
+			if err := us.recordEmergencyAuthAudit(nil, username, auditMeta, emergencyAuthOutcomeDenied, "ldap_settings_recovery"); err != nil && Logger != nil {
+				Logger.WithError(err).Error("failed to persist settings-recovery denial audit")
+			}
+			return &model.User{}
 		}
-		if Logger != nil {
-			Logger.WithError(err).Warn("LDAP password authentication failed")
+		if AllService.LdapService.Enabled() {
+			u, err := AllService.LdapService.Authenticate(username, password)
+			if err == nil {
+				return u
+			}
+			if Logger != nil {
+				Logger.WithError(err).Warn("LDAP password authentication failed")
+			}
+			return us.emergencyLocalLogin(username, password, err, auditMeta)
 		}
-		return us.emergencyLocalLogin(username, password, err, auditMeta)
 	}
 	return us.authenticateLocalPassword(username, password)
 }
