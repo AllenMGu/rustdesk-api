@@ -168,6 +168,10 @@ jobs:
             docker logs full-s6-websocket
           fi
           docker rm --force full-s6-websocket >/dev/null
+          # Issue #30 re-review P1-5: propagate the probe's exit code AFTER
+          # cleanup. Without this the step ended on `docker rm` (always 0), so
+          # a failing WebSocket probe was reported as a passing step.
+          exit "$status"
 
       - name: Probe the real HTTP API
         # Issue #30 finding 35: cover the actual API served by the binary
@@ -194,4 +198,9 @@ jobs:
           fi
           echo "GET /api/version answered:"
           cat /tmp/api-version.json
-          exit "$status"
+          # Issue #30 re-review P1-5: judge this step's result independently.
+          # `status` is not defined here (it belonged to the WebSocket step);
+          # under `set -u` the old `exit "$status"` aborted with an unbound
+          # variable error even on success. The `ok` guard above already fails
+          # the step when the API never answered, so success exits 0.
+          exit 0
