@@ -205,8 +205,14 @@ leave `SKIP_GHCR=false`. The resulting image is
 - Do not place GitHub tokens, passwords, private keys, or permanent RustDesk
   passwords in the Dockerfile, compose file, or Git repository.
 - When `MUST_LOGIN=Y`, set a strong `RUSTDESK_API_JWT_KEY`. The same value
-  must be visible to the API token issuer and the hbbs verifier. The S6
-  preflight check stops the container before `hbbs` starts if the key is empty.
+  must be visible to the API token issuer and the hbbs verifier — both read
+  the same `RUSTDESK_API_JWT_KEY` environment variable, so export it (do not
+  set `jwt.key` only in the config file; hbbs reads the environment only).
+  The S6 preflight check (Issue #30 finding 31) stops the container before
+  `hbbs` starts when the key is empty with `MUST_LOGIN=Y`, and validates any
+  non-empty key: at least 32 characters, not a repeated character, and not a
+  known placeholder value. A key present only in the config file (without the
+  environment variable) produces a consistency warning.
 - Generator creation, artifact listing, downloads, and local deletion require
   an authenticated RustDesk API Web administrator.
 - Keep `RDGEN_BIND_HOST=127.0.0.1`; port `8000` is an internal service and

@@ -1,7 +1,56 @@
 #!/command/with-contenv sh
 set -eu
 
-if [ "${MUST_LOGIN:-N}" = "Y" ] && [ -z "${RUSTDESK_API_JWT_KEY:-}" ]; then
-  echo "ERROR: RUSTDESK_API_JWT_KEY is required when MUST_LOGIN=Y." >&2
+# Issue #30 finding 31: JWT key strength and API/hbbs consistency preflight.
+# The same RUSTDESK_API_JWT_KEY environment variable is read by the API token
+# issuer and the hbbs verifier, so a valid, strong key shared through the
+# environment is what keeps both sides consistent.
+
+JWT_KEY="${RUSTDESK_API_JWT_KEY:-}"
+
+if [ -z "$JWT_KEY" ]; then
+  if [ "${MUST_LOGIN:-N}" = "Y" ]; then
+    echo "ERROR: RUSTDESK_API_JWT_KEY is required when MUST_LOGIN=Y." >&2
+    exit 1
+  fi
+  # Consistency guard: hbbs reads the key from the environment only. A key
+  # set solely in the config file would sign API tokens that hbbs cannot
+  # verify — warn instead of failing (MUST_LOGIN=N does not need JWT).
+  for cfg in /app/conf/config.yaml conf/config.yaml; do
+    if [ -f "$cfg" ] && grep -A3 '^jwt:' "$cfg" 2>/dev/null | grep -Eq '^[[:space:]]*key:[[:space:]]*("[^"]+"|'"'"'[^'"'"']+'"'"'|[^"[:space:]])'; then
+      echo "WARNING: jwt.key is set in $cfg but RUSTDESK_API_JWT_KEY is not exported; hbbs only reads the environment — export the same key." >&2
+      break
+    fi
+  done
+  exit 0
+fi
+
+# Minimum strength: at least 32 characters (256 bits as raw ASCII; the
+# documented 'openssl rand -hex 32' yields 64 hex characters).
+if [ "${#JWT_KEY}" -lt 32 ]; then
+  echo "ERROR: RUSTDESK_API_JWT_KEY must be at least 32 characters; generate one with: openssl rand -hex 32" >&2
   exit 1
 fi
+
+# Reject repeated-character keys (near-zero entropy).
+UNIQ_CHARS=$(printf '%s' "$JWT_KEY" | fold -w1 | sort -u | wc -l | tr -d ' \t')
+if [ "$UNIQ_CHARS" -le 1 ]; then
+  echo "ERROR: RUSTDESK_API_JWT_KEY must not be a repeated character." >&2
+  exit 1
+fi
+
+# Reject well-known placeholder values (case-insensitive).
+LOWER_KEY=$(printf '%s' "$JWT_KEY" | tr '[:upper:]' '[:lower:]')
+for placeholder in \
+  changeme changeit secret password jwt rustdesk rustdeskjwt \
+  test testing example dummy placeholder default none null todo \
+  your-jwt-key your-secret-key your_jwt_key your_secret_key \
+  my-jwt-key mysecretkey supersecret super-secret \
+  12345678901234567890123456789012 \
+  abcdefghABCDEFGH12345678 \
+; do
+  if [ "$LOWER_KEY" = "$placeholder" ]; then
+    echo "ERROR: RUSTDESK_API_JWT_KEY must not be a placeholder value; generate one with: openssl rand -hex 32" >&2
+    exit 1
+  fi
+done
