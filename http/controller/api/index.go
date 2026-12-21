@@ -132,3 +132,38 @@ func (i *Index) Version(c *gin.Context) {
 		v,
 	)
 }
+
+// Health 业务健康检查端点（Issue #30 finding 32）。
+// 供容器健康检查使用：验证真实 API 可用性、数据库迁移版本与 LDAP 配置
+// 加载状态，而不仅是进程存在。匿名、只读，仅返回最小必要状态字段；
+// 数据库不可用或迁移未完成时返回 503，健康检查脚本据此判定容器不健康。
+// @Tags INDEX
+// @Summary 业务健康检查
+// @Description 返回数据库迁移版本与 LDAP 配置状态；数据库不可用时返回 503
+// @Accept  json
+// @Produce  json
+// @Success 200 {object} map[string]interface{}
+// @Failure 503 {object} map[string]interface{}
+// @Router /api/health [get]
+func (i *Index) Health(c *gin.Context) {
+	var latest model.Version
+	if err := service.DB.Order("version DESC").First(&latest).Error; err != nil {
+		// 数据库不可达或迁移历史为空（迁移未完成）——容器不处于可服务状态。
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"status":  "error",
+			"message": "database unavailable or migrations incomplete",
+		})
+		return
+	}
+	ldapEnabled, ldapRecovery := false, false
+	if service.AllService != nil && service.AllService.LdapService != nil {
+		ldapEnabled = service.AllService.LdapService.Enabled()
+		ldapRecovery = service.AllService.LdapService.SettingsRecoveryActive()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status":               "ok",
+		"db_migration_version": latest.Version,
+		"ldap_enabled":         ldapEnabled,
+		"ldap_recovery":        ldapRecovery,
+	})
+}

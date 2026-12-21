@@ -117,6 +117,12 @@ RUN addgroup -S rdgen \
       '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/api || exit 1' \
       '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen || exit 1' \
       '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen-poller || exit 1' \
+      '# Issue #30 finding 32: business health — the API must answer its health' \
+      '# endpoint (database migration version + LDAP config state), not merely' \
+      '# run as a process. Port 21114 matches the shipped default api-addr;' \
+      '# deployments overriding api-addr must adjust this healthcheck.' \
+      'body=$(wget -q -O - http://127.0.0.1:21114/api/health 2>/dev/null) || exit 1' \
+      'if echo "$body" | grep -q "\"ldap_recovery\":true"; then exit 1; fi' \
       >> /usr/bin/healthcheck.sh \
     && ln -s /run /var/run
 

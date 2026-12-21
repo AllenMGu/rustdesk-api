@@ -223,3 +223,19 @@ leave `SKIP_GHCR=false`. The resulting image is
   that field or `RUSTDESK_PUBLIC_KEY_FILE`.
 - A preset permanent password is embedded in the generated client. Rotate any
   password that has previously been pasted into chat or logs.
+
+## Health checks
+
+The container `HEALTHCHECK` verifies business health, not just process
+existence (Issue #30 finding 32):
+
+- the S6 services (`api`, `rdgen`, `rdgen-poller`) must be up;
+- the API must answer `GET /api/health` — an anonymous, read-only endpoint
+  that reports the database migration version (`db_migration_version`) and
+  the LDAP configuration state (`ldap_enabled`, `ldap_recovery`). It returns
+  **503** when the database is unreachable or migrations are incomplete;
+- a container whose LDAP settings are in the recovery state (unreadable /
+  undecryptable) is reported unhealthy via `ldap_recovery:true`.
+
+The healthcheck targets port `21114`, the shipped default `api-addr`;
+deployments that override `api-addr` must adjust the healthcheck accordingly.

@@ -34,6 +34,9 @@ func ApiInit(g *gin.Engine) {
 		i := &api.Index{}
 		frg.GET("/", i.Index)
 		frg.GET("/version", i.Version)
+		// 业务健康检查（Issue #30 finding 32）：匿名、只读、最小字段——
+		// 容器健康检查验证真实 API/数据库迁移/LDAP 配置状态。
+		frg.GET("/health", i.Health)
 
 		// 心跳同样属于匿名写入端点：限制请求体大小 + 控制器内做 (id, uuid) 身份校验
 		frg.POST("/heartbeat", middleware.BodyLimit(maxAnonBodyBytes), i.Heartbeat)
