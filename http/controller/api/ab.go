@@ -149,6 +149,11 @@ func (a *Ab) TagAdd(c *gin.Context) {
 		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
 		return
 	}
+	// Issue #30 finding 21: strict DTO — the primary key is server-assigned
+	// and the collection association is never taken from the client (a nested
+	// "collection" object would let GORM upsert arbitrary collection rows).
+	t.IdModel = model.IdModel{}
+	t.Collection = nil
 
 	u := service.AllService.UserService.CurUser(c)
 	guid := c.Param("guid")
@@ -598,6 +603,9 @@ func (a *Ab) PeerAdd(c *gin.Context) {
 	f.UserId = uid
 	ab := f.ToAddressBook()
 	ab.CollectionId = cid
+	// Issue #30 finding 21: the primary key is server-assigned; ignore any
+	// client-supplied row_id on this write path.
+	ab.RowId = 0
 	if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
 		peer := service.AllService.PeerService.FindById(ab.Id)
 		if peer.RowId != 0 {
@@ -702,7 +710,14 @@ func (a *Ab) PeerUpdate(c *gin.Context) {
 		response.Error(c, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	fidstr := fid.(string)
+	// Issue #30 finding 21: safe type assertion — a non-string id (number,
+	// null, object) is a parameter error, not a panic (the bare assertion
+	// turned malformed input into a Gin-Recovery 500 / log-DoS vector).
+	fidstr, isStr := fid.(string)
+	if !isStr || fidstr == "" {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 
 	ab := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(uid, fidstr, cid)
 	if ab == nil || ab.RowId == 0 {
@@ -715,6 +730,24 @@ func (a *Ab) PeerUpdate(c *gin.Context) {
 	for k := range f {
 		if !utils.InArray(k, allowUp) {
 			delete(f, k)
+		}
+	}
+	// Issue #30 finding 21: strict DTO semantics for the remaining fields —
+	// password/hash/alias must be strings and tags must be a JSON array;
+	// anything else is a parameter error instead of reaching the database as
+	// an untyped value.
+	for _, key := range []string{"password", "hash", "alias"} {
+		if v, exists := f[key]; exists {
+			if _, isStr := v.(string); !isStr {
+				response.Error(c, response.TranslateMsg(c, "ParamsError"))
+				return
+			}
+		}
+	}
+	if v, exists := f["tags"]; exists {
+		if _, isArr := v.([]interface{}); !isArr {
+			response.Error(c, response.TranslateMsg(c, "ParamsError"))
+			return
 		}
 	}
 	//fmt.Println(f)

@@ -75,6 +75,10 @@ func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId 
 			// The legacy sync owns the default collection only; a client
 			// cannot move rows across collections through this endpoint.
 			ab.CollectionId = 0
+			// Issue #30 finding 21: never take the collection association
+			// from client JSON — a nested "collection" object would let GORM
+			// upsert arbitrary collection rows during Create.
+			ab.Collection = nil
 			// RowId is server-assigned; ignore any client-supplied primary
 			// key to avoid collisions or row takeover.
 			ab.RowId = 0
