@@ -32,34 +32,51 @@ func (s *TagService) ListByUserIdAndCollectionId(userId, cid uint) (res *model.T
 	})
 	return
 }
-func (s *TagService) UpdateTags(userId uint, tags map[string]uint) {
-	tx := DB.Begin()
-	//先查询所有tag
-	var allTags []*model.Tag
-	tx.Where("user_id = ?", userId).Find(&allTags)
-	for _, t := range allTags {
-		if _, ok := tags[t.Name]; !ok {
-			//删除
-			tx.Delete(t)
-		} else {
-			if tags[t.Name] != t.Color {
-				//更新
-				t.Color = tags[t.Name]
-				tx.Save(t)
-			}
-			//移除
-			delete(tags, t.Name)
+
+// UpdateTags synchronizes the tags of the legacy (default) address book.
+// Issue #30 finding 12: collection-scoped — tags belonging to custom
+// collections are never read, modified, or deleted through this path, and
+// the whole sync runs in one transaction with error propagation.
+func (s *TagService) UpdateTags(userId uint, tags map[string]uint) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		//先查询所有tag（仅限该用户的默认集合）
+		var allTags []*model.Tag
+		if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&allTags).Error; err != nil {
+			return err
 		}
-	}
-	//新增
-	for tag, color := range tags {
-		t := &model.Tag{}
-		t.Name = tag
-		t.Color = color
-		t.UserId = userId
-		tx.Create(t)
-	}
-	tx.Commit()
+		for _, t := range allTags {
+			if _, ok := tags[t.Name]; !ok {
+				//删除（限定到目标用户的默认集合行）
+				if err := tx.Where("id = ? AND user_id = ? AND collection_id = ?", t.Id, userId, 0).
+					Delete(&model.Tag{}).Error; err != nil {
+					return err
+				}
+			} else {
+				if tags[t.Name] != t.Color {
+					//更新
+					if err := tx.Model(&model.Tag{}).
+						Where("id = ? AND user_id = ? AND collection_id = ?", t.Id, userId, 0).
+						Update("color", tags[t.Name]).Error; err != nil {
+						return err
+					}
+				}
+				//移除
+				delete(tags, t.Name)
+			}
+		}
+		//新增（默认集合）
+		for tag, color := range tags {
+			t := &model.Tag{}
+			t.Name = tag
+			t.Color = color
+			t.UserId = userId
+			t.CollectionId = 0
+			if err := tx.Create(t).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // InfoById 根据用户id取用户信息
