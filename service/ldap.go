@@ -452,13 +452,18 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 }
 
 // mapToLocalUserWithRole persists LDAP-managed authorization before returning
-// a local account. Profile synchronization follows User.Sync. When an LDAP
-// admin group is configured, its role is always synchronized even when profile
-// synchronization is disabled, and the role-origin marker records that the
-// directory granted it. Without an admin group, local admin roles remain
-// locally managed for backward compatibility; accounts whose role was granted
-// by a previously configured admin group keep the marker, and session checks
-// fail closed for them until the group is reconfigured or they are demoted.
+// a local account. The two synchronization concerns are strictly decoupled
+// (Issue #30 finding 25): profile sync (email/nickname) follows User.Sync
+// only, while role (admin) sync follows the admin-group configuration alone —
+// when an admin group is configured, its role is always synchronized on every
+// login, even when profile synchronization is disabled, and the role-origin
+// marker records that the directory granted it. The profile switch can never
+// disable permission synchronization. Without an admin group the directory
+// grants no roles, so local roles stay locally managed regardless of the
+// profile switch — the profile switch must not silently demote locally
+// promoted administrators; accounts whose role was granted by a previously
+// configured admin group keep the marker, and session checks fail closed for
+// them until the group is reconfigured or they are demoted.
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
@@ -495,7 +500,12 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			updates["email"] = lu.Email
 			updates["nickname"] = lu.Name()
 		}
-		if managedRole || cfg.User.Sync {
+		// Issue #30 finding 25: role synchronization is driven solely by the
+		// admin-group configuration — never by the profile-sync switch. The
+		// old `managedRole || cfg.User.Sync` coupling let the profile switch
+		// hijack permission sync: with no admin group and Sync=true every
+		// login demoted locally promoted LDAP administrators to non-admin.
+		if managedRole {
 			if oldAdmin && !isAdmin {
 				// Issue #30 finding 11: block demoting the last enabled
 				// administrator; disabled admin rows do not count as effective

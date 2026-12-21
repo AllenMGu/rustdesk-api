@@ -101,6 +101,6 @@ ldap:
     email: "mail"
     first-name: "givenName"
     last-name: "sn"
-    sync: false         # If true, the user will be synchronized to the database when the user logs in. If false, the user will be synchronized to the database when the user be created.
-    admin-group: "cn=admin,dc=example,dc=com" # The group name of the admin group, if the user is in this group, the user will be an admin.
+    sync: false         # Profile sync only: when true, email/nickname are overwritten from the directory on every login. It does NOT control admin-role synchronization (see admin-group below). Default false = directory profiles never overwrite local data.
+    admin-group: "cn=admin,dc=example,dc=com" # Role sync: when set, directory membership decides the admin role on EVERY login (independent of the sync switch above). When empty, the directory grants no roles and local roles stay locally managed.
     allow-group: "cn=users,dc=example,dc=com" # The group name of the users group, if the user is in this group, the user will be an login. 
