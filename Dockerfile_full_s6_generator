@@ -2,7 +2,9 @@
 ARG RUSTDESK_SERVER_IMAGE=lejianwen/rustdesk-server-s6:v0.1.2@sha256:eabc3d1a845b0bbb717b819c36627a261931d7325fcf5dff0a8605645a3cce62
 FROM ${RUSTDESK_SERVER_IMAGE} AS server
 
-FROM --platform=$BUILDPLATFORM node:20-alpine AS web
+# Base images are pinned by multi-arch manifest digest (Issue #30 finding 33).
+# Update via the mechanism documented in docs/supply-chain.md.
+FROM --platform=$BUILDPLATFORM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS web
 
 ARG WEBCLIENT_REPOSITORY=https://github.com/lejianwen/rustdesk-api-web.git
 ARG WEBCLIENT_REF=master
@@ -40,7 +42,7 @@ RUN mkdir -p \
       --no-fund \
     && npm run build
 
-FROM python:3.13-alpine
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
 ARG BUILDARCH
 

@@ -29,7 +29,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -installsuffix cgo -o release/apimain cmd/apimain.go
 
 # Stage 2: Frontend Build Stage (builder2)
-FROM node:18-alpine AS builder-admin-frontend
+# Pinned by multi-arch manifest digest (Issue #30 finding 33).
+FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS builder-admin-frontend
 
 # Set working directory
 WORKDIR /frontend
@@ -63,7 +64,9 @@ RUN if [ "$COUNTRY" = "CN" ] ; then \
 
 
 # Stage 2: Final Image
-FROM alpine:latest
+# Pinned by multi-arch manifest digest of alpine:latest as of 2026-12-21
+# (Issue #30 finding 33).
+FROM alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # Set up working directory
 WORKDIR /app
