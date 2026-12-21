@@ -403,7 +403,13 @@ func TestMigrationAcrossDatabases(t *testing.T) {
 			}
 			audit, err := peers.OwnershipAudit(1, 10)
 			must(err)
-			if audit.Total != 1 || audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" {
+			// Issue #30 finding 17: the automatic initial claim is audited too,
+			// so the trail now holds the claim followed by the admin release
+			// (entries are ordered newest first).
+			if audit.Total != 2 ||
+				audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" ||
+				audit.Entries[1].Action != "claim" || audit.Entries[1].Result != "success" ||
+				audit.Entries[1].NewOwnerID != operator.Id || audit.Entries[1].PreviousOwnerID != 0 {
 				t.Fatalf("unexpected release audit: %+v", audit)
 			}
 

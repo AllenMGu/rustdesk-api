@@ -77,6 +77,22 @@ func (ps *PeerService) FinalizeInitialDeviceClaim(id, uuid string) error {
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
+		// Issue #30 finding 17: every owner assignment — including the
+		// automatic initial claim — is recorded in the ownership audit trail,
+		// in the same transaction as the assignment itself. A failed audit
+		// write rolls the claim back, so ownership is never changed without
+		// a trace.
+		if err := tx.Create(&model.PeerOwnershipAudit{
+			ActorID:         userID,
+			DeviceID:        strings.TrimSpace(id),
+			PreviousOwnerID: 0,
+			NewOwnerID:      userID,
+			Action:          "claim",
+			Result:          "success",
+			OccurredAt:      time.Now().Unix(),
+		}).Error; err != nil {
+			return err
+		}
 		return clearPendingDeviceClaims(tx, id, uuid)
 	})
 }
