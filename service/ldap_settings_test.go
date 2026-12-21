@@ -23,6 +23,7 @@ func testLDAPConfig() config.Ldap {
 		OperationTimeout:    10 * time.Second,
 		NestedGroups:        true,
 		EmergencyLocalAdmin: true,
+		EmergencyLocalAdminUsers: []string{"breakglass"},
 		User: config.LdapUser{
 			Filter:     "(objectClass=user)",
 			Username:   "sAMAccountName,userPrincipalName",
@@ -217,5 +218,61 @@ func TestLDAPValidateMultipleUsernameAttributes(t *testing.T) {
 	cfg.User.Username = "sAMAccountName)(uid=*"
 	if err := service.ValidateConfig(&cfg); err == nil {
 		t.Fatal("invalid username attribute was accepted")
+	}
+}
+
+func TestLDAPSettingsPreserveDeploymentEmergencyAdminAllowlist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ldap-settings.json")
+	t.Setenv(settingsPathEnvironment, path)
+	t.Setenv(settingsKeyEnvironment, "emergency-allowlist-settings-test-key")
+
+	base := testLDAPConfig()
+	manager := newLDAPConfigManager(base, nil)
+	editable := editableLDAPConfig(base)
+	editable.EmergencyLocalAdmin = false
+	if _, err := manager.save(LdapSaveRequest{Config: editable, BindPassword: "secret"}); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+	got := manager.config().EmergencyLocalAdminUsers
+	if len(got) != 1 || got[0] != "breakglass" {
+		t.Fatalf("deployment allowlist was not preserved: %#v", got)
+	}
+	if manager.config().EmergencyLocalAdmin {
+		t.Fatal("frontend setting was not applied")
+	}
+}
+
+func TestLDAPEmergencyAdminAllowlistValidation(t *testing.T) {
+	cfg := testLDAPConfig()
+	service := NewLdapService(cfg, nil)
+
+	cfg.EmergencyLocalAdminUsers = nil
+	if err := service.ValidateConfig(&cfg); err == nil {
+		t.Fatal("enabled emergency fallback without an explicit allowlist must be rejected")
+	}
+
+	cfg = testLDAPConfig()
+	cfg.EmergencyLocalAdminUsers = []string{"*"}
+	if err := service.ValidateConfig(&cfg); err == nil {
+		t.Fatal("wildcard emergency username must be rejected")
+	}
+
+	cfg = testLDAPConfig()
+	if err := service.ValidateConfig(&cfg); err != nil {
+		t.Fatalf("valid emergency allowlist rejected: %v", err)
+	}
+	if !service.IsEmergencyLocalAdminUsername("BREAKGLASS") {
+		t.Fatal("emergency username matching should be case-insensitive")
+	}
+	if !service.EmergencyLocalAdminAllowed("breakglass") {
+		t.Fatal("enabled and allowlisted emergency user should be permitted")
+	}
+	cfg.EmergencyLocalAdmin = false
+	service = NewLdapService(cfg, nil)
+	if service.EmergencyLocalAdminAllowed("breakglass") {
+		t.Fatal("emergency user should be denied when the master switch is disabled")
+	}
+	if !service.IsEmergencyLocalAdminUsername("breakglass") {
+		t.Fatal("reserved username should remain reserved when fallback is disabled")
 	}
 }

@@ -84,8 +84,10 @@ ldap:
   connect-timeout: 5s
   operation-timeout: 10s
   nested-groups: false
-  # When LDAP is unavailable, only a local administrator may use its local password.
-  emergency-local-admin: true
+  # Break-glass local login is disabled unless explicitly enabled and allowlisted.
+  emergency-local-admin: false
+  # Reserved local-only usernames. Keep these accounts absent from the LDAP directory.
+  emergency-local-admin-users: []
 
   user:
     base-dn: "ou=users,dc=example,dc=com"

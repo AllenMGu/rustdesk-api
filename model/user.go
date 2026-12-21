@@ -11,14 +11,21 @@ type User struct {
 	Username string `json:"username" gorm:"default:'';not null;uniqueIndex"`
 	Email    string `json:"email" gorm:"default:'';not null;index"`
 	// Email	string     	`json:"email" `
-	Password string     `json:"-" gorm:"default:'';not null;"`
-	AuthSource string   `json:"-" gorm:"size:16;default:'';not null;"` // empty = legacy, not classified
-	Nickname string     `json:"nickname" gorm:"default:'';not null;"`
-	Avatar   string     `json:"avatar" gorm:"default:'';not null;"`
-	GroupId  uint       `json:"group_id" gorm:"default:0;not null;index"`
-	IsAdmin  *bool      `json:"is_admin" gorm:"default:0;not null;"`
-	Status   StatusCode `json:"status" gorm:"default:1;not null;"`
-	Remark   string     `json:"remark" gorm:"default:'';not null;"`
+	Password         string `json:"-" gorm:"default:'';not null;"`
+	AuthSource       string `json:"-" gorm:"size:16;default:'';not null;"` // empty = legacy, not classified
+	IsEmergencyAdmin bool   `json:"-" gorm:"default:false;not null;index"`
+	// LdapAdminManaged records that the administrator role was granted by the
+	// configured LDAP admin group. When that group is removed from the
+	// configuration the directory can no longer verify the role, and session
+	// checks fail closed for marked accounts until an operator reconfigures
+	// the group or demotes the account.
+	LdapAdminManaged bool       `json:"-" gorm:"default:false;not null;index"`
+	Nickname         string     `json:"nickname" gorm:"default:'';not null;"`
+	Avatar           string     `json:"avatar" gorm:"default:'';not null;"`
+	GroupId          uint       `json:"group_id" gorm:"default:0;not null;index"`
+	IsAdmin          *bool      `json:"is_admin" gorm:"default:0;not null;"`
+	Status           StatusCode `json:"status" gorm:"default:1;not null;"`
+	Remark           string     `json:"remark" gorm:"default:'';not null;"`
 	TimeModel
 }
 

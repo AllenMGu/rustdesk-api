@@ -77,7 +77,16 @@ func (l *Login) Login(c *gin.Context) {
 	}
 	defer finish()
 
-	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password)
+	auditClient := f.DeviceInfo.Type
+	if c.GetHeader("referer") != "" {
+		auditClient = model.LoginLogClientWeb
+	}
+	f.DeviceInfo.Type = auditClient
+	u := service.AllService.UserService.InfoByUsernamePassword(f.Username, f.Password, service.EmergencyAuthMetadata{
+		ClientIP: clientIp,
+		Client:   auditClient,
+		Platform: f.DeviceInfo.Os,
+	})
 
 	if u.Id == 0 {
 		loginLimiter.RecordAuthenticationFailure(clientIp, f.Username)
@@ -95,12 +104,6 @@ func (l *Login) Login(c *gin.Context) {
 
 	//登录成功，清除该 IP 与该账号组合的失败记录
 	loginLimiter.ClearAuthenticationFailures(clientIp, f.Username)
-
-	//根据refer判断是webclient还是app
-	ref := c.GetHeader("referer")
-	if ref != "" {
-		f.DeviceInfo.Type = model.LoginLogClientWeb
-	}
 
 	ut, err := service.AllService.UserService.Login(u, &model.LoginLog{
 		UserId:   u.Id,

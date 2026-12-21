@@ -49,7 +49,7 @@ flowchart TD
 - 用户、设备、地址簿、群组和 OAuth 管理。
 - 登录日志、连接日志和文件传输日志。
 - LDAP 登录，支持 Active Directory、OpenLDAP、嵌套组、双登录属性和用户信息同步。
-- LDAP 认证失败时不会回退普通同名本地账户；可保留本地管理员作为应急入口。
+- LDAP 启用时仅允许部署配置白名单中的专用本地应急管理员使用本地密码回退；成功和失败尝试写入独立审计表。
 - GitHub、Google 和通用 OIDC 登录。
 - Web Client 自动获取 API、ID Server、Relay Server、公钥和地址簿。
 - 设备管理中的 `Web Client` 按钮使用内置 V1 路径
@@ -109,6 +109,27 @@ openssl rand -hex 32
 密钥必须长期保持不变，并随 `.env` 一起备份；密钥丢失后无法解密已保存的 Bind 密码。
 LDAP 查询会转义用户输入并限制连接、Bind 和搜索超时。用户名属性可使用英文逗号分隔，
 例如 `sAMAccountName,userPrincipalName`，以同时支持裸用户名和 UPN。
+
+#### 本地应急管理员（Break-glass）
+
+应急账户白名单仅由部署人员在 `conf/config.yaml` 中维护，不通过 LDAP 管理页面修改：
+
+```yaml
+ldap:
+  emergency-local-admin: true
+  emergency-local-admin-users:
+    - breakglass-admin
+```
+
+- 默认关闭；必须同时启用 `emergency-local-admin` 并显式列出账户名。
+- 先在用户管理中创建专用本地管理员，再将用户名加入白名单；账户必须启用、`AuthSource=local`、具有管理员权限且配置了本地密码。加入白名单后，该名称会被保留，普通本地注册/创建及 OAuth 自动注册、绑定均不能占用。
+- 白名单账户名必须保留为本地专用名称，**不得在 AD/OpenLDAP 中创建同名用户**。目录中发现同名对象时，登录会被拒绝并记录冲突事件。
+- 只有目录用户不存在或 LDAP 用户搜索/服务绑定不可用时，才允许尝试本地密码。LDAP 用户密码错误、账户禁用、组策略拒绝或权限同步失败均不得回退。
+- 应急认证成功前必须先写入独立审计记录；审计写入失败时拒绝登录。失败尝试同样记录，不保存密码或密码摘要。
+- 管理员可通过只读接口查询记录：`GET /api/admin/emergency_auth_audit/list`，支持 `page`、`page_size`、`username` 和 `outcome=success|denied`。
+- 应急账户的用户名白名单是部署级配置。修改后需重新加载配置/重启服务；请将本地应急账户凭证放入受控密码保管系统，并定期验证。
+
+将 `RUSTDESK_API_LDAP_ENABLE=false` 设置为环境变量会关闭 LDAP 并恢复所有本地账户的常规认证路径，这不是应急账户回退功能。仅在受控维护窗口用于配置恢复，限制网络访问并在恢复后立即移除。
 
 如需用环境变量强制某个 LDAP 字段，可在 `.env` 中增加对应的
 `RUSTDESK_API_LDAP_*` 变量；Compose 会将实际存在的变量传入容器。不要预先写入空变量，

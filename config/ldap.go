@@ -37,7 +37,8 @@ type Ldap struct {
 	ConnectTimeout      time.Duration `mapstructure:"connect-timeout"`
 	OperationTimeout    time.Duration `mapstructure:"operation-timeout"`
 	NestedGroups        bool          `mapstructure:"nested-groups"`
-	EmergencyLocalAdmin bool          `mapstructure:"emergency-local-admin"`
+	EmergencyLocalAdmin      bool     `mapstructure:"emergency-local-admin"`
+	EmergencyLocalAdminUsers []string `mapstructure:"emergency-local-admin-users"`
 	User                LdapUser      `mapstructure:"user"`
 	// Group        LdapGroup `mapstructure:"group"`
 }

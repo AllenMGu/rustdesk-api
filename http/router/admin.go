@@ -220,6 +220,8 @@ func AuditBind(rg *gin.RouterGroup) {
 	aR.GET("/ingestion-status", cont.IngestionStatus)
 	aR.POST("/delete", cont.ConnDelete)
 	aR.POST("/batchDelete", cont.BatchConnDelete)
+	emergencyR := rg.Group("/emergency_auth_audit").Use(middleware.AdminPrivilege())
+	emergencyR.GET("/list", cont.EmergencyAuthList)
 	afR := rg.Group("/audit_file").Use(middleware.AdminPrivilege())
 	afR.GET("/list", cont.FileList)
 	afR.POST("/delete", cont.FileDelete)

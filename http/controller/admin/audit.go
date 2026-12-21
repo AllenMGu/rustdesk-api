@@ -211,6 +211,34 @@ func (a *Audit) BatchFileDelete(c *gin.Context) {
 	return
 }
 
+// EmergencyAuthList exposes read-only break-glass login attempts to administrators.
+// @Tags 应急认证审计
+// @Summary 应急本地管理员认证审计列表
+// @Description 查询本地应急管理员认证成功及拒绝记录，只读。
+// @Accept json
+// @Produce json
+// @Param page query int false "页码"
+// @Param page_size query int false "每页数量，最大 100"
+// @Param username query string false "用户名模糊匹配"
+// @Param outcome query string false "success 或 denied"
+// @Success 200 {object} response.Response{data=model.EmergencyAuthAuditList}
+// @Failure 500 {object} response.Response
+// @Router /admin/emergency_auth_audit/list [get]
+// @Security token
+func (a *Audit) EmergencyAuthList(c *gin.Context) {
+	query := &admin.EmergencyAuthAuditQuery{}
+	if err := c.ShouldBindQuery(query); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
+		return
+	}
+	result, err := service.ListEmergencyAuthAudits(query.Page, query.PageSize, query.Username, query.Outcome)
+	if err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
+	}
+	response.Success(c, result)
+}
+
 // IngestionStatus exposes drop counters for monitoring through the admin audit API.
 func (a *Audit) IngestionStatus(c *gin.Context) {
 	response.Success(c, global.TelemetryDropCounts())

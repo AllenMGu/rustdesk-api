@@ -21,20 +21,20 @@ import (
 )
 
 var (
-	ErrUrlParseFailed        = errors.New("UrlParseFailed")
-	ErrFileReadFailed        = errors.New("FileReadFailed")
-	ErrLdapNotEnabled        = errors.New("LdapNotEnabled")
-	ErrLdapUserDisabled      = errors.New("UserDisabledAtLdap")
-	ErrLdapUserNotFound      = errors.New("UserNotFound")
-	ErrLdapMailNotMatch      = errors.New("MailNotMatch")
-	ErrLdapConnectFailed     = errors.New("LdapConnectFailed")
-	ErrLdapSearchFailed      = errors.New("LdapSearchRequestFailed")
-	ErrLdapTlsFailed         = errors.New("LdapStartTLSFailed")
-	ErrLdapBindService       = errors.New("LdapBindServiceFailed")
-	ErrLdapBindFailed        = errors.New("LdapBindFailed")
-	ErrLdapToLocalUserFailed = errors.New("LdapToLocalUserFailed")
-	ErrLdapCreateUserFailed  = errors.New("LdapCreateUserFailed")
-	ErrLdapPasswordNotMatch  = errors.New("PasswordNotMatch")
+	ErrUrlParseFailed           = errors.New("UrlParseFailed")
+	ErrFileReadFailed           = errors.New("FileReadFailed")
+	ErrLdapNotEnabled           = errors.New("LdapNotEnabled")
+	ErrLdapUserDisabled         = errors.New("UserDisabledAtLdap")
+	ErrLdapUserNotFound         = errors.New("UserNotFound")
+	ErrLdapMailNotMatch         = errors.New("MailNotMatch")
+	ErrLdapConnectFailed        = errors.New("LdapConnectFailed")
+	ErrLdapSearchFailed         = errors.New("LdapSearchRequestFailed")
+	ErrLdapTlsFailed            = errors.New("LdapStartTLSFailed")
+	ErrLdapBindService          = errors.New("LdapBindServiceFailed")
+	ErrLdapBindFailed           = errors.New("LdapBindFailed")
+	ErrLdapToLocalUserFailed    = errors.New("LdapToLocalUserFailed")
+	ErrLdapCreateUserFailed     = errors.New("LdapCreateUserFailed")
+	ErrLdapPasswordNotMatch     = errors.New("PasswordNotMatch")
 	ErrLdapGroupNotFound        = errors.New("LdapGroupNotFound")
 	ErrLdapGroupAmbiguous       = errors.New("LdapGroupAmbiguous")
 	ErrLdapGroupLookupFailed    = errors.New("LdapGroupLookupFailed")
@@ -83,6 +83,49 @@ func (ls *LdapService) Enabled() bool {
 
 func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 	return ls.currentConfig().EmergencyLocalAdmin
+}
+
+// IsEmergencyLocalAdminUsername checks the deployment-owned exact username
+// allowlist. It reserves these names even while break-glass login is disabled.
+func normalizeEmergencyUsername(username string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(username), " ", ""))
+}
+
+func emergencyLocalAdminUsernameInConfig(cfg *config.Ldap, username string) bool {
+	username = normalizeEmergencyUsername(username)
+	if cfg == nil || username == "" {
+		return false
+	}
+	for _, allowed := range cfg.EmergencyLocalAdminUsers {
+		if normalizeEmergencyUsername(allowed) == username {
+			return true
+		}
+	}
+	return false
+}
+
+func (ls *LdapService) IsEmergencyLocalAdminAccount(user *model.User) bool {
+	return user != nil && (user.IsEmergencyAdmin || emergencyLocalAdminUsernameInConfig(ls.currentConfig(), user.Username))
+}
+
+func (ls *LdapService) IsEmergencyLocalAdminUsername(username string) bool {
+	if emergencyLocalAdminUsernameInConfig(ls.currentConfig(), username) {
+		return true
+	}
+	username = normalizeEmergencyUsername(username)
+	if username == "" || DB == nil {
+		return false
+	}
+	var user model.User
+	if err := DB.Select("is_emergency_admin").Where("LOWER(username) = ?", username).First(&user).Error; err != nil {
+		return false
+	}
+	return user.IsEmergencyAdmin
+}
+
+func (ls *LdapService) EmergencyLocalAdminAllowed(username string) bool {
+	cfg := ls.currentConfig()
+	return cfg.EmergencyLocalAdmin && emergencyLocalAdminUsernameInConfig(cfg, username)
 }
 
 func (ls *LdapService) SettingsDocument() LdapSettingsDocument {
@@ -235,6 +278,9 @@ func (ls *LdapService) Authenticate(username, password string) (*model.User, err
 	if err != nil {
 		return nil, err
 	}
+	if ls.IsEmergencyLocalAdminUsername(ldapUser.Username) {
+		return nil, ErrLdapEmergencyAccountReserved
+	}
 	isAdmin, err := ls.authorizeLDAPUser(cfg, ldapUser)
 	if err != nil {
 		return nil, err
@@ -368,11 +414,17 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 // mapToLocalUserWithRole persists LDAP-managed authorization before returning
 // a local account. Profile synchronization follows User.Sync. When an LDAP
 // admin group is configured, its role is always synchronized even when profile
-// synchronization is disabled. Without an admin group, local admin roles remain
-// locally managed for backward compatibility.
+// synchronization is disabled, and the role-origin marker records that the
+// directory granted it. Without an admin group, local admin roles remain
+// locally managed for backward compatibility; accounts whose role was granted
+// by a previously configured admin group keep the marker, and session checks
+// fail closed for them until the group is reconfigured or they are demoted.
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
+	}
+	if ls.IsEmergencyLocalAdminUsername(lu.Username) {
+		return nil, errors.Join(ErrLdapUserSyncFailed, ErrLdapEmergencyAccountReserved)
 	}
 
 	localUser := &model.User{}
@@ -382,6 +434,7 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			localUser = lu.ToUser(nil)
 			localUser.AuthSource = model.AuthSourceLDAP
 			localUser.IsAdmin = &isAdmin
+			localUser.LdapAdminManaged = isAdmin && strings.TrimSpace(cfg.User.AdminGroup) != ""
 			localUser.GroupId = 1
 			if err := tx.Create(localUser).Error; err != nil {
 				return errors.Join(ErrLdapCreateUserFailed, err)
@@ -414,6 +467,10 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			}
 			localUser.IsAdmin = &isAdmin
 			updates["is_admin"] = isAdmin
+			// Record the role origin so a later removal of the admin group
+			// configuration can be detected and fail closed for accounts whose
+			// administrator role was granted by the directory.
+			updates["ldap_admin_managed"] = isAdmin
 		}
 		if localUser.AuthSource != model.AuthSourceLDAP || oldAdmin != (localUser.IsAdmin != nil && *localUser.IsAdmin) {
 			if err := tx.Where("user_id = ?", localUser.Id).Delete(&model.UserToken{}).Error; err != nil {
@@ -462,10 +519,14 @@ func (ls *LdapService) getUserInfoByUsername(cfg *config.Ldap, username string) 
 	if err != nil {
 		return nil, errors.Join(ErrLdapSearchFailed, err)
 	}
-	if len(sr.Entries) != 1 {
+	switch len(sr.Entries) {
+	case 0:
 		return nil, ErrLdapUserNotFound
+	case 1:
+		return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
+	default:
+		return nil, ErrLdapUserAmbiguous
 	}
-	return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
 }
 
 func (ls *LdapService) GetUserInfoByUsernameLocal(username string) (*model.User, error) {
@@ -489,10 +550,14 @@ func (ls *LdapService) getUserInfoByEmail(cfg *config.Ldap, email string) (*Ldap
 	if err != nil {
 		return nil, errors.Join(ErrLdapSearchFailed, err)
 	}
-	if len(sr.Entries) != 1 {
+	switch len(sr.Entries) {
+	case 0:
 		return nil, ErrLdapUserNotFound
+	case 1:
+		return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
+	default:
+		return nil, ErrLdapUserAmbiguous
 	}
-	return ls.userResultToLdapUser(cfg, sr.Entries[0]), nil
 }
 
 func (ls *LdapService) GetUserInfoByEmailLocal(email string) (*model.User, error) {
@@ -671,6 +736,17 @@ func (ls *LdapService) isUserEnabled(cfg *config.Ldap, ldapUser *LdapUser) bool 
 }
 
 func (ls *LdapService) ValidateConfig(cfg *config.Ldap) error {
+	if cfg == nil {
+		return errors.New("LDAP configuration is required")
+	}
+	for _, username := range cfg.EmergencyLocalAdminUsers {
+		if username == "" || len(username) > 128 || strings.ContainsAny(username, "*?") {
+			return errors.New("emergency local admin usernames must be explicit values of 1-128 characters without wildcards")
+		}
+	}
+	if cfg.Enable && cfg.EmergencyLocalAdmin && len(cfg.EmergencyLocalAdminUsers) == 0 {
+		return errors.New("emergency local admin fallback requires at least one emergency-local-admin-users entry")
+	}
 	if cfg.ConnectTimeout < time.Second || cfg.ConnectTimeout > 120*time.Second {
 		return errors.New("connect timeout must be between 1 and 120 seconds")
 	}

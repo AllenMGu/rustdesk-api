@@ -145,6 +145,46 @@ func TestMigrate266FailsClosedOnDuplicatePeers(t *testing.T) {
 	}
 }
 
+// TestMigrateAndDatabaseAutoUpdatePropagateErrors 迁移失败必须向调用方返回
+// 错误，InitGlobal 才能 Fatalf 阻止启动；否则版本事务失败（如会话失效删除
+// 失败）时服务仍会带着旧 token 启动。
+func TestMigrateAndDatabaseAutoUpdatePropagateErrors(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate_error_propagation?mode=memory&cache=shared")
+
+	if err := Migrate(265); err != nil {
+		t.Fatalf("baseline migration failed: %v", err)
+	}
+	if err := db.Exec("DROP INDEX IF EXISTS idx_peers_id_unique").Error; err != nil {
+		t.Fatalf("drop unique index: %v", err)
+	}
+	if err := db.Exec("INSERT INTO peers (id, uuid) VALUES ('dup-err',''),('dup-err','')").Error; err != nil {
+		t.Fatalf("insert duplicate-id rows: %v", err)
+	}
+
+	// Migrate 必须返回错误而不是静默记录版本。
+	if err := Migrate(266); err == nil {
+		t.Fatal("Migrate must return an error when the unique index guard fails")
+	}
+	if got := maxVersion(t, db); got != 265 {
+		t.Fatalf("failed migration must NOT record version 266, got %d", got)
+	}
+	// DatabaseAutoUpdate 必须把迁移错误传播给 InitGlobal。
+	if err := DatabaseAutoUpdate(); err == nil {
+		t.Fatal("DatabaseAutoUpdate must propagate migration errors")
+	}
+
+	// 数据修复后两者都必须成功。
+	if err := db.Exec("DELETE FROM peers WHERE id = 'dup-err' AND row_id <> (SELECT MIN(row_id) FROM peers WHERE id = 'dup-err')").Error; err != nil {
+		t.Fatalf("dedupe: %v", err)
+	}
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("DatabaseAutoUpdate must succeed after repair: %v", err)
+	}
+	if got := maxVersion(t, db); got != DatabaseVersion {
+		t.Fatalf("successful migration must record version %d, got %d", DatabaseVersion, got)
+	}
+}
+
 // TestMigrate266GuardRejectsWrongColumnIndex 第四轮复审 P2 回归：
 // "假迁移成功"的另一类来源——旧库/手工改库中已存在同名、且是 UNIQUE
 // 的索引，但建在错误的列上（如 row_id）。AutoMigrate 对同名索引会
@@ -460,5 +500,79 @@ func TestDeviceReleasePolicyMigrationRollsBackBeforeRecordingVersion(t *testing.
 	}
 	if released, other := peers.FindById("released-peer"), peers.FindById("other-peer"); released.SelfClaimAllowed == nil || released.AllowsSelfClaim() || !other.AllowsSelfClaim() {
 		t.Fatalf("successful retry wrote incorrect policies: released=%+v other=%+v", released, other)
+	}
+}
+
+// TestLdapAdminManagedMarkerBackfill 验证版本 273 的角色来源标记回填：
+// 既有 LDAP 管理员被标记，LDAP 普通用户与本地管理员不受影响；重复执行幂等。
+func TestLdapAdminManagedMarkerBackfill(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:ldap_admin_marker_backfill?mode=memory&cache=shared")
+	if err := Migrate(ldapSessionSourceVersion); err != nil {
+		t.Fatalf("baseline migration failed: %v", err)
+	}
+	admin := true
+	for _, user := range []model.User{
+		{Username: "ldap-admin", AuthSource: model.AuthSourceLDAP, IsAdmin: &admin},
+		{Username: "ldap-user", AuthSource: model.AuthSourceLDAP},
+		{Username: "local-admin", AuthSource: model.AuthSourceLocal, IsAdmin: &admin},
+	} {
+		if err := db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Migrate(ldapAdminSourceVersion); err != nil {
+		t.Fatalf("version 273 migration failed: %v", err)
+	}
+	marker := func(username string) bool {
+		t.Helper()
+		var user model.User
+		if err := db.Where("username = ?", username).First(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		return user.LdapAdminManaged
+	}
+	if !marker("ldap-admin") {
+		t.Fatal("existing LDAP administrator was not marked ldap_admin_managed")
+	}
+	if marker("ldap-user") || marker("local-admin") {
+		t.Fatal("non-LDAP-admin accounts were marked unexpectedly")
+	}
+	// 幂等：再次执行不得改变标记或报错。
+	if err := Migrate(ldapAdminSourceVersion); err != nil {
+		t.Fatalf("repeat migration failed: %v", err)
+	}
+	if !marker("ldap-admin") {
+		t.Fatal("repeat migration cleared the LDAP admin marker")
+	}
+}
+
+func TestEmergencyAdminIsolationMigrationInvalidatesExistingSessions(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:emergency_admin_isolation_migration?mode=memory&cache=shared")
+	// 270 is the last real version before 272; no version 271 exists.
+	Migrate(ldapSessionSourceVersion)
+	user := model.User{Username: "legacy-local-admin", AuthSource: model.AuthSourceLocal}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := model.UserToken{UserId: user.Id, Token: "pre-isolation-session", ExpiredAt: time.Now().Add(time.Hour).Unix()}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	Migrate(emergencyAdminIsolationVersion)
+
+	var count int64
+	if err := db.Model(&model.UserToken{}).Where("token = ?", "pre-isolation-session").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("pre-isolation session count after migration = %d, want 0", count)
+	}
+	var version model.Version
+	if err := db.Order("version DESC").First(&version).Error; err != nil {
+		t.Fatal(err)
+	}
+	if version.Version != emergencyAdminIsolationVersion {
+		t.Fatalf("migration version = %d, want %d", version.Version, emergencyAdminIsolationVersion)
 	}
 }
