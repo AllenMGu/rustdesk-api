@@ -2,6 +2,7 @@ name: Web Client V1 Source and Reproducibility
 
 on:
   workflow_dispatch:
+  workflow_call:
   pull_request:
     paths:
       - '.gitmodules'

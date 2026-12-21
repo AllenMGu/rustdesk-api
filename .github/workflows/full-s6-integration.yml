@@ -2,6 +2,7 @@ name: Full S6 Integration
 
 on:
   workflow_dispatch:
+  workflow_call:
   pull_request:
     paths:
       - 'Dockerfile_full_s6'
@@ -100,11 +101,29 @@ jobs:
       - name: Validate registration probe
         run: python3 -m py_compile tests/desktop_websocket_register.py
 
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23.10'
+          cache: false
+
+      - name: Build the real API binary from source
+        # Issue #30 finding 35: the integration image must embed the API
+        # actually built from this commit — not the prebuilt
+        # tests/fixtures/apimain substitute. Static musl build so the binary
+        # runs on the alpine base image.
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl musl-dev musl-tools
+          mkdir -p amd64/release
+          CC=musl-gcc CGO_ENABLED=1 CGO_LDFLAGS="-static" \
+            go build -mod=mod -ldflags "-s -w" -o amd64/release/apimain ./cmd/apimain.go
+
       - name: Build Full S6 integration image
         shell: bash
         run: |
-          mkdir -p amd64/release
-          install -m 0755 tests/fixtures/apimain amd64/release/apimain
           docker build --pull \
             --build-arg BUILDARCH=amd64 \
             --file Dockerfile_full_s6 \
@@ -135,6 +154,7 @@ jobs:
         run: |
           docker run --detach --name full-s6-websocket \
             --publish 127.0.0.1:21118:21118 \
+            --publish 127.0.0.1:21114:21114 \
             --env RELAY=127.0.0.1:21117 \
             --env MUST_LOGIN=Y \
             --env RUSTDESK_API_JWT_KEY=integration-test-jwt-key-0123456789abcdef \
@@ -148,4 +168,30 @@ jobs:
             docker logs full-s6-websocket
           fi
           docker rm --force full-s6-websocket >/dev/null
+
+      - name: Probe the real HTTP API
+        # Issue #30 finding 35: cover the actual API served by the binary
+        # built in this job, not only the substitute probe program.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name full-s6-api-probe \
+            --publish 127.0.0.1:21114:21114 \
+            --env RELAY=127.0.0.1:21117 \
+            rustdesk-api:full-s6-integration
+          trap 'docker logs full-s6-api-probe || true; docker rm --force full-s6-api-probe >/dev/null 2>&1 || true' EXIT
+          ok=""
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:21114/api/version >/tmp/api-version.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "the real API did not answer GET /api/version" >&2
+            exit 1
+          fi
+          echo "GET /api/version answered:"
+          cat /tmp/api-version.json
           exit "$status"
