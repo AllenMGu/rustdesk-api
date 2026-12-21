@@ -381,8 +381,11 @@ jobs:
 
       - name: Create custom.txt file
         shell: bash
+        env:
+          CUSTOM_CONFIG: ${{ env.custom }}
         run: |
-          echo -n "${{ env.custom }}" | cat > ./Release/custom.txt
+          echo "::add-mask::$CUSTOM_CONFIG"
+          printf '%s' "$CUSTOM_CONFIG" > ./Release/custom.txt
 
       - name: Build self-extracted executable
         shell: bash
@@ -436,11 +439,21 @@ jobs:
             throw "Required build output is missing: $path"
           }
 
-      - name: Upload EXE artifact
+      - name: Encrypt Windows x86 artifact
+        shell: pwsh
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          python -m pip install --disable-pip-version-check pyzipper==0.4.0
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install pyzipper" }
+          python .rdgen-workflow/rdgen/rdgenerator/artifact_crypto.py encrypt --build-uuid "${{ inputs.build_uuid }}" --output ./rdgen-artifact.aes.zip --files "./SignOutput/${{ env.filename }}.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to encrypt Windows x86 artifact" }
+
+      - name: Upload encrypted EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: rdgen-${{ inputs.build_uuid }}
-          path: ./SignOutput/${{ env.filename }}.exe
+          path: ./rdgen-artifact.aes.zip
           if-no-files-found: error
           retention-days: 7
 
