@@ -48,6 +48,11 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 
 	prevDB, prevConfig, prevLogger, prevLocalizer := global.DB, global.Config, global.Logger, global.Localizer
 	prevServiceDB, prevAllService, prevServiceLogger := service.DB, service.AllService, service.Logger
+	// Re-review P1-1: redirect the one-time credentials file into a temp dir so
+	// first-run initialization in migration tests never writes plaintext
+	// credentials into the source tree (CWD).
+	prevCredFile := initialAdminCredentialsFileName
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), prevCredFile)
 	global.DB = db
 	service.DB = db
 	global.Config = config.Config{Gorm: config.Gorm{Type: dbType}}
@@ -68,6 +73,7 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 	t.Cleanup(func() {
 		global.DB, global.Config, global.Logger, global.Localizer = prevDB, prevConfig, prevLogger, prevLocalizer
 		service.DB, service.AllService, service.Logger = prevServiceDB, prevAllService, prevServiceLogger
+		initialAdminCredentialsFileName = prevCredFile
 		_ = sqlDB.Close()
 	})
 	return db
@@ -611,5 +617,21 @@ func TestDeliverInitialAdminCredentials(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(s), "delete this file") {
 		t.Fatal("credentials file missing cleanup instruction")
+	}
+
+	// Re-review P1-1: overwriting a pre-existing broader-permission file must
+	// tighten the mode back to 0600 — os.WriteFile alone leaves the old mode.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := deliverInitialAdminCredentials(path, "admin", pwd); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("overwritten credentials file mode = %o, want 0600", perm)
 	}
 }

@@ -391,8 +391,10 @@ func DatabaseAutoUpdate() error {
 // initialAdminCredentialsFileName is the one-time delivery file for the
 // initial admin credentials (Issue #30 finding 26). It is created with 0600
 // permissions on the very first run only; the operator must delete it after
-// changing the password, and startup logs nag while it still exists.
-const initialAdminCredentialsFileName = "initial-admin-credentials.txt"
+// changing the password, and startup logs nag while it still exists. It is a
+// var (not const) so migration tests can redirect it into a temp directory and
+// never write plaintext credentials into the source tree (re-review P1-1).
+var initialAdminCredentialsFileName = "initial-admin-credentials.txt"
 
 // deliverInitialAdminCredentials writes the one-time initial admin
 // credentials to a 0600 file (Issue #30 finding 26). The plaintext password
@@ -405,7 +407,14 @@ func deliverInitialAdminCredentials(path, username, password string) error {
 			"Change this password after the first login, then delete this file.\n",
 		username, password,
 	)
-	return os.WriteFile(path, []byte(content), 0600)
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		return err
+	}
+	// os.WriteFile only applies perm when the file is created; when an existing
+	// (possibly broader-permission) file is overwritten the mode is untouched.
+	// Re-review P1-1: always tighten to 0600 so a pre-existing wider mode can
+	// never retain plaintext credentials.
+	return os.Chmod(path, 0600)
 }
 
 func Migrate(version uint) error {
