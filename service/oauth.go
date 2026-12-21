@@ -12,9 +12,9 @@ import (
 	"golang.org/x/oauth2/github"
 
 	// "golang.org/x/oauth2/google"
-	"gorm.io/gorm"
-	// "io"
 	"fmt"
+	"gorm.io/gorm"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -179,7 +179,10 @@ func (os *OauthService) FetchOidcProvider(issuer string) (error, *oidc.Provider)
 	// Get the HTTP client (with or without proxy based on configuration)
 	client := getHTTPClientWithProxy()
 
-	ctx := oidc.ClientContext(context.Background(), client)
+	// Issue #30 finding 23: explicit deadline on the discovery round-trips.
+	ctx, cancel := oauthContext()
+	defer cancel()
+	ctx = oidc.ClientContext(ctx, client)
 
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
@@ -190,6 +193,10 @@ func (os *OauthService) FetchOidcProvider(issuer string) (error, *oidc.Provider)
 }
 
 func (os *OauthService) GithubProvider() *oidc.Provider {
+	// Issue #30 finding 23: provider construction must not run on an
+	// unbounded background context.
+	ctx, cancel := oauthContext()
+	defer cancel()
 	return (&oidc.ProviderConfig{
 		IssuerURL:     "",
 		AuthURL:       github.Endpoint.AuthURL,
@@ -198,10 +205,12 @@ func (os *OauthService) GithubProvider() *oidc.Provider {
 		UserInfoURL:   model.UserEndpointGithub,
 		JWKSURL:       "",
 		Algorithms:    nil,
-	}).NewProvider(context.Background())
+	}).NewProvider(ctx)
 }
 
 func (os *OauthService) LinuxdoProvider() *oidc.Provider {
+	ctx, cancel := oauthContext()
+	defer cancel()
 	return (&oidc.ProviderConfig{
 		IssuerURL:     "",
 		AuthURL:       "https://connect.linux.do/oauth2/authorize",
@@ -210,7 +219,7 @@ func (os *OauthService) LinuxdoProvider() *oidc.Provider {
 		UserInfoURL:   model.UserEndpointLinuxdo,
 		JWKSURL:       "",
 		Algorithms:    nil,
-	}).NewProvider(context.Background())
+	}).NewProvider(ctx)
 }
 
 // GetOauthConfig retrieves the OAuth2 configuration based on the provider name
@@ -257,31 +266,54 @@ func (os *OauthService) GetOauthConfig(op string) (err error, oauthInfo *model.O
 	return nil, oauthInfo, oauthConfig, provider
 }
 
+// oauthHTTPTimeout bounds every outbound OAuth HTTP request (Issue #30
+// finding 23) — proxy and non-proxy paths alike. oauthResponseLimit caps
+// the size of IdP responses read into memory. A hung or malicious IdP
+// endpoint can no longer tie up server resources or memory indefinitely.
+const (
+	oauthHTTPTimeout   = 60 * time.Second
+	oauthResponseLimit = 1 << 20 // 1 MiB
+)
+
+// oauthContext returns a context with an explicit deadline for OAuth HTTP
+// round-trips (Issue #30 finding 23).
+func oauthContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), oauthHTTPTimeout)
+}
+
 func getHTTPClientWithProxy() *http.Client {
-	//add timeout 30s
-	timeout := time.Duration(60) * time.Second
+	// Issue #30 finding 23: every path returns a client with an explicit
+	// timeout — http.DefaultClient (no timeout) is never returned, including
+	// the non-proxy path and the proxy misconfiguration fallbacks.
+	fallback := &http.Client{Timeout: oauthHTTPTimeout}
 	if Config.Proxy.Enable {
 		if Config.Proxy.Host == "" {
 			Logger.Warn("Proxy is enabled but proxy host is empty.")
-			return http.DefaultClient
+			return fallback
 		}
 		proxyURL, err := url.Parse(Config.Proxy.Host)
 		if err != nil {
 			Logger.Warn("Invalid proxy URL: ", err)
-			return http.DefaultClient
+			return fallback
 		}
 		transport := &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		}
-		return &http.Client{Transport: transport, Timeout: timeout}
+		return &http.Client{Transport: transport, Timeout: oauthHTTPTimeout}
 	}
-	return http.DefaultClient
+	return fallback
 }
 func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.Provider, code string, verifier string, nonce string, userData interface{}) (err error, client *http.Client, idToken *oidc.IDToken) {
 
 	// 设置代理客户端
 	httpClient := getHTTPClientWithProxy()
-	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
+	// Issue #30 finding 23: explicit deadline for the token exchange, ID
+	// token verification (JWKS fetch), and the userinfo round-trip; the same
+	// bounded client serves the oauth2 library and the oidc key set.
+	ctx, cancel := oauthContext()
+	defer cancel()
+	ctx = oidc.ClientContext(ctx, httpClient)
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	exchangeOpts := make([]oauth2.AuthCodeOption, 0, 1)
 	if verifier != "" {
@@ -325,7 +357,14 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 
 	// 获取用户信息
 	client = oauthConfig.Client(ctx, token)
-	resp, err := client.Get(provider.UserInfoEndpoint())
+	// Issue #30 finding 23: carry the deadline/cancellation on the request
+	// itself (client.Get would run on a background context).
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, provider.UserInfoEndpoint(), nil)
+	if reqErr != nil {
+		Logger.Warn("failed building user info request: ", reqErr)
+		return errors.New("GetOauthUserInfoError"), nil, nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		Logger.Warn("failed getting user info: ", err)
 		return errors.New("GetOauthUserInfoError"), nil, nil
@@ -337,7 +376,9 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	}()
 
 	// 解析用户信息
-	if err = json.NewDecoder(resp.Body).Decode(userData); err != nil {
+	// Issue #30 finding 23: bound the response read — userinfo payloads are
+	// small JSON documents.
+	if err = json.NewDecoder(io.LimitReader(resp.Body, oauthResponseLimit)).Decode(userData); err != nil {
 		Logger.Warn("failed decoding user info: ", err)
 		return errors.New("DecodeOauthUserInfoError"), nil, nil
 	}
@@ -580,7 +621,8 @@ func (os *OauthService) getGithubPrimaryEmail(client *http.Client, githubUser *m
 		Verified bool   `json:"verified"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&emails); err != nil {
+	// Issue #30 finding 23: bound the response read.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, oauthResponseLimit)).Decode(&emails); err != nil {
 		return fmt.Errorf("failed to decode response: %w", err)
 	}
 
