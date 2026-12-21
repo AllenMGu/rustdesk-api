@@ -271,6 +271,32 @@ class CustomConfigTests(SimpleTestCase):
         self.assertEqual("30", defaults["custom-fps"])
         self.assertEqual("custom-value", defaults["custom-setting"])
 
+    def test_custom_fps_type_guard(self):
+        """Issue #30 finding 30: non-numeric custom_fps values are skipped
+        instead of reaching the client config as garbage; numeric values are
+        coerced to strings."""
+        for invalid in ("abc", "30fps", None, {"fps": 30}, [30]):
+            with self.subTest(invalid=invalid):
+                config = build_custom_config({"custom_fps": invalid})
+                self.assertNotIn("custom-fps", config["default-settings"])
+                self.assertNotIn("custom-fps", config["override-settings"])
+        for valid, expected in ((30, "30"), ("45", "45"), (120, "120")):
+            with self.subTest(valid=valid):
+                config = build_custom_config({"custom_fps": valid})
+                self.assertEqual(
+                    expected, config["default-settings"]["custom-fps"]
+                )
+
+    def test_custom_fps_follows_override_mode(self):
+        """Issue #30 finding 30: custom-fps placement follows the permissions
+        override selection (the shared target), as documented in
+        docs/fps-verification.md."""
+        config = build_custom_config(
+            {"permissionsDorO": "override", "custom_fps": 60}
+        )
+        self.assertEqual("60", config["override-settings"]["custom-fps"])
+        self.assertNotIn("custom-fps", config["default-settings"])
+
 
 class GeneratorPlatformDispatchTests(TestCase):
     @override_settings(

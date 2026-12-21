@@ -153,7 +153,15 @@ def build_custom_config(data: Mapping[str, object]) -> dict[str, object]:
     target["image-quality"] = image_quality
     custom_fps = data.get("custom_fps")
     if custom_fps not in (None, ""):
-        target["custom-fps"] = str(custom_fps)
+        # Issue #30 finding 30: the Django form already bounds custom_fps to
+        # 5–120; coerce defensively so a non-numeric value from any future
+        # caller is skipped instead of reaching the client config as garbage.
+        try:
+            fps_value = int(custom_fps)
+        except (TypeError, ValueError):
+            fps_value = None
+        if fps_value is not None:
+            target["custom-fps"] = str(fps_value)
 
     view_style = data.get("view_style")
     if view_style not in (None, "", False):
