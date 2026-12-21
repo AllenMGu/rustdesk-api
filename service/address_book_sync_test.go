@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
@@ -138,5 +139,80 @@ func TestLegacyAddressBookSyncDoesNotTouchOtherUsers(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatal("another user's address book row was affected by the sync")
+	}
+}
+
+// TestLegacyAddressBookSyncAtomicRollbackOnTagFailure 回归 Issue #30 复审 P1-4：
+// UpAb 的地址簿与标签共用同一事务——标签写入失败时地址簿变更整体回滚，
+// 不再出现"设备已落库、标签失败"的部分提交。
+func TestLegacyAddressBookSyncAtomicRollbackOnTagFailure(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_atomic?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{Id: "peer-existing", UserId: user.Id, CollectionId: 0, Username: "orig-a", Hostname: "host-a", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 注入标签写入失败：tags 表任何 INSERT 都中止。
+	if err := DB.Exec("CREATE TRIGGER fail_tag_insert BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'tag write failure'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	payload := []*model.AddressBook{
+		{Id: "peer-existing", Username: "updated-a", Hostname: "host-a", Platform: "Windows"},
+		{Id: "peer-new", Username: "new-n", Hostname: "host-n", Platform: "Windows"},
+	}
+	// 新增标签会触发注入的失败。
+	if err := (&AddressBookService{}).UpdateAddressBookAndTags(payload, user.Id, map[string]uint{"tag-new": 6}); err == nil {
+		t.Fatal("expected the tag write failure to propagate")
+	}
+	// 整体回滚：peer-existing 保持原用户名，peer-new 未被创建。
+	var books []model.AddressBook
+	if err := DB.Where("user_id = ?", user.Id).Order("id").Find(&books).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(books) != 1 || books[0].Id != "peer-existing" || books[0].Username != "orig-a" {
+		t.Fatalf("address book changes were not rolled back: %+v", books)
+	}
+}
+
+// TestLegacyAddressBookSyncNoMisdeletionAboveLimit 回归 Issue #30 复审 P1-4：
+// 旧版 GET 上限 LegacyAddressBookSyncLimit 条；当用户设备数超过上限时回写
+// 载荷触顶（可能被截断），"删除载荷外行"步骤必须跳过——否则客户端从未见过的
+// 设备会被误删。补充 1001 条往返同步验证。
+func TestLegacyAddressBookSyncNoMisdeletionAboveLimit(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_misdeletion?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 载荷为前 LegacyAddressBookSyncLimit 条（模拟 GET 上限截断）。
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	// 全部行必须保留（载荷触顶 → 可能截断 → 跳过删除）。
+	var count int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != int64(total) {
+		t.Fatalf("rows after sync = %d, want %d (no misdeletion for a cap-sized payload)", count, total)
 	}
 }

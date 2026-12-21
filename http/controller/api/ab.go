@@ -32,7 +32,9 @@ type Ab struct {
 func (a *Ab) Ab(c *gin.Context) {
 	user := service.AllService.UserService.CurUser(c)
 
-	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, 1000)
+	// Issue #30 re-review P1-4: share the cap constant with the write-back's
+	// misdeletion guard so GET truncation and write-back deletion stay in sync.
+	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, service.LegacyAddressBookSyncLimit)
 	tags := service.AllService.TagService.ListByUserIdAndCollectionId(user.Id, 0)
 
 	tagColors := map[string]uint{}
@@ -87,13 +89,10 @@ func (a *Ab) UpAb(c *gin.Context) {
 	}
 	user := service.AllService.UserService.CurUser(c)
 
-	err = service.AllService.AddressBookService.UpdateAddressBook(abd.Peers, user.Id)
-	if err != nil {
-		response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
-		return
-	}
-
-	if err = service.AllService.TagService.UpdateTags(user.Id, tc); err != nil {
+	// Issue #30 re-review P1-4: apply the address-book and tag write-back in a
+	// single transaction so a tag failure rolls back the address-book changes
+	// instead of leaving the devices partially committed.
+	if err = service.AllService.AddressBookService.UpdateAddressBookAndTags(abd.Peers, user.Id, tc); err != nil {
 		response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}

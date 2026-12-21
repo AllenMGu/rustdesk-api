@@ -57,65 +57,93 @@ func (s *AddressBookService) AddAddressBook(ab *model.AddressBook) error {
 // custom collections must not be read, written, moved, or deleted through
 // this path, and every statement runs in one transaction with error
 // propagation.
+// LegacyAddressBookSyncLimit is the row cap the legacy /ab GET applies to its
+// payload (Issue #30 re-review P1-4). The legacy write-back must not delete
+// "rows outside the payload" when the payload is at this cap, because it may be
+// truncated — the client never saw the omitted rows.
+const LegacyAddressBookSyncLimit = 1000
+
 func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId uint) error {
-	//比较peers和数据库中的数据，如果peers中的数据在数据库中不存在，则添加，如果存在则更新，如果数据库中的数据在peers中不存在，则删除
 	return DB.Transaction(func(tx *gorm.DB) error {
-		//1. 获取数据库中的数据（仅限该用户的默认集合）
-		var dbABs []*model.AddressBook
-		if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&dbABs).Error; err != nil {
+		return s.updateAddressBookTx(tx, abs, userId)
+	})
+}
+
+// UpdateAddressBookAndTags applies the legacy address-book and tag write-back
+// in a single transaction (Issue #30 re-review P1-4): a tag failure must roll
+// back the address-book changes instead of leaving a partial commit.
+func (s *AddressBookService) UpdateAddressBookAndTags(abs []*model.AddressBook, userId uint, tags map[string]uint) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := s.updateAddressBookTx(tx, abs, userId); err != nil {
 			return err
 		}
-		//2. 比较peers和数据库中的数据
-		//2.1 获取peers中的id
-		aBIds := make(map[string]*model.AddressBook, len(abs))
-		for _, ab := range abs {
-			if ab == nil {
-				continue
+		return (&TagService{}).updateTagsTx(tx, userId, tags)
+	})
+}
+
+func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.AddressBook, userId uint) error {
+	//比较peers和数据库中的数据，如果peers中的数据在数据库中不存在，则添加，如果存在则更新，如果数据库中的数据在peers中不存在，则删除
+	//1. 获取数据库中的数据（仅限该用户的默认集合）
+	var dbABs []*model.AddressBook
+	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&dbABs).Error; err != nil {
+		return err
+	}
+	//2. 比较peers和数据库中的数据
+	//2.1 获取peers中的id
+	aBIds := make(map[string]*model.AddressBook, len(abs))
+	for _, ab := range abs {
+		if ab == nil {
+			continue
+		}
+		// The legacy sync owns the default collection only; a client
+		// cannot move rows across collections through this endpoint.
+		ab.CollectionId = 0
+		// Issue #30 finding 21: never take the collection association
+		// from client JSON — a nested "collection" object would let GORM
+		// upsert arbitrary collection rows during Create.
+		ab.Collection = nil
+		// RowId is server-assigned; ignore any client-supplied primary
+		// key to avoid collisions or row takeover.
+		ab.RowId = 0
+		aBIds[ab.Id] = ab
+	}
+	//2.2 获取数据库中的id
+	dbABIds := make(map[string]*model.AddressBook, len(dbABs))
+	for _, dbAb := range dbABs {
+		dbABIds[dbAb.Id] = dbAb
+	}
+	//2.3 比较peers和数据库中的数据
+	for id, ab := range aBIds {
+		dbAB, ok := dbABIds[id]
+		ab.UserId = userId
+		if !ok {
+			//添加
+			if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
+				peer := AllService.PeerService.FindById(ab.Id)
+				if peer.RowId != 0 {
+					ab.Platform = AllService.AddressBookService.PlatformFromOs(peer.Os)
+					ab.Username = peer.Username
+					ab.Hostname = peer.Hostname
+				}
 			}
-			// The legacy sync owns the default collection only; a client
-			// cannot move rows across collections through this endpoint.
-			ab.CollectionId = 0
-			// Issue #30 finding 21: never take the collection association
-			// from client JSON — a nested "collection" object would let GORM
-			// upsert arbitrary collection rows during Create.
-			ab.Collection = nil
-			// RowId is server-assigned; ignore any client-supplied primary
-			// key to avoid collisions or row takeover.
-			ab.RowId = 0
-			aBIds[ab.Id] = ab
-		}
-		//2.2 获取数据库中的id
-		dbABIds := make(map[string]*model.AddressBook, len(dbABs))
-		for _, dbAb := range dbABs {
-			dbABIds[dbAb.Id] = dbAb
-		}
-		//2.3 比较peers和数据库中的数据
-		for id, ab := range aBIds {
-			dbAB, ok := dbABIds[id]
-			ab.UserId = userId
-			if !ok {
-				//添加
-				if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
-					peer := AllService.PeerService.FindById(ab.Id)
-					if peer.RowId != 0 {
-						ab.Platform = AllService.AddressBookService.PlatformFromOs(peer.Os)
-						ab.Username = peer.Username
-						ab.Hostname = peer.Hostname
-					}
-				}
-				if err := tx.Create(ab).Error; err != nil {
-					return err
-				}
-			} else {
-				//更新（限定到目标用户的默认集合行）
-				if err := tx.Model(&model.AddressBook{}).
-					Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
-					Updates(ab).Error; err != nil {
-					return err
-				}
+			if err := tx.Create(ab).Error; err != nil {
+				return err
+			}
+		} else {
+			//更新（限定到目标用户的默认集合行）
+			if err := tx.Model(&model.AddressBook{}).
+				Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
+				Updates(ab).Error; err != nil {
+				return err
 			}
 		}
-		//2.4 删除（仅限默认集合中不在本次同步载荷内的行）
+	}
+	//2.4 删除（仅限默认集合中不在本次同步载荷内的行）
+	// Issue #30 re-review P1-4: skip the destructive step for cap-sized
+	// (possibly truncated) payloads. The legacy GET caps at
+	// LegacyAddressBookSyncLimit rows, so a payload at the cap may omit
+	// rows the client never saw; deleting them would be misdeletion.
+	if len(abs) < LegacyAddressBookSyncLimit {
 		for id, dbAB := range dbABIds {
 			if _, ok := aBIds[id]; !ok {
 				if err := tx.Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
@@ -124,8 +152,8 @@ func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId 
 				}
 			}
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *AddressBookService) List(page, pageSize uint, where func(tx *gorm.DB)) (res *model.AddressBookList) {
