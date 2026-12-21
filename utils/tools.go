@@ -66,15 +66,34 @@ func SafeGo(f interface{}, params ...interface{}) {
 
 // RandomString 生成随机字符串
 func RandomString(n int) string {
+	if n <= 0 {
+		return ""
+	}
 	const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	length := len(letterBytes)
+	const length = len(letterBytes)
+	// Rejection threshold (Issue #30 finding 26): only bytes below max are
+	// accepted, so rb%length is uniform — the plain `rb % length` mapping was
+	// biased because 256 is not a multiple of 62.
+	const maxByte = 256 - (256 % length)
 	b := make([]byte, n)
-	randomBytes := make([]byte, n)
+	// Slack for rejected bytes; filled<n below fails loudly instead of
+	// returning a short/empty string that callers might not check.
+	randomBytes := make([]byte, n*2+64)
 	if _, err := crand.Read(randomBytes); err != nil {
 		return ""
 	}
-	for i, rb := range randomBytes {
-		b[i] = letterBytes[int(rb)%length]
+	filled := 0
+	for _, rb := range randomBytes {
+		if filled >= n {
+			break
+		}
+		if int(rb) < maxByte {
+			b[filled] = letterBytes[int(rb)%length]
+			filled++
+		}
+	}
+	if filled < n {
+		return ""
 	}
 	return string(b)
 }

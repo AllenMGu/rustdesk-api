@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -58,12 +60,29 @@ var rootCmd = &cobra.Command{
 }
 
 var resetPwdCmd = &cobra.Command{
-	Use:     "reset-admin-pwd [pwd]",
-	Example: "reset-admin-pwd 123456",
+	Use:     "reset-admin-pwd [pwd|-]",
+	Example: "reset-admin-pwd -   (reads the password from stdin, keeping it out of shell history and the process list)",
 	Short:   "Reset Admin Password",
-	Args:    cobra.ExactArgs(1),
+	Args:    cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		pwd := args[0]
+		// Issue #30 finding 26: a bare argument lands in shell history and
+		// the process list; "-" (or no argument) reads the password from
+		// stdin instead.
+		pwd := ""
+		if len(args) == 1 && args[0] != "" && args[0] != "-" {
+			pwd = args[0]
+		} else {
+			line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+			if err != nil && line == "" {
+				global.Logger.Error("failed to read password from stdin: ", err)
+				return
+			}
+			pwd = strings.TrimSpace(line)
+		}
+		if pwd == "" {
+			global.Logger.Error("password must not be empty")
+			return
+		}
 		admin := service.AllService.UserService.InfoById(1)
 		if admin.Id == 0 {
 			global.Logger.Warn("user not found! ")
@@ -369,8 +388,34 @@ func DatabaseAutoUpdate() error {
 	return nil
 }
 
+// initialAdminCredentialsFileName is the one-time delivery file for the
+// initial admin credentials (Issue #30 finding 26). It is created with 0600
+// permissions on the very first run only; the operator must delete it after
+// changing the password, and startup logs nag while it still exists.
+const initialAdminCredentialsFileName = "initial-admin-credentials.txt"
+
+// deliverInitialAdminCredentials writes the one-time initial admin
+// credentials to a 0600 file (Issue #30 finding 26). The plaintext password
+// is never written to the persistent log.
+func deliverInitialAdminCredentials(path, username, password string) error {
+	content := fmt.Sprintf(
+		"RustDesk API — initial admin credentials (one-time)\n"+
+			"username: %s\n"+
+			"password: %s\n\n"+
+			"Change this password after the first login, then delete this file.\n",
+		username, password,
+	)
+	return os.WriteFile(path, []byte(content), 0600)
+}
+
 func Migrate(version uint) error {
 	global.Logger.Info("Migrating....", version)
+	// Issue #30 finding 26: nag while the one-time initial-admin credentials
+	// file still exists, so plaintext credentials are not retained
+	// indefinitely. The file is created only on the very first run.
+	if _, statErr := os.Stat(initialAdminCredentialsFileName); statErr == nil {
+		global.Logger.Warn("the initial admin credentials file " + initialAdminCredentialsFileName + " still exists; retrieve it if unused, and delete it after the admin password has been changed")
+	}
 	err := global.DB.AutoMigrate(
 		&model.Version{},
 		&model.User{},
@@ -487,8 +532,19 @@ func Migrate(version uint) error {
 		}
 
 		// 生成随机密码
-		pwd := utils.RandomString(8)
-		global.Logger.Info("Admin Password Is: ", pwd)
+		// Issue #30 finding 26: 8 chars was too weak for an initial admin
+		// credential; a generation failure must never create an admin with an
+		// empty password hash.
+		pwd := utils.RandomString(20)
+		if pwd == "" {
+			return fmt.Errorf("failed to generate a secure initial admin password")
+		}
+		// The plaintext password is delivered via a 0600 file — never written
+		// to the persistent log (Issue #30 finding 26).
+		if err := deliverInitialAdminCredentials(initialAdminCredentialsFileName, admin.Username, pwd); err != nil {
+			return fmt.Errorf("deliver initial admin credentials: %w", err)
+		}
+		global.Logger.Warn("initial admin credentials written to " + initialAdminCredentialsFileName + " (mode 0600) — retrieve them, change the password after the first login, then delete the file")
 		var err error
 		admin.Password, err = utils.EncryptPassword(pwd)
 		if err != nil {

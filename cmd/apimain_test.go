@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -580,5 +581,35 @@ func TestEmergencyAdminIsolationMigrationInvalidatesExistingSessions(t *testing.
 	}
 	if version.Version != emergencyAdminIsolationVersion {
 		t.Fatalf("migration version = %d, want %d", version.Version, emergencyAdminIsolationVersion)
+	}
+}
+
+// TestDeliverInitialAdminCredentials 回归 Issue #30 26：初始凭证写入 0600
+// 权限的一次性文件，包含用户名、密码与清理指引；明文密码不再进入持久日志
+// （日志侧由 Migrate 中的 Warn 消息保证只提示文件路径）。
+func TestDeliverInitialAdminCredentials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, initialAdminCredentialsFileName)
+	pwd := "Str0ngTestPassword123"
+	if err := deliverInitialAdminCredentials(path, "admin", pwd); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("credentials file mode = %o, want 0600", perm)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(content)
+	if !strings.Contains(s, "admin") || !strings.Contains(s, pwd) {
+		t.Fatalf("credentials file missing username/password: %q", s)
+	}
+	if !strings.Contains(strings.ToLower(s), "delete this file") {
+		t.Fatal("credentials file missing cleanup instruction")
 	}
 }
