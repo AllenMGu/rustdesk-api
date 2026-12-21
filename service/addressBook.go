@@ -364,11 +364,52 @@ func (s *AddressBookService) CheckCollectionOwner(uid uint, cid uint) bool {
 	return p.UserId == uid
 }
 
-func (s *AddressBookService) BatchUpdateTags(abs []*model.AddressBook, tags []string) error {
-	ids := make([]uint, 0)
+// BatchUpdateTagsForUser updates the tags of the given address books in one
+// statement, scoped to the target user (Issue #30 finding 22): the update is
+// atomic and can never touch rows belonging to another user even if the
+// caller passes foreign row ids.
+func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, abs []*model.AddressBook, tags []string) error {
+	ids := make([]uint, 0, len(abs))
 	for _, ab := range abs {
+		if ab == nil {
+			continue
+		}
 		ids = append(ids, ab.RowId)
 	}
+	if len(ids) == 0 {
+		return nil
+	}
 	tagsv, _ := json.Marshal(tags)
-	return DB.Model(&model.AddressBook{}).Where("row_id in ?", ids).Update("tags", tagsv).Error
+	return DB.Model(&model.AddressBook{}).
+		Where("row_id in ? AND user_id = ?", ids, userId).
+		Update("tags", tagsv).Error
+}
+
+// CreateAddressBooksInTx creates the given address books in one transaction
+// (Issue #30 finding 22): entries that already exist for the same
+// user/id/collection are skipped (idempotent), any database error fails the
+// whole batch, and no partial state is ever committed. Callers must propagate
+// the error — the batch contract is all-or-nothing.
+func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, ab := range abs {
+			if ab == nil || ab.UserId == 0 {
+				continue
+			}
+			var count int64
+			if err := tx.Model(&model.AddressBook{}).
+				Where("user_id = ? AND id = ? AND collection_id = ?", ab.UserId, ab.Id, ab.CollectionId).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				// Already present: skip idempotently.
+				continue
+			}
+			if err := tx.Create(ab).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

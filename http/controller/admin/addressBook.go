@@ -7,6 +7,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
+	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 	"strconv"
@@ -135,16 +136,14 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 		}
 	}*/
 	ts := f.ToAddressBooks()
-	for _, t := range ts {
-		if t.UserId == 0 {
-			continue
-		}
-		ex := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(t.UserId, t.Id, t.CollectionId)
-		if ex.RowId == 0 {
-			service.AllService.AddressBookService.Create(t)
-		}
+	// Issue #30 finding 22: batch creation is all-or-nothing — one
+	// transaction, existing entries skipped idempotently, and every database
+	// error propagated instead of ignored (the old loop discarded Create
+	// errors and reported success even on partial failure).
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(ts); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
 	}
-
 	response.Success(c, nil)
 }
 
@@ -338,6 +337,12 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 
 	pl := int64(len(f.PeerIds))
+	// Issue #30 finding 22: bound the batch size explicitly; an unbounded
+	// list would truncate against the paginated load below.
+	if pl == 0 || pl > service.MaxPageSize {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	peers := service.AllService.PeerService.List(1, uint(pl), func(tx *gorm.DB) {
 		tx.Where("row_id in ?", f.PeerIds)
 	})
@@ -347,16 +352,19 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 
 	tags, _ := json.Marshal(f.Tags)
+	abs := make([]*model.AddressBook, 0, len(peers.Peers))
 	for _, peer := range peers.Peers {
 		ab := service.AllService.AddressBookService.FromPeer(peer)
 		ab.Tags = tags
 		ab.CollectionId = f.CollectionId
 		ab.UserId = f.UserId
-		ex := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(f.UserId, ab.Id, ab.CollectionId)
-		if ex.RowId != 0 {
-			continue
-		}
-		service.AllService.AddressBookService.Create(ab)
+		abs = append(abs, ab)
+	}
+	// Issue #30 finding 22: all-or-nothing transactional creation with error
+	// propagation (the old loop discarded Create errors).
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
 	}
 	response.Success(c, nil)
 }
