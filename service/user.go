@@ -54,6 +54,12 @@ func (us *UserService) InfoByUsernamePassword(username, password string) *model.
 			return u
 		}
 		Logger.Errorf("LDAP authentication failed, %v", err)
+		// Permission or local-user synchronization failures are not an LDAP
+		// availability event. A stale local administrator must never be issued
+		// a session when the current LDAP role could not be established.
+		if errors.Is(err, ErrLdapPermissionSyncFailed) || errors.Is(err, ErrLdapUserSyncFailed) {
+			return &model.User{}
+		}
 
 		// LDAP failures must not silently fall back to an ordinary local user
 		// with the same name. Only an existing local administrator may use its
@@ -332,7 +338,7 @@ func (us *UserService) UpdatePassword(u *model.User, password string) error {
 
 // IsAdmin 是否管理员
 func (us *UserService) IsAdmin(u *model.User) bool {
-	return u != nil && *u.IsAdmin
+	return u != nil && u.IsAdmin != nil && *u.IsAdmin
 }
 
 // RouteNames
