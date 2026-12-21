@@ -682,16 +682,25 @@ func (us *UserService) getUserCount() int64 {
 
 // UserTokenExpireTimestamp 生成用户token过期时间
 func (us *UserService) UserTokenExpireTimestamp() int64 {
-	exp := Config.App.TokenExpire
-	if exp == 0 {
-		//默认七天
-		exp = 7 * 24 * time.Hour
-	}
-	return time.Now().Add(exp).Unix()
+	// Issue #30 finding 16: the database session expiry and the JWT signature
+	// expiry share one source of truth (Config.SessionExpiry), so they can no
+	// longer diverge into "database says alive, signature says expired".
+	return time.Now().Add(Config.SessionExpiry()).Unix()
 }
 
 func (us *UserService) RefreshAccessToken(ut *model.UserToken) {
-	ut.ExpiredAt = us.UserTokenExpireTimestamp()
+	newExp := time.Now().Add(Config.SessionExpiry()).Unix()
+	// Issue #30 finding 16: a JWT signature carries a fixed expiry set at
+	// signing time. Cap the refreshed database session at that upper bound so
+	// the database never reports a session alive while the signature rejects
+	// the same token. Opaque tokens (no JWT key configured) have no signature
+	// bound and keep the full sliding window.
+	if Jwt != nil && len(Jwt.Key) > 0 {
+		if exp, ok := Jwt.Expiry(ut.Token); ok && exp.Unix() < newExp {
+			newExp = exp.Unix()
+		}
+	}
+	ut.ExpiredAt = newExp
 	// Issue #30 finding 14: surface failed session-extension writes instead
 	// of silently leaving the token with its old expiry.
 	if err := DB.Model(ut).Update("expired_at", ut.ExpiredAt).Error; err != nil {
@@ -702,7 +711,9 @@ func (us *UserService) RefreshAccessToken(ut *model.UserToken) {
 }
 
 func (us *UserService) AutoRefreshAccessToken(ut *model.UserToken) {
-	if ut.ExpiredAt-time.Now().Unix() < Config.App.TokenExpire.Milliseconds()/3000 {
+	// Issue #30 finding 16: the refresh threshold uses the same unified
+	// session expiry as the refresh itself.
+	if ut.ExpiredAt-time.Now().Unix() < Config.SessionExpiry().Milliseconds()/3000 {
 		us.RefreshAccessToken(ut)
 	}
 }

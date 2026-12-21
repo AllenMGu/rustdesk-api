@@ -252,7 +252,16 @@ func InitGlobal() {
 
 	//jwt
 	//fmt.Println(global.Config.Jwt.PrivateKey)
-	global.Jwt = jwt.NewJwt(global.Config.Jwt.Key, global.Config.Jwt.ExpireDuration)
+	// Issue #30 finding 16: the JWT signature expiry and the database session
+	// expiry share one source of truth (Config.SessionExpiry, driven by
+	// app.token-expire). A stale, explicitly different jwt.expire-duration is
+	// warned about and ignored.
+	if global.Config.Jwt.ExpireDuration != 0 &&
+		global.Config.App.TokenExpire != 0 &&
+		global.Config.Jwt.ExpireDuration != global.Config.App.TokenExpire {
+		global.Logger.Warn("jwt.expire-duration differs from app.token-expire; using app.token-expire for both the JWT signature and database sessions")
+	}
+	global.Jwt = jwt.NewJwt(global.Config.Jwt.Key, global.Config.SessionExpiry())
 	//locker
 	global.Lock = lock.NewLocal()
 

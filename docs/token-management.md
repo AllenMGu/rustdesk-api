@@ -25,3 +25,32 @@ Storing a digest instead of the plaintext token would protect sessions against d
 - Digest lookup is equality-only; any future "list tokens by value" admin feature would need the digest form.
 
 **Why deferred:** the masking DTO removes the API-level exposure that finding 06 targets. Digest storage is a defense-in-depth measure with a one-way migration and broad lookup-path changes, so it should ship as its own reviewed change with a dedicated migration test rather than riding along with this finding.
+## Session lifecycle consistency (Issue #30 finding 16)
+
+The JWT signature expiry and the database session expiry are now driven by
+a single source of truth, `Config.SessionExpiry()`:
+
+- `app.token-expire` governs **both** the `user_tokens.expired_at` session
+  expiry and the JWT `exp` claim set at signing time.
+- `jwt.expire-duration` is retained only as a legacy fallback for
+  configurations that set it alone; when both keys are set to different
+  values, startup logs a warning and `app.token-expire` wins.
+- With neither set, the historical seven-day default applies.
+
+Refresh, logout, and revocation semantics:
+
+- **Refresh** (`RefreshAccessToken`) extends the database session but caps
+  it at the JWT signature's fixed `exp` (the signature cannot be re-issued
+  without a new token). The database therefore never reports a session as
+  alive while the signature already rejects the same token. Opaque tokens
+  (no JWT key configured) have no signature bound and keep the full sliding
+  window.
+- **Logout / admin revocation** delete the database row; the API rejects
+  the session immediately even though the JWT remains cryptographically
+  valid until `exp` (stateless tokens cannot be recalled). Revocation is
+  therefore effective at the API boundary, not at the signature.
+- **hbbs verification**: hbbs validates tokens with the shared key and the
+  `exp` claim only — it cannot consult the database. The JWT `exp` is the
+  authoritative upper bound there, and API-side revocation does **not**
+  propagate to hbbs. For immediate relay-side revocation, rotate the JWT
+  key (all sessions must re-authenticate) or stop the relay service.

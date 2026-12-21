@@ -62,3 +62,20 @@ func (s *Jwt) ParseToken(tokenString string) (uint, error) {
 	}
 	return 0, err
 }
+
+// Expiry 返回已签名令牌的 ExpiresAt 声明（Issue #30 finding 16）。签名与
+// 过期校验和 ParseToken 完全一致；无法解析、签名无效或缺少过期声明时返回
+// false。数据库会话续期用它把续期上限固定在签名过期时间上，避免数据库
+// 认为会话存活而签名已经拒绝同一令牌。
+func (s *Jwt) Expiry(tokenString string) (time.Time, bool) {
+	token, err := jwt.ParseWithClaims(tokenString, &UserClaims{}, func(token *jwt.Token) (interface{}, error) {
+		return s.Key, nil
+	})
+	if err != nil {
+		return time.Time{}, false
+	}
+	if claims, ok := token.Claims.(*UserClaims); ok && token.Valid && claims.ExpiresAt != nil {
+		return claims.ExpiresAt.Time, true
+	}
+	return time.Time{}, false
+}
