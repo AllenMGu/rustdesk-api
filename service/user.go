@@ -367,6 +367,12 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 finding 15: revoke the account's sessions in the same
+		// transaction so a deleted user can never keep a live session and no
+		// orphaned token rows are left behind.
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.UserToken{}).Error; err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {

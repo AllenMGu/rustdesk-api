@@ -184,13 +184,25 @@ func (ps *PeerService) UpdateSystemInfo(peer *model.Peer) error {
 
 // Delete 删除, 同时也应该删除token
 func (ps *PeerService) Delete(u *model.Peer) error {
-	uuid := u.Uuid
-	err := DB.Delete(u).Error
-	if err != nil {
-		return err
+	if u == nil || u.RowId == 0 {
+		// Issue #30 finding 15: reject invalid device identities instead of
+		// deleting by an empty or client-chosen key.
+		return errors.New("Invalid device identity")
 	}
-	// 删除token
-	return AllService.UserService.FlushTokenByUuid(uuid)
+	uuid := strings.TrimSpace(u.Uuid)
+	// Issue #30 finding 15: the device deletion and its session revocation
+	// commit together, so a deleted device never keeps a live session and a
+	// failed revocation never leaves a deleted device behind.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&model.Peer{}, u.RowId).Error; err != nil {
+			return err
+		}
+		if uuid == "" {
+			// An empty device_uuid must not match unrelated token rows.
+			return nil
+		}
+		return tx.Where("device_uuid = ?", uuid).Delete(&model.UserToken{}).Error
+	})
 }
 
 // GetUuidListByIDs 根据ids获取uuid列表
@@ -211,13 +223,45 @@ func (ps *PeerService) GetUuidListByIDs(ids []uint) ([]string, error) {
 
 // BatchDelete 批量删除, 同时也应该删除token
 func (ps *PeerService) BatchDelete(ids []uint) error {
-	uuids, err := ps.GetUuidListByIDs(ids)
-	err = DB.Where("row_id in (?)", ids).Delete(&model.Peer{}).Error
-	if err != nil {
-		return err
+	if len(ids) == 0 {
+		return errors.New("Invalid device identity")
 	}
-	// 删除token
-	return AllService.UserService.FlushTokenByUuids(uuids)
+	clean := make([]uint, 0, len(ids))
+	seen := make(map[uint]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return errors.New("Invalid device identity")
+	}
+	// Issue #30 finding 15: the uuid lookup, the device deletion, and the
+	// session revocation run in one transaction. The previous implementation
+	// overwrote the uuid-lookup error with the delete error, so a failed
+	// lookup silently deleted devices while keeping their sessions alive.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var uuids []string
+		if err := tx.Model(&model.Peer{}).Where("row_id in (?)", clean).Pluck("uuid", &uuids).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("row_id in (?)", clean).Delete(&model.Peer{}).Error; err != nil {
+			return err
+		}
+		for _, uuid := range uuids {
+			uuid = strings.TrimSpace(uuid)
+			if uuid == "" {
+				// An empty device_uuid must not match unrelated token rows.
+				continue
+			}
+			if err := tx.Where("device_uuid = ?", uuid).Delete(&model.UserToken{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Update 更新
