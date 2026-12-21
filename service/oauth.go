@@ -94,6 +94,11 @@ var OauthCache = &sync.Map{}
 const (
 	OauthActionTypeLogin = "login"
 	OauthActionTypeBind  = "bind"
+	// OauthActionTypeBindPending marks a login paused for admin binding
+	// (Issue #30 re-review P1-3): an unbound user's OAuth login with
+	// auto-registration disabled. The polling client keeps waiting; the state
+	// is consumable by BindConfirm, which hands it back to the login flow.
+	OauthActionTypeBindPending = "bind_pending"
 )
 
 func (oci *OauthCacheItem) UpdateFromOauthUser(oauthUser *model.OauthUser) {

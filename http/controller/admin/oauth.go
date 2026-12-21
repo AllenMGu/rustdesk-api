@@ -113,9 +113,11 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "OauthExpired"))
 		return
 	}
-	// Issue #30 finding 10: binding is a BIND-state operation; the two
-	// flows must not be cross-consumed.
-	if oauthCache.Action != service.OauthActionTypeBind {
+	// Issue #30 finding 10 / re-review P1-3: binding confirmation accepts the
+	// one-time BIND state and the bind_pending state produced when an unbound
+	// user's login is paused for admin binding. Neither may be cross-consumed
+	// with the public LOGIN flow.
+	if oauthCache.Action != service.OauthActionTypeBind && oauthCache.Action != service.OauthActionTypeBindPending {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
@@ -133,10 +135,21 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 		return
 	}
 
-	// Issue #30 finding 10: consume the one-time bind state so it cannot be
-	// replayed.
-	oauthService.DeleteOauthCache(j.Code)
-	oauthCache.UserId = user.Id
+	// Issue #30 re-review P1-3: a bind_pending state belongs to a paused
+	// LOGIN. Completing the binding hands the authorization back to the
+	// polling client (set UserId, return to LOGIN) instead of discarding it,
+	// so the original client's poll can complete. A pure BIND state is still
+	// consumed one-time so it cannot be replayed.
+	if oauthCache.Action == service.OauthActionTypeBindPending {
+		oauthCache.UserId = user.Id
+		oauthCache.Action = service.OauthActionTypeLogin
+		oauthService.SetOauthCache(j.Code, oauthCache, 0)
+	} else {
+		// Issue #30 finding 10: consume the one-time bind state so it cannot
+		// be replayed.
+		oauthService.DeleteOauthCache(j.Code)
+		oauthCache.UserId = user.Id
+	}
 	response.Success(c, oauthCache.PublicView())
 }
 

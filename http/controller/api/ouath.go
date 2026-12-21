@@ -81,6 +81,13 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 	// Issue #30 finding 10: only completed LOGIN authorizations may produce
 	// a session here. A leaked or misrouted BIND state must never log
 	// anyone in through this public endpoint.
+	// Issue #30 re-review P1-3: a bind_pending state is a login paused for
+	// admin binding — the polling client keeps waiting; the state is neither
+	// discarded nor allowed to mint a session.
+	if v.Action == service.OauthActionTypeBindPending {
+		c.JSON(http.StatusOK, gin.H{"message": "Authorization in progress, please login and bind", "error": "No authed oidc is found"})
+		return nil, nil
+	}
 	if v.Action != service.OauthActionTypeLogin {
 		service.AllService.OauthService.DeleteOauthCache(q.Code)
 		response.Error(c, response.TranslateMsg(c, "OauthExpired"))
@@ -251,6 +258,12 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 			if !*oauthConfig.AutoRegister {
 				//c.String(http.StatusInternalServerError, "还未绑定用户，请先绑定")
 				oauthCache.UpdateFromOauthUser(oauthUser)
+				// Issue #30 re-review P1-3: the login is paused pending admin
+				// binding. Transition the state to bind_pending so BindConfirm
+				// can accept it and the polling client keeps waiting instead of
+				// the state being stuck in (or discarded as) login.
+				oauthCache.Action = service.OauthActionTypeBindPending
+				oauthService.SetOauthCache(cacheKey, oauthCache, 0)
 				c.Redirect(http.StatusFound, "/_admin/#/oauth/bind/"+cacheKey)
 				return
 			}

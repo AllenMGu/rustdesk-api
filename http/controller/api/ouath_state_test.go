@@ -119,3 +119,40 @@ func TestOauthQueryConsumesLoginStateOnce(t *testing.T) {
 		t.Fatal("login state survived consumption")
 	}
 }
+
+// TestOauthQueryWaitsForBindPendingState 回归 Issue #30 复审 P1-3：
+// bind_pending 是暂停等待管理员绑定的登录——公开 auth-query 端点既不得丢弃
+// 它也不得换取会话，轮询客户端保持等待（而非 OauthExpired）。
+func TestOauthQueryWaitsForBindPendingState(t *testing.T) {
+	setupOauthQueryEnv(t, "file:oauth_query_bind_pending?mode=memory&cache=shared")
+
+	user := model.User{Username: "pending-target", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := service.DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	const key = "bind-pending-query-1"
+	service.AllService.OauthService.SetOauthCache(key, &service.OauthCacheItem{
+		Action:   service.OauthActionTypeBindPending,
+		Op:       "google",
+		OpenId:   "openid-1",
+		Username: "pending-user",
+		UserId:   0, // 登录尚未完成
+	}, 5*60)
+	t.Cleanup(func() { service.AllService.OauthService.DeleteOauthCache(key) })
+
+	engine := newOauthQueryEngine()
+	w := getOauthQuery(t, engine, key)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bind_pending poll status = %d, want 200", w.Code)
+	}
+	var tokens int64
+	if err := service.DB.Model(&model.UserToken{}).Where("user_id = ?", user.Id).Count(&tokens).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tokens != 0 {
+		t.Fatal("bind_pending state produced a session via the public auth-query endpoint")
+	}
+	if service.AllService.OauthService.GetOauthCache(key) == nil {
+		t.Fatal("bind_pending state was discarded while the client is still polling")
+	}
+}
