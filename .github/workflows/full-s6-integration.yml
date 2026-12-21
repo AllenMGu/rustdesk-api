@@ -120,6 +120,17 @@ jobs:
           mkdir -p amd64/release
           CC=musl-gcc CGO_ENABLED=1 CGO_LDFLAGS="-static" \
             go build -mod=mod -ldflags "-s -w" -o amd64/release/apimain ./cmd/apimain.go
+          # Issue #30 re-review P1-6: stage the runtime resources exactly like
+          # the official packaging (build.yml) does. The integration image
+          # previously copied only the binary into amd64/release, so the API's
+          # config read (conf/config.yaml) failed inside the image and startup
+          # was aborted (config.go panics on a ReadInConfig error). conf and
+          # resources are required to boot; docs and the data/runtime dirs
+          # complete the official layout.
+          cp -ar resources amd64/release/
+          cp -ar docs amd64/release/
+          cp -ar conf amd64/release/
+          mkdir -p amd64/release/data amd64/release/runtime
 
       - name: Build Full S6 integration image
         shell: bash
@@ -198,9 +209,54 @@ jobs:
           fi
           echo "GET /api/version answered:"
           cat /tmp/api-version.json
+          # Issue #30 re-review P1-6 / finding 32: the business-level health
+          # endpoint must answer too — not merely the version endpoint. It
+          # verifies the database is migrated and reports LDAP state, so a
+          # container that booted but cannot serve is caught here.
+          if ! curl -sf http://127.0.0.1:21114/api/health >/tmp/api-health.json 2>/dev/null; then
+            echo "the real API did not answer GET /api/health" >&2
+            exit 1
+          fi
+          echo "GET /api/health answered:"
+          cat /tmp/api-health.json
           # Issue #30 re-review P1-5: judge this step's result independently.
           # `status` is not defined here (it belonged to the WebSocket step);
           # under `set -u` the old `exit "$status"` aborted with an unbound
           # variable error even on success. The `ok` guard above already fails
           # the step when the API never answered, so success exits 0.
           exit 0
+
+      - name: Build and smoke-test the Full S6 Generator image
+        # Issue #30 re-review P1-6: the release gate must also cover the
+        # Full-S6-Generator image and its business health endpoint — not only
+        # the integration image. The generator image bundles the RDGEN build
+        # service + admin web client; its /api/health must answer once booted.
+        # It reuses the staged amd64/release (conf/resources staged by the
+        # build step above), mirroring the official packaging flow.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            --build-arg BUILDARCH=amd64 \
+            --file Dockerfile_full_s6_generator \
+            --tag rustdesk-api:full-s6-generator-integration .
+          docker run --detach --name full-s6-generator-smoke \
+            --publish 127.0.0.1:21114:21114 \
+            --env RELAY=127.0.0.1:21117 \
+            --env RUSTDESK_API_JWT_KEY=integration-test-jwt-key-0123456789abcdef \
+            rustdesk-api:full-s6-generator-integration
+          trap 'docker logs full-s6-generator-smoke || true; docker rm --force full-s6-generator-smoke >/dev/null 2>&1 || true' EXIT
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:21114/api/health >/tmp/generator-health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "the Full S6 Generator image did not answer GET /api/health" >&2
+            exit 1
+          fi
+          echo "GET /api/health answered (generator image):"
+          cat /tmp/generator-health.json
