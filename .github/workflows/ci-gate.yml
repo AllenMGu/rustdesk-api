@@ -19,6 +19,10 @@ on:
       - 'v*.*.*'
       - 'test*'
   workflow_dispatch:
+  # Issue #30 re-review P1-7: callable so the release workflow (build.yml) can
+  # gate its Release/image push on this exact check suite for the same commit,
+  # instead of the two workflows racing in parallel on a tag.
+  workflow_call:
 
 permissions:
   contents: read

@@ -46,7 +46,19 @@ env:
   SKIP_DOCKER_HUB: ${{ github.event.inputs.SKIP_DOCKER_HUB || 'false' }}
   SKIP_GHCR: ${{ github.event.inputs.SKIP_GHCR || 'false' }}
 jobs:
+  # Issue #30 re-review P1-7: run the full CI release gate (the same check
+  # suite aggregated by ci-gate.yml) as part of THIS workflow, so the release
+  # below can no longer race ahead of the checks on a shared tag. build — and
+  # every downstream release/image job (deb-package, docker, release) — needs
+  # this job; GitHub skips dependents when a needed job fails OR is skipped, so
+  # any non-success gate means no Release asset and no image push.
+  ci-gate:
+    name: CI release gate (required checks)
+    uses: ./.github/workflows/ci-gate.yml
+    secrets: inherit
+
   build:
+    needs: ci-gate
     runs-on: ubuntu-latest
 
     strategy:
