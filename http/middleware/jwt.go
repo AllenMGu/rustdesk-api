@@ -28,12 +28,12 @@ func JwtAuth() gin.HandlerFunc {
 			return
 		}
 
-		user := service.AllService.UserService.InfoById(uid)
+		user, _ := service.AllService.UserService.InfoByAccessToken(token)
 		//user := &model.User{
 		//	Id:       uid,
 		//	Username: "测试用户",
 		//}
-		if user.Id == 0 {
+		if user.Id == 0 || user.Id != uid {
 			response.Fail(c, 403, response.TranslateMsg(c, "NeedLogin"))
 			c.Abort()
 			return

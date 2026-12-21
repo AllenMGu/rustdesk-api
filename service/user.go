@@ -66,15 +66,15 @@ func (us *UserService) InfoByUsernamePassword(username, password string) *model.
 		// local password as an explicitly enabled break-glass login.
 		localAdmin := us.InfoByUsername(username)
 		if !AllService.LdapService.EmergencyLocalAdminEnabled() ||
-			localAdmin.Id == 0 || localAdmin.IsAdmin == nil || !*localAdmin.IsAdmin {
+			localAdmin.Id == 0 || localAdmin.AuthSource != model.AuthSourceLocal || localAdmin.IsAdmin == nil || !*localAdmin.IsAdmin {
 			return &model.User{}
 		}
 		Logger.Warn("LDAP authentication failed; trying the local emergency administrator")
 	}
 	u := &model.User{}
 	DB.Where("username = ?", username).First(u)
-	if u.Id == 0 {
-		return u
+	if u.Id == 0 || u.AuthSource == model.AuthSourceLDAP {
+		return &model.User{}
 	}
 	ok, newHash, err := utils.VerifyPassword(u.Password, password)
 	if err != nil || !ok {
@@ -98,7 +98,17 @@ func (us *UserService) InfoByAccessToken(token string) (*model.User, *model.User
 	if ut.ExpiredAt < time.Now().Unix() {
 		return u, ut
 	}
-	DB.Where("id = ?", ut.UserId).First(u)
+	if err := DB.Where("id = ?", ut.UserId).First(u).Error; err != nil {
+		return &model.User{}, ut
+	}
+	if !us.sessionAccountAllowed(u) {
+		return &model.User{}, ut
+	}
+	// Re-read after the directory check: a concurrent revocation must not
+	// be hidden by the earlier token lookup.
+	if err := DB.Where("id = ? AND token = ? AND expired_at > ?", ut.Id, token, time.Now().Unix()).First(ut).Error; err != nil {
+		return &model.User{}, ut
+	}
 	return u, ut
 }
 
@@ -131,6 +141,17 @@ func (us *UserService) GenerateToken(u *model.User) (string, error) {
 // Login stores the session, login log, and any initial device claim together.
 // An existing device owner is preserved independently of login success.
 func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserToken, error) {
+	if u == nil || u.Id == 0 {
+		return nil, errors.New("invalid login account")
+	}
+	current := &model.User{}
+	if err := DB.First(current, u.Id).Error; err != nil {
+		return nil, err
+	}
+	if !us.sessionAccountAllowed(current) {
+		return nil, errors.New("account authorization is no longer valid")
+	}
+	*u = *current
 	token, err := us.GenerateToken(u)
 	if err != nil {
 		return nil, err
@@ -227,6 +248,7 @@ func (us *UserService) Create(u *model.User) error {
 		return errors.New("UsernameExists")
 	}
 	u.Username = us.formatUsername(u.Username)
+	u.AuthSource = model.AuthSourceLocal
 	var err error
 	u.Password, err = utils.EncryptPassword(u.Password)
 	if err != nil {
@@ -407,6 +429,7 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	user := &model.User{
 		Username: usernameUnique,
 		GroupId:  1,
+		AuthSource: model.AuthSourceOAuth,
 	}
 	oauthUser.ToUser(user, false)
 	tx.Create(user)
