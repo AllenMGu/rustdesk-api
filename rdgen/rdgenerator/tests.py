@@ -1,5 +1,6 @@
 import json
 import io
+import requests
 import zipfile
 from datetime import timedelta
 from pathlib import Path
@@ -317,6 +318,178 @@ class GeneratorPlatformDispatchTests(TestCase):
         self.assertIn("generator-android.yml/dispatches", request.args[0])
         self.assertEqual("a" * 40, request.kwargs["json"]["inputs"]["input_blob_sha"])
         self.assertTrue(request.kwargs["json"]["inputs"]["build_uuid"])
+
+
+class BuildTaskPersistenceTests(TestCase):
+    """Issue #30 finding 27: build tasks are recorded before the workflow is
+    triggered, dispatch failures leave a trace, requests are idempotent, and
+    orphaned dispatches are reconciled by the poll command."""
+
+    BASE_PAYLOAD = {
+        "platform": "android",
+        "version": "1.4.9",
+        "exename": "ExampleRustDesk",
+        "appname": "ExampleRustDesk",
+        "direction": "both",
+        "installation": "installationY",
+        "settings": "settingsY",
+        "theme": "system",
+        "themeDorO": "default",
+        "passApproveMode": "password-click",
+        "permissionsType": "custom",
+        "image_quality": "balanced",
+    }
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBRANCH="master",
+        GHBEARER="test-token",
+        ZIP_PASSWORD="test-zip-password",
+        RDGEN_INTERNAL_TOKEN="",
+        GITHUB_DISPATCH_TIMEOUT=(1, 2),
+        GITHUB_DISPATCH_STALE_SECONDS=300,
+    )
+    def _post_generator(self, client, extra=None):
+        payload = dict(self.BASE_PAYLOAD)
+        if extra:
+            payload.update(extra)
+        return client.post(
+            "/generator",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_task_is_recorded_before_dispatch_is_triggered(
+        self, upload_input_blob, post
+    ):
+        upload_input_blob.return_value = "a" * 40
+        recorded_at_dispatch = []
+
+        def dispatch_side_effect(*args, **kwargs):
+            # The task row must already exist when the workflow is triggered.
+            build_uuid = kwargs.get("json", {}).get("inputs", {}).get("build_uuid")
+            recorded_at_dispatch.append(
+                GithubRun.objects.filter(uuid=build_uuid).exists()
+            )
+            response = Mock(status_code=200)
+            response.json.return_value = {"workflow_run_id": 424242}
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        self.assertEqual([True], recorded_at_dispatch)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(424242, github_run.github_run_id)
+        self.assertIn("timeout", post.call_args.kwargs)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_connection_error_is_persisted_as_dispatch_failed(
+        self, upload_input_blob, post
+    ):
+        upload_input_blob.return_value = "a" * 40
+        post.side_effect = requests.ConnectionError("boom")
+        result = self._post_generator(self.client)
+        self.assertEqual(500, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_failed", github_run.status)
+        self.assertIn("Connection error", github_run.last_error)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_github_rejection_is_persisted_as_dispatch_failed(
+        self, upload_input_blob, post
+    ):
+        upload_input_blob.return_value = "a" * 40
+        post.return_value = Mock(status_code=422)
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_failed", github_run.status)
+        self.assertIn("HTTP 422", github_run.last_error)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_missing_workflow_run_id_is_persisted(self, upload_input_blob, post):
+        upload_input_blob.return_value = "a" * 40
+        response = Mock(status_code=200)
+        response.json.return_value = {}
+        post.return_value = response
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_failed", github_run.status)
+        self.assertIn("workflow run ID", github_run.last_error)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_idempotent_replay_returns_existing_task_without_redispatch(
+        self, upload_input_blob, post
+    ):
+        existing = GithubRun.objects.create(
+            uuid="8ddf9e50-12c5-44fd-8f45-158147beff23",
+            status="in_progress",
+            github_run_id=999,
+            platform="android",
+            filename="ExampleRustDesk",
+        )
+        result = self._post_generator(
+            self.client, {"build_uuid": existing.uuid}
+        )
+        self.assertEqual(202, result.status_code)
+        body = json.loads(result.content)
+        self.assertEqual("in_progress", body["status"])
+        self.assertEqual(existing.uuid, body["uuid"])
+        post.assert_not_called()
+        upload_input_blob.assert_not_called()
+        self.assertEqual(1, GithubRun.objects.count())
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_invalid_build_uuid_is_rejected(self, upload_input_blob, post):
+        result = self._post_generator(self.client, {"build_uuid": "not-a-uuid"})
+        self.assertEqual(400, result.status_code)
+        post.assert_not_called()
+        self.assertEqual(0, GithubRun.objects.count())
+
+    @patch(
+        "rdgenerator.management.commands.poll_github_artifacts.sync_github_run"
+    )
+    def test_orphan_dispatch_without_run_id_is_reconciled(self, sync):
+        github_run = GithubRun.objects.create(
+            uuid="11111111-2222-3333-4444-555555555555",
+            status="dispatching",
+            platform="windows",
+            filename="client",
+        )
+        GithubRun.objects.filter(pk=github_run.pk).update(
+            created_at=timezone.now() - timedelta(minutes=10)
+        )
+        call_command("poll_github_artifacts", once=True)
+        github_run.refresh_from_db()
+        self.assertEqual("dispatch_lost", github_run.status)
+        self.assertIn("no workflow run ID", github_run.last_error)
+        sync.assert_not_called()
+
+    @patch(
+        "rdgenerator.management.commands.poll_github_artifacts.sync_github_run"
+    )
+    def test_recent_dispatching_task_is_left_for_retry(self, sync):
+        github_run = GithubRun.objects.create(
+            uuid="66666666-7777-8888-9999-aaaaaaaaaaaa",
+            status="dispatching",
+            platform="windows",
+            filename="client",
+        )
+        call_command("poll_github_artifacts", once=True)
+        github_run.refresh_from_db()
+        self.assertEqual("dispatching", github_run.status)
+        sync.assert_not_called()
 
 
 class ArtifactStorageTests(SimpleTestCase):

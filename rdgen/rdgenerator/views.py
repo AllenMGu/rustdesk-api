@@ -18,6 +18,7 @@ import uuid
 import pyzipper
 from django.conf import settings as _settings
 from django.db.models import Q
+from django.utils import timezone
 from .custom_config import build_custom_config
 from .forms import GenerateForm
 from .models import GithubRun
@@ -259,6 +260,18 @@ def _apply_default_permanent_password(cleaned_data):
 
 
 @_require_internal_if_configured
+def _mark_dispatch_failed(gh_run, message):
+    """Persist a terminal state for a dispatch attempt (Issue #30 finding 27).
+
+    Failed dispatches must leave a trace: the task row already exists before
+    the workflow is triggered, so the failure is recorded on it instead of
+    vanishing with the HTTP response.
+    """
+    gh_run.status = "dispatch_failed"
+    gh_run.last_error = str(message)[:2000]
+    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+
+
 def generator_view(request):
     if request.method == 'POST':
         form, is_json = _generator_form(request)
@@ -321,7 +334,17 @@ def generator_view(request):
                     return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
                 return render(request, 'generator.html', {'form': form}, status=400)
 
-            myuuid = str(uuid.uuid4())
+            # Issue #30 finding 27: idempotent build requests. A client that
+            # re-posts the same build_uuid receives the existing task state
+            # instead of dispatching a duplicate workflow.
+            requested_uuid = (cleaned_data.get('build_uuid') or '').strip().lower()
+            if requested_uuid:
+                existing_run = GithubRun.objects.filter(uuid=requested_uuid).first()
+                if existing_run:
+                    if is_json or _wants_json(request):
+                        return JsonResponse(_build_state_json(existing_run), status=202)
+                    return _render_build_state(request, existing_run, filename, platform)
+            myuuid = requested_uuid or str(uuid.uuid4())
             full_url = _public_generator_url(request)
             try:
                 iconfile = cleaned_data.get('iconfile')
@@ -461,56 +484,140 @@ def generator_view(request):
                 'Authorization': 'Bearer '+_settings.GHBEARER,
                 'X-GitHub-Api-Version': '2026-03-10'
             }
+            # Issue #30 finding 27: persist the task BEFORE triggering the
+            # remote workflow. The dispatch call is bounded by a timeout, and
+            # every failure path records a terminal state on the task row, so
+            # failed attempts leave a trace and crash windows are reconcilable.
             new_github_run = GithubRun(
                 uuid=myuuid,
-                status="Starting generator...please wait",
+                status="dispatching",
                 platform=platform,
                 filename=filename,
             )
+            new_github_run.save()
             try:
-                response = requests.post(url, json=data, headers=headers)
-                if response.status_code == 200:
-                    github_data = response.json()
-                    new_github_run.github_run_id = github_data.get('workflow_run_id')
-                    if not new_github_run.github_run_id:
-                        Path(zip_path).unlink(missing_ok=True)
-                        return JsonResponse(
-                            {"error": "GitHub did not return a workflow run ID"},
-                            status=502,
-                        )
-                    new_github_run.status = "in_progress"
-                    new_github_run.save()
-                    Path(zip_path).unlink(missing_ok=True)
-
-                    if is_json:
-                        return JsonResponse(
-                            {
-                                "uuid": myuuid,
-                                "status": new_github_run.status,
-                                "workflow_run_id": new_github_run.github_run_id,
-                                "log_url": github_data.get('html_url'),
-                                "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
-                            },
-                            status=202,
-                        )
-                    return render(request, 'waiting.html', {'filename':filename, 'uuid':myuuid, 'status':"Starting generator...please wait", 'platform':platform, 'log_url': github_data.get('html_url')})
-                else:
-                    Path(zip_path).unlink(missing_ok=True)
-                    return JsonResponse(
-                        {
-                            "error": "GitHub rejected the start request",
-                            "github_status": response.status_code,
-                        },
-                        status=502,
-                    )
+                response = requests.post(
+                    url, json=data, headers=headers,
+                    timeout=_settings.GITHUB_DISPATCH_TIMEOUT,
+                )
             except Exception as e:
+                _mark_dispatch_failed(new_github_run, f"Connection error: {e}")
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse({"error": f"Connection error: {str(e)}"}, status=500)
+            if response.status_code != 200:
+                _mark_dispatch_failed(
+                    new_github_run,
+                    f"GitHub rejected the dispatch request (HTTP {response.status_code})",
+                )
+                Path(zip_path).unlink(missing_ok=True)
+                return JsonResponse(
+                    {
+                        "error": "GitHub rejected the start request",
+                        "github_status": response.status_code,
+                    },
+                    status=502,
+                )
+            try:
+                github_data = response.json()
+            except ValueError:
+                github_data = {}
+            new_github_run.github_run_id = github_data.get('workflow_run_id')
+            if not new_github_run.github_run_id:
+                _mark_dispatch_failed(new_github_run, "GitHub did not return a workflow run ID")
+                Path(zip_path).unlink(missing_ok=True)
+                return JsonResponse(
+                    {"error": "GitHub did not return a workflow run ID"},
+                    status=502,
+                )
+            new_github_run.status = "in_progress"
+            new_github_run.save(update_fields=["github_run_id", "status", "updated_at"])
+            Path(zip_path).unlink(missing_ok=True)
+
+            if is_json:
+                return JsonResponse(
+                    {
+                        "uuid": myuuid,
+                        "status": new_github_run.status,
+                        "workflow_run_id": new_github_run.github_run_id,
+                        "log_url": github_data.get('html_url'),
+                        "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
+                    },
+                    status=202,
+                )
+            return render(request, 'waiting.html', {'filename':filename, 'uuid':myuuid, 'status':"dispatching", 'platform':platform, 'log_url': github_data.get('html_url')})
         elif is_json:
             return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
     else:
         form = GenerateForm()
     return render(request, 'generator.html', {'form': form})
+
+BUILD_FAILURE_STATUSES = {
+    "failure",
+    "cancelled",
+    "timed_out",
+    "skipped",
+    "action_required",
+    "neutral",
+    "stale",
+    # Issue #30 finding 27: terminal states for dispatch attempts that never
+    # produced a trackable workflow run.
+    "dispatch_failed",
+    "dispatch_lost",
+}
+
+
+def _build_state_json(gh_run):
+    """Restricted JSON projection of a build task's state."""
+    log_url = ""
+    if gh_run.github_run_id:
+        log_url = (
+            f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
+            f"/actions/runs/{gh_run.github_run_id}"
+        )
+    return {
+        "uuid": str(gh_run.uuid),
+        "status": gh_run.status,
+        "log_url": log_url,
+        "poll_failures": gh_run.poll_failures,
+        "last_error": gh_run.last_error,
+        "artifacts": (
+            _artifact_payload(str(gh_run.uuid))
+            if gh_run.status == "success"
+            else []
+        ),
+    }
+
+
+def _render_build_state(request, gh_run, filename, platform):
+    log_url = ""
+    if gh_run.github_run_id:
+        log_url = (
+            f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
+            f"/actions/runs/{gh_run.github_run_id}"
+        )
+    if gh_run.status == "success":
+        return render(request, 'generated.html', {
+            'filename': filename,
+            'uuid': str(gh_run.uuid),
+            'platform': platform,
+            'artifacts': _artifact_entries(str(gh_run.uuid)),
+        })
+    if gh_run.status in BUILD_FAILURE_STATUSES:
+        return render(request, 'failure.html', {
+            'log_url': log_url,
+            'filename': filename,
+            'uuid': str(gh_run.uuid),
+            'platform': platform,
+            'status': gh_run.status,
+        })
+    return render(request, 'waiting.html', {
+        'filename': filename,
+        'uuid': str(gh_run.uuid),
+        'status': gh_run.status,
+        'platform': platform,
+        'log_url': log_url,
+    })
+
 
 @_require_internal_if_configured
 def check_for_file(request):
@@ -518,57 +625,10 @@ def check_for_file(request):
     uuid = request.GET.get('uuid')
     platform = request.GET.get('platform')
     gh_run = get_object_or_404(GithubRun, uuid=uuid)
-    github_log_url = f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions/runs/{gh_run.github_run_id}"
 
     if _wants_json(request):
-        return JsonResponse(
-            {
-                "uuid": str(gh_run.uuid),
-                "status": gh_run.status,
-                "log_url": github_log_url,
-                "poll_failures": gh_run.poll_failures,
-                "last_error": gh_run.last_error,
-                "artifacts": (
-                    _artifact_payload(str(gh_run.uuid))
-                    if gh_run.status == "success"
-                    else []
-                ),
-            }
-        )
-
-    if gh_run.status == "success":
-        return render(request, 'generated.html', {
-            'filename': filename,
-            'uuid': uuid,
-            'platform': platform,
-            'artifacts': _artifact_entries(uuid),
-        })
-        
-    elif gh_run.status in [
-        'failure',
-        'cancelled',
-        'timed_out',
-        'skipped',
-        'action_required',
-        'neutral',
-        'stale',
-    ]:
-        return render(request, 'failure.html', {
-            'log_url': github_log_url, 
-            'filename': filename, 
-            'uuid': uuid, 
-            'platform': platform,
-            'status': gh_run.status
-        })
-        
-    else:
-        return render(request, 'waiting.html', {
-            'filename': filename, 
-            'uuid': uuid, 
-            'status': gh_run.status, 
-            'platform': platform, 
-            'log_url': github_log_url
-        })
+        return JsonResponse(_build_state_json(gh_run))
+    return _render_build_state(request, gh_run, filename, platform)
 
 @_require_internal_if_configured
 def download(request):
@@ -681,7 +741,11 @@ def update_github_run(request):
     mystatus = str(data.get("status") or "")
     if not myuuid or not mystatus or len(mystatus) > 100:
         return JsonResponse({"error": "Invalid build status"}, status=400)
-    GithubRun.objects.filter(Q(uuid=myuuid)).update(status=mystatus)
+    # queryset.update() bypasses auto_now, so stamp the timestamp explicitly
+    # (Issue #30 finding 27: keep task state time-based reconciliation intact).
+    GithubRun.objects.filter(Q(uuid=myuuid)).update(
+        status=mystatus, updated_at=timezone.now()
+    )
     return HttpResponse('')
 
 def resize_and_encode_icon(imagefile):

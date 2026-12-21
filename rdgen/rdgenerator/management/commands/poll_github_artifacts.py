@@ -21,10 +21,25 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         interval = max(10, int(settings.GITHUB_POLL_INTERVAL))
-        terminal = TERMINAL_FAILURES | {"success"}
+        terminal = TERMINAL_FAILURES | {"success", "dispatch_failed", "dispatch_lost"}
         while True:
             active_runs = GithubRun.objects.exclude(status__in=terminal)
             for github_run in active_runs.iterator():
+                # Issue #30 finding 27: orphan recovery. A task that never
+                # recorded a workflow run ID (crash during dispatch) cannot be
+                # reconciled against GitHub; after the dispatch window it moves
+                # to a terminal state instead of being polled forever.
+                if not github_run.github_run_id:
+                    age = timezone.now() - github_run.created_at
+                    if age.total_seconds() > settings.GITHUB_DISPATCH_STALE_SECONDS:
+                        github_run.status = "dispatch_lost"
+                        github_run.last_error = (
+                            "Dispatch attempt lost: no workflow run ID was recorded"
+                        )
+                        github_run.save(
+                            update_fields=["status", "last_error", "updated_at"]
+                        )
+                    continue
                 age = timezone.now() - github_run.created_at
                 if age.total_seconds() > settings.GITHUB_BUILD_TIMEOUT:
                     github_run.status = "timed_out"
