@@ -12,6 +12,8 @@ from pathlib import Path
 import requests
 from django.conf import settings
 
+from .artifact_crypto import ARTIFACT_ARCHIVE_NAME, decrypt_archive
+
 logger = logging.getLogger(__name__)
 
 
@@ -285,6 +287,7 @@ def _download_artifacts(artifacts, github_run):
     token = secrets.token_hex(8)
     staging = artifact_root / f".{github_run.uuid}.{token}.download"
     archive_path = artifact_root / f".{github_run.uuid}.{token}.zip"
+    encrypted_path = artifact_root / f".{github_run.uuid}.{token}.aes.zip"
     marker_temp = destination / f"{COMPLETION_MARKER}.{token}.tmp"
     staging.mkdir()
     saved = set()
@@ -326,51 +329,68 @@ def _download_artifacts(artifacts, github_run):
                             target.write(chunk)
 
                 # Issue #30 finding 28: integrity check against GitHub's
-                # digest before extracting anything.
+                # digest before extracting or decrypting anything.
                 _verify_archive_digest(archive_path, artifact)
 
-                with zipfile.ZipFile(archive_path) as archive:
-                    outputs = [
-                        member
-                        for member in archive.infolist()
-                        if not member.is_dir()
-                        and _valid_output_for_run(
-                            Path(member.filename).name, github_run
-                        )
-                    ]
-                    # Issue #30 finding 28: bound extraction before writing —
-                    # declared sizes, per-file/total capacity, zip-bomb ratio.
-                    _check_extraction_limits(outputs)
-                    total_written = 0
-                    for member in outputs:
-                        name = Path(member.filename).name
-                        if name in saved:
+                try:
+                    with zipfile.ZipFile(archive_path) as outer_archive:
+                        encrypted_members = [
+                            member
+                            for member in outer_archive.infolist()
+                            if not member.is_dir()
+                            and member.filename == ARTIFACT_ARCHIVE_NAME
+                        ]
+                        if len(encrypted_members) != 1:
                             raise ValueError(
-                                f"GitHub artifact contains duplicate output {name}"
+                                "GitHub artifact must contain exactly one encrypted build archive"
                             )
-                        output = staging / name
+                        # Issue #30 finding 28: bound the encrypted-archive
+                        # extraction before writing — declared size and
+                        # zip-bomb ratio (encrypted payloads are incompressible,
+                        # so the ratio bound stays meaningful).
+                        _check_extraction_limits(encrypted_members)
+                        # Issue #30 finding 28: streamed write with a counter —
+                        # defense against forged zip headers.
                         written = 0
-                        with archive.open(member) as source, output.open(
-                            "wb"
-                        ) as target:
+                        with (
+                            outer_archive.open(encrypted_members[0], "r") as source,
+                            encrypted_path.open("wb") as target,
+                        ):
                             while chunk := source.read(1024 * 1024):
                                 written += len(chunk)
-                                total_written += len(chunk)
-                                if (
-                                    written > MAX_EXTRACTED_BYTES_PER_FILE
-                                    or total_written > MAX_TOTAL_EXTRACTED_BYTES
-                                ):
+                                if written > MAX_EXTRACTED_BYTES_PER_FILE:
                                     raise ValueError(
                                         "GitHub artifact extraction exceeds the capacity limit"
                                     )
                                 target.write(chunk)
-                        saved.add(name)
-            except (zipfile.BadZipFile, EOFError) as exc:
-                raise ValueError(
-                    "GitHub artifact is not a valid ZIP archive"
-                ) from exc
+                except (zipfile.BadZipFile, EOFError) as exc:
+                    raise ValueError(
+                        "GitHub artifact is not a valid ZIP archive"
+                    ) from exc
+
+                try:
+                    names = decrypt_archive(
+                        encrypted_path,
+                        staging,
+                        github_run.uuid,
+                        settings.ZIP_PASSWORD,
+                        validate_name=lambda name: _valid_output_for_run(name, github_run),
+                    )
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        f"GitHub artifact decryption failed: {exc}"
+                    ) from exc
+
+                duplicates = saved.intersection(names)
+                if duplicates:
+                    raise ValueError(
+                        "GitHub artifact contains duplicate output "
+                        + ", ".join(sorted(duplicates))
+                    )
+                saved.update(names)
             finally:
                 archive_path.unlink(missing_ok=True)
+                encrypted_path.unlink(missing_ok=True)
 
         required = _required_output_names(github_run)
         missing = required - saved
@@ -396,9 +416,9 @@ def _download_artifacts(artifacts, github_run):
         return sorted(saved)
     finally:
         archive_path.unlink(missing_ok=True)
+        encrypted_path.unlink(missing_ok=True)
         marker_temp.unlink(missing_ok=True)
         shutil.rmtree(staging, ignore_errors=True)
-
 
 def sync_github_run(github_run):
     if not github_run.github_run_id:
