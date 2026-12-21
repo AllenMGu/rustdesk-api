@@ -531,7 +531,11 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 				return ErrOauthAdminAutoLinkRestricted, user
 			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
-			DB.Create(ut)
+			// Issue #30 finding 14: a failed link write must fail the
+			// registration instead of reporting success without a binding.
+			if err := DB.Create(ut).Error; err != nil {
+				return err, user
+			}
 			return nil, user
 		}
 	}
@@ -541,7 +545,6 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	// pooled connections.
 	username := us.formatUsername(oauthUser.Username)
 	usernameUnique := us.GenerateUsernameByOauth(username)
-	tx := DB.Begin()
 	ut = &model.UserThird{}
 	ut.FromOauthUser(0, oauthUser, oauthType, op)
 	user := &model.User{
@@ -550,14 +553,22 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 		AuthSource: model.AuthSourceOAuth,
 	}
 	oauthUser.ToUser(user, false)
-	tx.Create(user)
-	if user.Id == 0 {
-		tx.Rollback()
-		return errors.New("OauthRegisterFailed"), user
+	// Issue #30 finding 14: the account and its OAuth binding are created in
+	// one transaction with error propagation; a partial registration (user
+	// without binding, or a swallowed commit failure) is never reported as
+	// success.
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		if user.Id == 0 {
+			return errors.New("OauthRegisterFailed")
+		}
+		ut.UserId = user.Id
+		return tx.Create(ut).Error
+	}); err != nil {
+		return err, user
 	}
-	ut.UserId = user.Id
-	tx.Create(ut)
-	tx.Commit()
 	return nil, user
 }
 
@@ -675,7 +686,13 @@ func (us *UserService) UserTokenExpireTimestamp() int64 {
 
 func (us *UserService) RefreshAccessToken(ut *model.UserToken) {
 	ut.ExpiredAt = us.UserTokenExpireTimestamp()
-	DB.Model(ut).Update("expired_at", ut.ExpiredAt)
+	// Issue #30 finding 14: surface failed session-extension writes instead
+	// of silently leaving the token with its old expiry.
+	if err := DB.Model(ut).Update("expired_at", ut.ExpiredAt).Error; err != nil {
+		if Logger != nil {
+			Logger.WithError(err).Warn("failed to extend session expiration")
+		}
+	}
 }
 
 func (us *UserService) AutoRefreshAccessToken(ut *model.UserToken) {
