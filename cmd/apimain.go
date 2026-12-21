@@ -355,7 +355,11 @@ func DatabaseAutoUpdate() error {
 	}
 
 	if !db.Migrator().HasTable(&model.Version{}) {
-		return Migrate(uint(version))
+		// Issue #30 re-review P1-8: do not return directly — fall through so
+		// ensureInitialAdmin runs on the fresh-install path too.
+		if err := Migrate(uint(version)); err != nil {
+			return err
+		}
 	} else {
 		//查找最后一个version
 		var v model.Version
@@ -384,6 +388,15 @@ func DatabaseAutoUpdate() error {
 		if v.Version < 246 {
 			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null")
 		}
+	}
+	// Issue #30 re-review P1-8: initial admin creation runs on EVERY startup
+	// (idempotent, keyed on the absence of the "admin" account), so a restart
+	// after a failed first-run credential/admin write re-creates the admin
+	// instead of leaving the deployment without one. Migrate is skipped on
+	// restart once the version is recorded, which is exactly the gap this
+	// closes.
+	if err := ensureInitialAdmin(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -507,64 +520,97 @@ func Migrate(version uint) error {
 	}); err != nil {
 		return fmt.Errorf("save database version: %w", err)
 	}
-	//如果是初次则创建一个默认用户
-	var vc int64
-	global.DB.Model(&model.Version{}).Count(&vc)
-	if vc == 1 {
-		localizer := global.Localizer("")
-		defaultGroup, _ := localizer.LocalizeMessage(&i18n.Message{
-			ID: "DefaultGroup",
-		})
-		group := &model.Group{
-			Name: defaultGroup,
-			Type: model.GroupTypeDefault,
-		}
-		service.AllService.GroupService.Create(group)
-
-		shareGroup, _ := localizer.LocalizeMessage(&i18n.Message{
-			ID: "ShareGroup",
-		})
-		groupShare := &model.Group{
-			Name: shareGroup,
-			Type: model.GroupTypeShare,
-		}
-		service.AllService.GroupService.Create(groupShare)
-		//是true
-		is_admin := true
-		admin := &model.User{
-			Username:   "admin",
-			AuthSource: model.AuthSourceLocal,
-			Nickname:   "Admin",
-			Status:     model.COMMON_STATUS_ENABLE,
-			IsAdmin:    &is_admin,
-			GroupId:    1,
-		}
-
-		// 生成随机密码
-		// Issue #30 finding 26: 8 chars was too weak for an initial admin
-		// credential; a generation failure must never create an admin with an
-		// empty password hash.
-		pwd := utils.RandomString(20)
-		if pwd == "" {
-			return fmt.Errorf("failed to generate a secure initial admin password")
-		}
-		// The plaintext password is delivered via a 0600 file — never written
-		// to the persistent log (Issue #30 finding 26).
-		if err := deliverInitialAdminCredentials(initialAdminCredentialsFileName, admin.Username, pwd); err != nil {
-			return fmt.Errorf("deliver initial admin credentials: %w", err)
-		}
-		global.Logger.Warn("initial admin credentials written to " + initialAdminCredentialsFileName + " (mode 0600) — retrieve them, change the password after the first login, then delete the file")
-		var err error
-		admin.Password, err = utils.EncryptPassword(pwd)
-		if err != nil {
-			global.Logger.Fatalf("failed to generate admin password: %v", err)
-		}
-		if err := global.DB.Create(admin).Error; err != nil {
-			return fmt.Errorf("create default admin: %w", err)
-		}
-	}
+	// Issue #30 re-review P1-8: initial admin/group creation moved out of
+	// Migrate into ensureInitialAdmin (called by DatabaseAutoUpdate on every
+	// startup), so a failed first-run write is safely retryable instead of
+	// being skipped by the version-row-count gate.
 	return nil
 
+}
+
+// ensureInitialAdmin creates the initial administrator exactly once and is
+// safe to retry (Issue #30 re-review P1-8). The previous logic keyed initial
+// creation on the version-row count (vc == 1) inside Migrate: if the version
+// committed but the credential/admin write then failed, the Version table
+// already existed, so DatabaseAutoUpdate skipped Migrate on restart
+// (v.Version was no longer < version) and the deployment was left without any
+// administrator. Keying on the actual absence of the "admin" account makes
+// initialization idempotent and retryable: a restart after a failed write
+// re-creates the admin, and an existing admin is never duplicated.
+func ensureInitialAdmin() error {
+	var adminCount int64
+	if err := global.DB.Model(&model.User{}).Where("username = ?", "admin").Count(&adminCount).Error; err != nil {
+		return fmt.Errorf("check initial admin: %w", err)
+	}
+	if adminCount > 0 {
+		return nil
+	}
+	localizer := global.Localizer("")
+	defaultGroup, _ := localizer.LocalizeMessage(&i18n.Message{
+		ID: "DefaultGroup",
+	})
+	if err := ensureGroup(defaultGroup, model.GroupTypeDefault); err != nil {
+		return err
+	}
+	shareGroup, _ := localizer.LocalizeMessage(&i18n.Message{
+		ID: "ShareGroup",
+	})
+	if err := ensureGroup(shareGroup, model.GroupTypeShare); err != nil {
+		return err
+	}
+	isAdmin := true
+	admin := &model.User{
+		Username:   "admin",
+		AuthSource: model.AuthSourceLocal,
+		Nickname:   "Admin",
+		Status:     model.COMMON_STATUS_ENABLE,
+		IsAdmin:    &isAdmin,
+		GroupId:    1,
+	}
+	// Issue #30 finding 26: a generation failure must never create an admin
+	// with an empty password hash.
+	pwd := utils.RandomString(20)
+	if pwd == "" {
+		return fmt.Errorf("failed to generate a secure initial admin password")
+	}
+	// The plaintext password is delivered via a 0600 file — never written to
+	// the persistent log (Issue #30 finding 26).
+	if err := deliverInitialAdminCredentials(initialAdminCredentialsFileName, admin.Username, pwd); err != nil {
+		return fmt.Errorf("deliver initial admin credentials: %w", err)
+	}
+	global.Logger.Warn("initial admin credentials written to " + initialAdminCredentialsFileName + " (mode 0600) — retrieve them, change the password after the first login, then delete the file")
+	var err error
+	admin.Password, err = utils.EncryptPassword(pwd)
+	if err != nil {
+		// Issue #30 re-review P1-8: return (not Fatalf) so the failure is
+		// retryable — a restart re-creates the admin instead of aborting here.
+		return fmt.Errorf("generate admin password: %w", err)
+	}
+	if err := global.DB.Create(admin).Error; err != nil {
+		return fmt.Errorf("create default admin: %w", err)
+	}
+	return nil
+}
+
+// ensureGroup creates a group only when one with the same name does not exist,
+// so retrying initial initialization never duplicates groups (Issue #30
+// re-review P1-8).
+func ensureGroup(name string, groupType int) error {
+	var count int64
+	if err := global.DB.Model(&model.Group{}).Where("name = ?", name).Count(&count).Error; err != nil {
+		return fmt.Errorf("check group %q: %w", name, err)
+	}
+	if count > 0 {
+		return nil
+	}
+	group := &model.Group{
+		Name: name,
+		Type: groupType,
+	}
+	if err := service.AllService.GroupService.Create(group); err != nil {
+		return fmt.Errorf("create group %q: %w", name, err)
+	}
+	return nil
 }
 
 // Backfill v268 releases by the exact device ID recorded in the audit. Only an

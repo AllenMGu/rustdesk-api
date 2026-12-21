@@ -635,3 +635,60 @@ func TestDeliverInitialAdminCredentials(t *testing.T) {
 		t.Fatalf("overwritten credentials file mode = %o, want 0600", perm)
 	}
 }
+
+// TestInitialAdminRetryAfterWriteFailure 回归 Issue #30 复审 P1-8：首次初始化的
+// 凭证/管理员写入失败后，重启必须能安全重试并恰好创建一个可用初始管理员。
+// 修复前：版本号先于管理员创建提交，写入失败后重启时 Migrate 因版本已记录而
+// 跳过、vc==1 门禁也失效——部署将永远没有管理员。
+func TestInitialAdminRetryAfterWriteFailure(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:initial_admin_retry?mode=memory&cache=shared")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 让凭证写入失败：指向一个不存在的目录。
+	origFile := initialAdminCredentialsFileName
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), "missing", "creds.txt")
+	defer func() { initialAdminCredentialsFileName = origFile }()
+
+	// 首次启动：版本提交但凭证写入失败 → 返回错误，且没有管理员。
+	if err := DatabaseAutoUpdate(); err == nil {
+		t.Fatal("first run must fail when the credentials file cannot be written")
+	}
+	var admins int64
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 0 {
+		t.Fatalf("admin must not exist after a failed first run, got %d", admins)
+	}
+
+	// 修复（凭证路径可用）后重启：必须重试并恰好创建一个可用管理员。
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), "creds.txt")
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("restart after repair must succeed: %v", err)
+	}
+	var admin model.User
+	must(db.Where("username = ?", "admin").First(&admin).Error)
+	if admin.Password == "" {
+		t.Fatal("initial admin must have a usable (non-empty) password hash")
+	}
+	if admin.IsAdmin == nil || !*admin.IsAdmin {
+		t.Fatal("initial admin must be an administrator")
+	}
+
+	// 幂等：再次启动不得重复创建管理员（也不重复建组）。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("idempotent restart must succeed: %v", err)
+	}
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 1 {
+		t.Fatalf("restart must not duplicate the initial admin, got %d", admins)
+	}
+	var groups int64
+	must(db.Model(&model.Group{}).Count(&groups).Error)
+	if groups > 2 {
+		t.Fatalf("restart must not duplicate groups, got %d", groups)
+	}
+}
