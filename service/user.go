@@ -373,6 +373,11 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.UserToken{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 finding 24: revoke the account's peer shares in the same
+		// transaction — a deleted user must not leave reachable shares.
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.ShareRecord{}).Error; err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {

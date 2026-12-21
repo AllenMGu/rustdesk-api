@@ -1,11 +1,46 @@
 package service
 
 import (
+	"errors"
+
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
 type ShareRecordService struct {
+}
+
+// Share lifecycle constants (Issue #30 finding 24). Shares expire by
+// default; permanence requires explicit authorization.
+const (
+	// DefaultShareExpireSeconds is the lifetime applied to shares that do
+	// not request an explicit expiry.
+	DefaultShareExpireSeconds int64 = 24 * 3600
+
+	// PermanentShareExpire is the stored value for an explicitly authorized
+	// permanent share; 0 keeps the existing SharedPeer consumption semantics.
+	PermanentShareExpire int64 = 0
+)
+
+// NormalizeShareExpiry resolves the share lifetime (Issue #30 finding 24):
+// a negative expiry is rejected, permanence requires the explicit
+// authorization flag (and cannot be combined with an explicit expiry), and
+// an omitted expiry defaults to DefaultShareExpireSeconds instead of
+// silently creating a permanent share.
+func NormalizeShareExpiry(permanent bool, expire int64) (int64, error) {
+	if expire < 0 {
+		return 0, errors.New("share expire must not be negative")
+	}
+	if permanent && expire > 0 {
+		return 0, errors.New("permanent shares cannot carry an explicit expire")
+	}
+	if permanent {
+		return PermanentShareExpire, nil
+	}
+	if expire == 0 {
+		return DefaultShareExpireSeconds, nil
+	}
+	return expire, nil
 }
 
 // InfoById 根据用户id取用户信息

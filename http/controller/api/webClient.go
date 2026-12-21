@@ -211,6 +211,14 @@ func (i *WebClient) SharedPeer(c *gin.Context) {
 		response.Fail(c, 101, "share not found")
 		return
 	}
+	// Issue #30 finding 24: revocation policy — a share is only valid while
+	// its owner account is enabled. Disabled (or deleted) owners lose their
+	// shares immediately, without waiting for expiry.
+	owner := service.AllService.UserService.InfoById(sr.UserId)
+	if owner == nil || owner.Id == 0 || owner.Status != model.COMMON_STATUS_ENABLE {
+		response.Fail(c, 101, "share not found")
+		return
+	}
 	if sr.Expire != 0 {
 		//判断是否过期,created_at + expire > now
 		ca := time.Time(sr.CreatedAt)

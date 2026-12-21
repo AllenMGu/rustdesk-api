@@ -306,7 +306,16 @@ func (ct *AddressBook) ShareByWebClient(c *gin.Context) {
 	}
 	m := f.ToShareRecord()
 	m.UserId = u.Id
-	err := service.AllService.AddressBookService.ShareByWebClient(m)
+	// Issue #30 finding 24: shares expire by default; permanence requires
+	// the explicit authorization flag. Invalid combinations are parameter
+	// errors instead of silently permanent shares.
+	expire, err := service.NormalizeShareExpiry(f.Permanent, m.Expire)
+	if err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
+		return
+	}
+	m.Expire = expire
+	err = service.AllService.AddressBookService.ShareByWebClient(m)
 	if err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
