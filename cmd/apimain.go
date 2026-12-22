@@ -442,6 +442,7 @@ func Migrate(version uint) error {
 	}
 	err := global.DB.AutoMigrate(
 		&model.Version{},
+		&model.InitializationMarker{},
 		&model.User{},
 		&model.UserToken{},
 		&model.EmergencyAuthAudit{},
@@ -540,13 +541,42 @@ func Migrate(version uint) error {
 // initialization idempotent and retryable: a restart after a failed write
 // re-creates the admin, and an existing admin is never duplicated.
 func ensureInitialAdmin() error {
+	// Issue #30 re-review b3b7138e P1-D: gate on the persisted initialization
+	// marker, not on the admin account's existence. Once first-run
+	// initialization has completed, a restart must never recreate the default
+	// admin (with freshly written credentials) even if an operator has since
+	// removed or renamed it. The marker is recorded only after provisioning,
+	// so a failed first run stays retryable.
+	var markers int64
+	if err := global.DB.Model(&model.InitializationMarker{}).Count(&markers).Error; err != nil {
+		return fmt.Errorf("check initialization marker: %w", err)
+	}
+	if markers > 0 {
+		return nil
+	}
 	var adminCount int64
 	if err := global.DB.Model(&model.User{}).Where("username = ?", "admin").Count(&adminCount).Error; err != nil {
 		return fmt.Errorf("check initial admin: %w", err)
 	}
-	if adminCount > 0 {
-		return nil
+	if adminCount == 0 {
+		if err := provisionInitialAdmin(); err != nil {
+			return err
+		}
 	}
+	// Record completion. This also covers the crash window between admin
+	// creation and marker recording (admin exists, marker absent -> record it,
+	// create nothing). If this write fails the marker stays absent and the
+	// next startup retries safely.
+	if err := global.DB.Create(&model.InitializationMarker{Id: 1}).Error; err != nil {
+		return fmt.Errorf("record initialization marker: %w", err)
+	}
+	return nil
+}
+
+// provisionInitialAdmin creates the default groups, the initial admin account,
+// and delivers its credentials. Called only when no initial admin exists and no
+// initialization marker has been recorded (Issue #30 re-review b3b7138e P1-D).
+func provisionInitialAdmin() error {
 	localizer := global.Localizer("")
 	defaultGroup, _ := localizer.LocalizeMessage(&i18n.Message{
 		ID: "DefaultGroup",

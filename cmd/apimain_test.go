@@ -692,3 +692,41 @@ func TestInitialAdminRetryAfterWriteFailure(t *testing.T) {
 		t.Fatalf("restart must not duplicate groups, got %d", groups)
 	}
 }
+
+// TestInitialAdminNotRecreatedAfterDeletion 回归 Issue #30 复审 b3b7138e P1-D：
+// 首次初始化已完成（标记已持久化）后，管理员按管理要求删除默认账号，重启
+// 不得重建该管理员、不得生成新凭证。修复前：创建条件只看 admin 用户名是否
+// 存在，已删除的默认账号会在重启时被重新创建并再次写出明文凭证。
+func TestInitialAdminNotRecreatedAfterDeletion(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:initial_admin_no_recreate?mode=memory&cache=shared")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 首次启动：创建管理员并持久化初始化标记。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	var admin model.User
+	must(db.Where("username = ?", "admin").First(&admin).Error)
+
+	// 管理员按管理要求删除默认账号，并取走/删除凭证文件。
+	must(db.Delete(&model.User{}, admin.Id).Error)
+	must(os.Remove(initialAdminCredentialsFileName))
+
+	// 重启：初始化已完成（标记存在）——不重建管理员、不再写凭证。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("restart after admin removal must succeed: %v", err)
+	}
+	var admins int64
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 0 {
+		t.Fatalf("removed default admin must not be recreated, got %d", admins)
+	}
+	if _, err := os.Stat(initialAdminCredentialsFileName); !os.IsNotExist(err) {
+		t.Fatal("restart must not regenerate the initial credentials file")
+	}
+}
