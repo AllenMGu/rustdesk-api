@@ -449,6 +449,7 @@ func Migrate(version uint) error {
 		&model.EmergencyAuthAudit{},
 		&model.Tag{},
 		&model.AddressBook{},
+		&model.AddressBookSyncSnapshot{},
 		&model.Peer{},
 		&model.Group{},
 		&model.UserThird{},

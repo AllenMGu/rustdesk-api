@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
@@ -63,6 +64,29 @@ func (s *AddressBookService) AddAddressBook(ab *model.AddressBook) error {
 // truncated — the client never saw the omitted rows.
 const LegacyAddressBookSyncLimit = 1000
 
+// ErrLegacySyncSnapshotMissing marks a legacy write-back that has no recorded
+// read snapshot for the user (Issue #30 re-review fef88f63 P1). The deletion
+// scope cannot be confirmed without the snapshot; the endpoint surfaces this
+// error as a re-sync prompt instead of inferring deletions from write-back-time
+// row numbers.
+var ErrLegacySyncSnapshotMissing = errors.New("legacy sync snapshot missing; re-fetch the address book before syncing")
+
+// RecordLegacySyncSnapshot stores the row ids returned by a legacy address-book
+// GET as the user's sync snapshot (overwritten on every read). The write-back
+// deletes exactly "snapshot − payload" from it.
+func (s *AddressBookService) RecordLegacySyncSnapshot(userId uint, rowIds []uint) error {
+	var snapshot model.AddressBookSyncSnapshot
+	err := DB.Where("user_id = ?", userId).First(&snapshot).Error
+	if err == nil {
+		snapshot.RowIds = rowIds
+		return DB.Save(&snapshot).Error
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	return DB.Create(&model.AddressBookSyncSnapshot{UserId: userId, RowIds: rowIds}).Error
+}
+
 func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId uint) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		return s.updateAddressBookTx(tx, abs, userId)
@@ -86,6 +110,17 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 	//1. 获取数据库中的数据（仅限该用户的默认集合）
 	var dbABs []*model.AddressBook
 	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&dbABs).Error; err != nil {
+		return err
+	}
+	// Issue #30 re-review fef88f63 P1: load the read snapshot up front — without
+	// it the deletion scope cannot be confirmed, so the whole write-back is
+	// refused (re-sync prompt) instead of inferring deletions from write-back-time
+	// row numbers. No upsert runs for an unconfirmable sync.
+	var snapshot model.AddressBookSyncSnapshot
+	if err := tx.Where("user_id = ?", userId).First(&snapshot).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrLegacySyncSnapshotMissing
+		}
 		return err
 	}
 	//2. 比较peers和数据库中的数据
@@ -138,34 +173,29 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 			}
 		}
 	}
-	//2.4 删除（仅限默认集合中不在本次同步载荷内的行）
-	// Issue #30 re-review 1e6504d0 P1-2: restrict deletion to rows the client's
-	// snapshot provably contained. The legacy GET returns the first cap rows in
-	// row_id order, so the client's snapshot never contained a row newer than
-	// the last row it kept. A raw "delete everything absent from the payload"
-	// removes rows the client never saw; re-selecting the current first-cap
-	// window on every write-back is additionally not retry-safe — after the
-	// first application a row beyond the snapshot moves into the window, so a
-	// duplicate submission deletes it too (1001 rows, client saw 1000 and
-	// deleted 1, posted 999; the retry then also deletes row 1001). Delete a
-	// row absent from the payload only when its row_id is at most the maximum
-	// row_id present in the payload; rows newer than that were never in the
-	// client's read — or cannot be confirmed to have been — and are always
-	// preserved.
-	payloadMaxRowId := uint(0)
+	//2.4 删除（仅限客户端本次读取快照中、且不在载荷内的行）
+	// Issue #30 re-review fef88f63 P1: 删除范围以该用户最近一次旧版 GET 记录的
+	// 快照为准——快照 − 载荷 = 客户端显式删除的行。截断读取不会暴露快照外的
+	// 行；同一请求重试时快照不变、删除范围不变（幂等）；读取之后新增的行不在
+	// 快照内、一律保留；删除最新行/清空末行仍可确认、照常执行。此前按"写回时
+	// 既有行的最大 row_id"推断的实现在混合增删重试时会扩大范围（首次新增的
+	// 设备在重试时变成已有行，把快照外的行暴露进删除范围）。无快照时无法确认
+	// 删除范围——拒绝推断，返回 ErrLegacySyncSnapshotMissing 提示重新同步。
+	keptRowIds := make(map[uint]struct{}, len(aBIds))
 	for id := range aBIds {
-		if dbAB, ok := dbABIds[id]; ok && dbAB.RowId > payloadMaxRowId {
-			payloadMaxRowId = dbAB.RowId
+		if dbAB, ok := dbABIds[id]; ok {
+			keptRowIds[dbAB.RowId] = struct{}{}
 		}
 	}
-	for id, dbAB := range dbABIds {
-		if _, ok := aBIds[id]; ok {
+	deleteRowIds := make([]uint, 0, len(snapshot.RowIds))
+	for _, rid := range snapshot.RowIds {
+		if _, kept := keptRowIds[rid]; kept {
 			continue
 		}
-		if dbAB.RowId > payloadMaxRowId {
-			continue
-		}
-		if err := tx.Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
+		deleteRowIds = append(deleteRowIds, rid)
+	}
+	if len(deleteRowIds) > 0 {
+		if err := tx.Where("row_id IN ? AND user_id = ? AND collection_id = ?", deleteRowIds, userId, 0).
 			Delete(&model.AddressBook{}).Error; err != nil {
 			return err
 		}

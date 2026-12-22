@@ -7,7 +7,11 @@ package model
 // 274：新增 initialization_markers 表并回填存量库标记（Issue #30 复审
 // 1e6504d0 P1-1）。273 → 273 会让迁移整体跳过，旧库将缺少新表，启动时
 // ensureInitialAdmin 查询该表直接报错终止。
-const DatabaseVersion = 274
+//
+// 275：新增 address_book_sync_snapshots 表（Issue #30 复审 fef88f63 P1）——
+// 旧版地址簿写回的删除范围以 GET 记录的快照为准，存量库升级后由 AutoMigrate
+// 建表；无快照的写回拒绝并提示重新同步。
+const DatabaseVersion = 275
 
 type Version struct {
 	IdModel

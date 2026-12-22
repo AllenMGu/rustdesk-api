@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -10,9 +11,42 @@ import (
 func setupABSycTestEnv(t *testing.T, dsn string) {
 	t.Helper()
 	setupLoginTestEnv(t, dsn)
-	if err := DB.AutoMigrate(&model.AddressBook{}, &model.Tag{}); err != nil {
+	if err := DB.AutoMigrate(&model.AddressBook{}, &model.AddressBookSyncSnapshot{}, &model.Tag{}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// recordClientReadSnapshot 模拟旧版 GET：按 row_id 序读取用户默认集合的前
+// cap 条并记录为同步快照——与 Ab 处理器为真实客户端所做的一致。
+func recordClientReadSnapshot(t *testing.T, userId uint) {
+	t.Helper()
+	var readRows []model.AddressBook
+	if err := DB.Where("user_id = ? AND collection_id = 0", userId).
+		Order("row_id ASC").Limit(LegacyAddressBookSyncLimit).Find(&readRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	rowIds := make([]uint, 0, len(readRows))
+	for _, r := range readRows {
+		rowIds = append(rowIds, r.RowId)
+	}
+	if err := (&AddressBookService{}).RecordLegacySyncSnapshot(userId, rowIds); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fetchIDSet 返回用户默认集合的全部设备 id（排序），用于核对写回前后的集合。
+func fetchIDSet(t *testing.T, userId uint) []string {
+	t.Helper()
+	var books []model.AddressBook
+	if err := DB.Where("user_id = ? AND collection_id = 0", userId).
+		Order("id ASC").Find(&books).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(books))
+	for _, b := range books {
+		ids = append(ids, b.Id)
+	}
+	return ids
 }
 
 // TestLegacyAddressBookSyncIsolatedToDefaultCollection 回归 Issue #30 12：
@@ -59,6 +93,7 @@ func TestLegacyAddressBookSyncIsolatedToDefaultCollection(t *testing.T) {
 		{Id: "peer-b0", Username: "new-b0", Hostname: "host-b0", Platform: "Windows", CollectionId: 99},
 		{Id: "peer-new", Username: "new-n", Hostname: "host-n", Platform: "Windows", CollectionId: 99, RowId: 777},
 	}
+	recordClientReadSnapshot(t, user.Id)
 	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +176,8 @@ func TestLegacyAddressBookSyncDoesNotTouchOtherUsers(t *testing.T) {
 	if err := DB.Create(&model.AddressBook{Id: "bob-peer", UserId: bob.Id, CollectionId: 0, Username: "b", Hostname: "h", Platform: "Windows"}).Error; err != nil {
 		t.Fatal(err)
 	}
+	// alice 先 GET（空地址簿 → 空快照），再回传空载荷。
+	recordClientReadSnapshot(t, alice.Id)
 	if err := (&AddressBookService{}).UpdateAddressBook(nil, alice.Id); err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +210,8 @@ func TestLegacyAddressBookSyncAtomicRollbackOnTagFailure(t *testing.T) {
 		{Id: "peer-existing", Username: "updated-a", Hostname: "host-a", Platform: "Windows"},
 		{Id: "peer-new", Username: "new-n", Hostname: "host-n", Platform: "Windows"},
 	}
+	// 客户端先 GET（读到 peer-existing），再回传载荷。
+	recordClientReadSnapshot(t, user.Id)
 	// 新增标签会触发注入的失败。
 	if err := (&AddressBookService{}).UpdateAddressBookAndTags(payload, user.Id, map[string]uint{"tag-new": 6}); err == nil {
 		t.Fatal("expected the tag write failure to propagate")
@@ -215,6 +254,7 @@ func TestLegacyAddressBookSyncNoMisdeletionAboveLimit(t *testing.T) {
 			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
 		})
 	}
+	recordClientReadSnapshot(t, user.Id)
 	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +304,7 @@ func TestLegacyAddressBookSyncTruncatedSnapshotKeepsUnseenRow(t *testing.T) {
 	if len(payload) != LegacyAddressBookSyncLimit-1 {
 		t.Fatalf("payload size = %d, want %d", len(payload), LegacyAddressBookSyncLimit-1)
 	}
+	recordClientReadSnapshot(t, user.Id)
 	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
 		t.Fatal(err)
 	}
@@ -327,6 +368,8 @@ func TestLegacyAddressBookSyncDuplicateSubmissionRetrySafe(t *testing.T) {
 		})
 	}
 	svc := &AddressBookService{}
+	// 客户端先 GET（读到前 1000 条），再连续两次回传同一载荷。
+	recordClientReadSnapshot(t, user.Id)
 	// 首次提交。
 	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
 		t.Fatal(err)
@@ -355,5 +398,176 @@ func TestLegacyAddressBookSyncDuplicateSubmissionRetrySafe(t *testing.T) {
 	}
 	if peer1000 != 1 {
 		t.Fatal("peer-1000 (never shown to the client) must survive duplicate submissions")
+	}
+}
+
+// equalStringSlices 比较两个有序字符串切片。
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestLegacyAddressBookSyncMixedAddDeleteRetryIsIdempotent 回归 Issue #30 复审
+// fef88f63 P1：混合增删 + 原样重试。首次写回新增的设备在重试时变成"已有行"，
+// 按"写回时既有行的最大 row_id"推断删除范围的旧逻辑会扩大范围、误删客户端
+// 从未读到的行。快照语义：删除范围 = 快照 − 载荷，重试时快照不变、范围不变，
+// 快照外的行始终保留。
+func TestLegacyAddressBookSyncMixedAddDeleteRetryIsIdempotent(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_mixed_retry?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1 // 1001
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 客户端读取前 1000 条（快照），删除 peer-500，同时新增一台设备。
+	recordClientReadSnapshot(t, user.Id)
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		if i == 500 {
+			continue // 客户端删除的行
+		}
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	payload = append(payload, &model.AddressBook{
+		Id: "peer-new-mixed", Username: "new-mixed", Hostname: "host-new-mixed", Platform: "Windows",
+	})
+	svc := &AddressBookService{}
+	// 首次写回：删除 peer-500、新增 peer-new-mixed。
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	idsAfterFirst := fetchIDSet(t, user.Id)
+	// 原样重试：快照不变 → 删除范围不变（peer-500 已不存在，为空操作）；
+	// peer-new-mixed 此时已是"已有行"，但不会扩大快照。
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	idsAfterRetry := fetchIDSet(t, user.Id)
+	if len(idsAfterFirst) != total {
+		t.Fatalf("ids after first write-back = %d, want %d", len(idsAfterFirst), total)
+	}
+	if !equalStringSlices(idsAfterFirst, idsAfterRetry) {
+		t.Fatalf("device ID set changed after retry:\n first = %v\n retry = %v", idsAfterFirst, idsAfterRetry)
+	}
+	set := map[string]bool{}
+	for _, id := range idsAfterRetry {
+		set[id] = true
+	}
+	if set["peer-500"] {
+		t.Fatal("peer-500 (deleted by the client) should be removed")
+	}
+	if !set["peer-1000"] {
+		t.Fatal("peer-1000 (outside the snapshot) must survive mixed add/delete retries")
+	}
+	if !set["peer-new-mixed"] {
+		t.Fatal("peer-new-mixed (added by the client) should exist")
+	}
+}
+
+// TestLegacyAddressBookSyncDeletingLastRowIsApplied 回归 Issue #30 复审
+// fef88f63 P1：完整读取 3 条后仅回传前 2 条——第 3 条（最新行）必须被删除。
+// 快照确认客户端读到过该行；旧"既有行最大 row_id"逻辑会把它保留。
+func TestLegacyAddressBookSyncDeletingLastRowIsApplied(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_last_row?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if err := DB.Create(&model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	recordClientReadSnapshot(t, user.Id)
+	payload := []*model.AddressBook{
+		{Id: "peer-1", Username: "user-1", Hostname: "host-1", Platform: "Windows"},
+		{Id: "peer-2", Username: "user-2", Hostname: "host-2", Platform: "Windows"},
+	}
+	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	ids := fetchIDSet(t, user.Id)
+	if !equalStringSlices(ids, []string{"peer-1", "peer-2"}) {
+		t.Fatalf("deleting the last row was not applied: %v", ids)
+	}
+}
+
+// TestLegacyAddressBookSyncClearingSingleRowIsApplied 回归 Issue #30 复审
+// fef88f63 P1：仅有 1 条时回传空集合——该条必须被删除（快照确认客户端读到过）。
+func TestLegacyAddressBookSyncClearingSingleRowIsApplied(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_clear_single?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{
+		Id: "peer-only", UserId: user.Id, CollectionId: 0,
+		Username: "user-only", Hostname: "host-only", Platform: "Windows",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	recordClientReadSnapshot(t, user.Id)
+	if err := (&AddressBookService{}).UpdateAddressBook([]*model.AddressBook{}, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("clearing the single-row address book was not applied, count = %d", count)
+	}
+}
+
+// TestLegacyAddressBookSyncWithoutSnapshotRefuses 回归 Issue #30 复审 fef88f63 P1：
+// 未记录快照（客户端未先 GET）时无法确认删除范围——拒绝写回并返回重新同步
+// 提示，不按写回时行号推断删除；整体拒绝不产生任何行变更。
+func TestLegacyAddressBookSyncWithoutSnapshotRefuses(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_no_snapshot?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if err := DB.Create(&model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := []*model.AddressBook{
+		{Id: "peer-1", Username: "user-1", Hostname: "host-1", Platform: "Windows"},
+	}
+	err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id)
+	if !errors.Is(err, ErrLegacySyncSnapshotMissing) {
+		t.Fatalf("err = %v, want ErrLegacySyncSnapshotMissing (re-sync prompt)", err)
+	}
+	// 写回被整体拒绝：不增、不改、不删任何行。
+	ids := fetchIDSet(t, user.Id)
+	if !equalStringSlices(ids, []string{"peer-1", "peer-2"}) {
+		t.Fatalf("refused write-back must not change rows: %v", ids)
 	}
 }

@@ -35,6 +35,19 @@ func (a *Ab) Ab(c *gin.Context) {
 	// Issue #30 re-review P1-4: share the cap constant with the write-back's
 	// misdeletion guard so GET truncation and write-back deletion stay in sync.
 	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, service.LegacyAddressBookSyncLimit)
+	// Issue #30 re-review fef88f63 P1: record this read's rows as the user's
+	// legacy-sync snapshot. The write-back deletes exactly "snapshot − payload"
+	// from it, so truncated reads never expose unseen rows and retries stay
+	// idempotent. A recording failure aborts the read: serving a list without a
+	// snapshot would leave the next write-back unable to confirm its scope.
+	rowIds := make([]uint, 0, len(al.AddressBooks))
+	for _, ab := range al.AddressBooks {
+		rowIds = append(rowIds, ab.RowId)
+	}
+	if err := service.AllService.AddressBookService.RecordLegacySyncSnapshot(user.Id, rowIds); err != nil {
+		response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
+	}
 	tags := service.AllService.TagService.ListByUserIdAndCollectionId(user.Id, 0)
 
 	tagColors := map[string]uint{}
