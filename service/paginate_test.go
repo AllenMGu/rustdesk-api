@@ -94,3 +94,31 @@ func TestPaginateBehavior(t *testing.T) {
 		t.Fatalf("expected empty page 4, got %d rows", len(page4))
 	}
 }
+
+// TestPaginateExtremePageNoOverflow 回归 Issue #30 复审 P2-3：64 位平台上
+// 极大页码（page >= 2^63 时 int64(page) 为负；(page-1)*pageSize 在超过
+// maxInt64/pageSize 后回绕）产生的负偏移会绕过饱和检查、以负 OFFSET 到达
+// 驱动。修复后任何极大页码都直接饱和到有效偏移边界，不产生负值。
+func TestPaginateExtremePageNoOverflow(t *testing.T) {
+	extremePages := []uint{
+		1 << 63, // int64(page) 恰好为最小负数
+		(1 << 63) + 12345,
+		^uint(0), // uint 最大值
+	}
+	for _, pageSize := range []uint{1, 10, 1000} {
+		for _, page := range extremePages {
+			sql := paginateSQL(t, page, pageSize)
+			if strings.Contains(sql, "OFFSET -") || strings.Contains(sql, "LIMIT -") {
+				t.Fatalf("negative LIMIT/OFFSET generated for page=%d pageSize=%d: %s", page, pageSize, sql)
+			}
+			if !strings.Contains(sql, "OFFSET 2147483647") {
+				t.Fatalf("page=%d pageSize=%d did not saturate into the valid offset bound: %s", page, pageSize, sql)
+			}
+		}
+	}
+	// 钳制边界本身不产生溢出：maxSafePage 之内的页码照常计算。
+	sql := paginateSQL(t, 2147484, 1000) // (2147484-1)*1000 = 2147483000 <= MaxInt32
+	if strings.Contains(sql, "OFFSET -") || !strings.Contains(sql, "OFFSET 2147483000") {
+		t.Fatalf("boundary page computed incorrectly: %s", sql)
+	}
+}

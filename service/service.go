@@ -86,9 +86,21 @@ func Paginate(page, pageSize uint) func(db *gorm.DB) *gorm.DB {
 		if pageSize > MaxPageSize {
 			pageSize = MaxPageSize
 		}
-		offset := (int64(page) - 1) * int64(pageSize)
-		if offset > maxPaginationOffset {
+		// Issue #30 re-review P2-3: bound the offset computation itself so it
+		// cannot overflow int64. On 64-bit platforms page can reach uint max,
+		// where int64(page) turns negative for page >= 2^63, and the product
+		// (page-1)*pageSize wraps for page beyond maxInt64/pageSize; a wrapped
+		// (negative) product slips past the saturation check below and would
+		// reach the driver as a negative OFFSET. Pages beyond the largest page
+		// whose offset still fits saturate directly to the same bound.
+		var offset int64
+		if page > uint(maxPaginationOffset/int64(pageSize))+1 {
 			offset = maxPaginationOffset
+		} else {
+			offset = (int64(page) - 1) * int64(pageSize)
+			if offset > maxPaginationOffset {
+				offset = maxPaginationOffset
+			}
 		}
 		limit := int64(pageSize)
 		if remaining := maxPaginationOffset - offset; limit > remaining {
