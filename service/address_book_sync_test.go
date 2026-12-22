@@ -216,3 +216,67 @@ func TestLegacyAddressBookSyncNoMisdeletionAboveLimit(t *testing.T) {
 		t.Fatalf("rows after sync = %d, want %d (no misdeletion for a cap-sized payload)", count, total)
 	}
 }
+
+// TestLegacyAddressBookSyncTruncatedSnapshotKeepsUnseenRow 回归 Issue #30 复审
+// P1-C（b3b7138e 轮）：服务端行数超过 GET 上限时，客户端只能看到前 cap 条
+// （row_id 序）。客户端删除其中一条可见行后回传 cap-1 条——原始差集会删除
+// 2 条（含一条客户端从未见过的行）。修复后仅可见窗口（前 cap 条）内的行可被
+// 删除，窗口外的行（客户端从未见到）始终保留。
+func TestLegacyAddressBookSyncTruncatedSnapshotKeepsUnseenRow(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_truncated?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1 // 1001
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 客户端看到前 LegacyAddressBookSyncLimit 条（peer-0..peer-999，row_id 序），
+	// 删除 peer-500 后回传其余 999 条。
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit-1)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		if i == 500 {
+			continue // 客户端删除的行
+		}
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if len(payload) != LegacyAddressBookSyncLimit-1 {
+		t.Fatalf("payload size = %d, want %d", len(payload), LegacyAddressBookSyncLimit-1)
+	}
+	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	// 最终 1000 条：peer-500（客户端删除）被移除，peer-1000（可见窗口外、
+	// 客户端从未见到）保留。
+	var count int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != int64(total)-1 {
+		t.Fatalf("rows after sync = %d, want %d (only the client-deleted row removed)", count, int64(total)-1)
+	}
+	var deleted int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ? AND id = ?", user.Id, "peer-500").Count(&deleted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 0 {
+		t.Fatal("peer-500 (deleted by the client) should be removed")
+	}
+	var unseen int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ? AND id = ?", user.Id, fmt.Sprintf("peer-%d", total-1)).Count(&unseen).Error; err != nil {
+		t.Fatal(err)
+	}
+	if unseen != 1 {
+		t.Fatal("peer-1000 (beyond the visible window) must be preserved")
+	}
+}

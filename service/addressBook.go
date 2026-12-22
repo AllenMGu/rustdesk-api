@@ -5,6 +5,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
+	"sort"
 	"strings"
 )
 
@@ -139,18 +140,36 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 		}
 	}
 	//2.4 删除（仅限默认集合中不在本次同步载荷内的行）
-	// Issue #30 re-review P1-4: skip the destructive step for cap-sized
-	// (possibly truncated) payloads. The legacy GET caps at
-	// LegacyAddressBookSyncLimit rows, so a payload at the cap may omit
-	// rows the client never saw; deleting them would be misdeletion.
-	if len(abs) < LegacyAddressBookSyncLimit {
-		for id, dbAB := range dbABIds {
-			if _, ok := aBIds[id]; !ok {
-				if err := tx.Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
-					Delete(&model.AddressBook{}).Error; err != nil {
-					return err
-				}
-			}
+	// Issue #30 re-review P1-C (b3b7138e round): the legacy GET truncates at
+	// LegacyAddressBookSyncLimit rows in row_id order, so the client's snapshot
+	// covers at most the first cap rows. A raw "delete everything absent from
+	// the payload" would also remove rows beyond the cap that the client never
+	// saw (1001 server rows, client saw 1000, deleted 1, posted 999 → the raw
+	// diff deletes 2, including the unseen row). Restrict deletion to the
+	// visible window: a row absent from the payload is deleted only when it is
+	// within the first cap rows by row_id; rows beyond that window were never
+	// shown to the client and are always preserved.
+	byRowId := make([]*model.AddressBook, len(dbABs))
+	copy(byRowId, dbABs)
+	sort.Slice(byRowId, func(i, j int) bool { return byRowId[i].RowId < byRowId[j].RowId })
+	visibleCount := len(byRowId)
+	if visibleCount > LegacyAddressBookSyncLimit {
+		visibleCount = LegacyAddressBookSyncLimit
+	}
+	visible := make(map[uint]struct{}, visibleCount)
+	for _, ab := range byRowId[:visibleCount] {
+		visible[ab.RowId] = struct{}{}
+	}
+	for id, dbAB := range dbABIds {
+		if _, ok := aBIds[id]; ok {
+			continue
+		}
+		if _, seen := visible[dbAB.RowId]; !seen {
+			continue
+		}
+		if err := tx.Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
+			Delete(&model.AddressBook{}).Error; err != nil {
+			return err
 		}
 	}
 	return nil
@@ -166,6 +185,11 @@ func (s *AddressBookService) List(page, pageSize uint, where func(tx *gorm.DB)) 
 	}
 	tx.Count(&res.Total)
 	tx.Scopes(Paginate(page, pageSize))
+	// Issue #30 re-review P1-C (b3b7138e round): order the listing
+	// deterministically so the legacy GET's truncation (first cap rows by
+	// row_id) matches the visible-window deletion in updateAddressBookTx —
+	// the write-back must know exactly which rows the client could have seen.
+	tx.Order("row_id ASC")
 	tx.Find(&res.AddressBooks)
 	return
 }
