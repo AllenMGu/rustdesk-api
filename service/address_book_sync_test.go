@@ -17,7 +17,9 @@ func setupABSycTestEnv(t *testing.T, dsn string) {
 }
 
 // recordClientReadSnapshot 模拟旧版 GET：按 row_id 序读取用户默认集合的前
-// cap 条并记录为同步快照——与 Ab 处理器为真实客户端所做的一致。
+// cap 条设备、按 name 序读取前 1000 个标签，并记录为最新一次读取——与 Ab
+// 处理器为真实客户端所做的一致（Issue #30 复审 576786b1 P1：读取历史含设备
+// 与标签）。
 func recordClientReadSnapshot(t *testing.T, userId uint) {
 	t.Helper()
 	var readRows []model.AddressBook
@@ -29,7 +31,16 @@ func recordClientReadSnapshot(t *testing.T, userId uint) {
 	for _, r := range readRows {
 		rowIds = append(rowIds, r.RowId)
 	}
-	if err := (&AddressBookService{}).RecordLegacySyncSnapshot(userId, rowIds); err != nil {
+	var readTags []model.Tag
+	if err := DB.Where("user_id = ? AND collection_id = 0", userId).
+		Order("name ASC").Limit(1000).Find(&readTags).Error; err != nil {
+		t.Fatal(err)
+	}
+	tagNames := make([]string, 0, len(readTags))
+	for _, tg := range readTags {
+		tagNames = append(tagNames, tg.Name)
+	}
+	if err := (&AddressBookService{}).RecordLegacySyncSnapshot(userId, rowIds, tagNames); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -569,5 +580,289 @@ func TestLegacyAddressBookSyncWithoutSnapshotRefuses(t *testing.T) {
 	ids := fetchIDSet(t, user.Id)
 	if !equalStringSlices(ids, []string{"peer-1", "peer-2"}) {
 		t.Fatalf("refused write-back must not change rows: %v", ids)
+	}
+}
+
+// fetchTagNames 返回用户默认集合的全部标签名（排序），用于核对写回前后的标签集合。
+func fetchTagNames(t *testing.T, userId uint) []string {
+	t.Helper()
+	var tags []model.Tag
+	if err := DB.Where("user_id = ? AND collection_id = 0", userId).
+		Order("name ASC").Find(&tags).Error; err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(tags))
+	for _, tg := range tags {
+		names = append(names, tg.Name)
+	}
+	return names
+}
+
+// TestLegacyAddressBookSyncCrossClientInterleavedReadRefuses 回归 Issue #30 复审
+// 576786b1 P1-1：同账号另一客户端在编辑客户端的读取与写回之间再 GET 一次（覆盖
+// 读取历史），旧请求的原样重试不得误删编辑客户端从未读到的行。冲突检测后整笔
+// 写回被拒绝，设备 ID 集合保持不变。
+func TestLegacyAddressBookSyncCrossClientInterleavedReadRefuses(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_cross_client?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1 // 1001
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 客户端 A 读取前 1000 条，删除 peer-500，同时新增 peer-new-A。
+	recordClientReadSnapshot(t, user.Id)
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		if i == 500 {
+			continue
+		}
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	payload = append(payload, &model.AddressBook{
+		Id: "peer-new-A", Username: "new-A", Hostname: "host-new-A", Platform: "Windows",
+	})
+	svc := &AddressBookService{}
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	idsAfterFirst := fetchIDSet(t, user.Id)
+	// 客户端 B（同账号）再 GET 一次：此时 peer-1000（rid 1001）已进入前 1000，
+	// B 的读取覆盖了 A 的读取历史。
+	recordClientReadSnapshot(t, user.Id)
+	// A 原样重试旧请求：读取历史冲突（B 的读取暗示删除 peer-1000，A 的读取不
+	// 暗示）→ 整笔写回被拒绝。
+	err := svc.UpdateAddressBook(payload, user.Id)
+	if !errors.Is(err, ErrLegacySyncScopeConflict) {
+		t.Fatalf("err = %v, want ErrLegacySyncScopeConflict (cross-client conflict)", err)
+	}
+	// 设备 ID 集合与首次写回后一致：peer-1000（A 从未读到）未被误删。
+	idsAfterRetry := fetchIDSet(t, user.Id)
+	if !equalStringSlices(idsAfterFirst, idsAfterRetry) {
+		t.Fatalf("device ID set changed after refused cross-client retry:\n before = %v\n after = %v", idsAfterFirst, idsAfterRetry)
+	}
+	set := map[string]bool{}
+	for _, id := range idsAfterRetry {
+		set[id] = true
+	}
+	if !set["peer-1000"] {
+		t.Fatal("peer-1000 (never read by the editing client) must survive the cross-client interleaved retry")
+	}
+	if !set["peer-new-A"] {
+		t.Fatal("peer-new-A (added by the editing client) should exist")
+	}
+}
+
+// TestLegacyAddressBookSyncRetryAfterRefreshRefuses 回归 Issue #30 复审 576786b1
+// P1-1：同一会话刷新（再执行一次 GET）后，原样重试旧请求不得误删刷新后才进入
+// 可见窗口、但旧请求从未读到的行。冲突检测拒绝整笔写回。
+func TestLegacyAddressBookSyncRetryAfterRefreshRefuses(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_refresh_retry?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1 // 1001
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A 读取前 1000 条，删除 peer-500，回传 999 条。
+	recordClientReadSnapshot(t, user.Id)
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit-1)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		if i == 500 {
+			continue
+		}
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	svc := &AddressBookService{}
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	idsAfterFirst := fetchIDSet(t, user.Id) // 1000 条
+	// A 刷新（再执行一次 GET）：peer-1000（rid 1001）此时已进入前 1000。
+	recordClientReadSnapshot(t, user.Id)
+	// A 原样重试旧请求：读取历史冲突 → 拒绝。
+	err := svc.UpdateAddressBook(payload, user.Id)
+	if !errors.Is(err, ErrLegacySyncScopeConflict) {
+		t.Fatalf("err = %v, want ErrLegacySyncScopeConflict (post-refresh stale retry)", err)
+	}
+	idsAfterRetry := fetchIDSet(t, user.Id)
+	if !equalStringSlices(idsAfterFirst, idsAfterRetry) {
+		t.Fatalf("device ID set changed after refused post-refresh retry:\n before = %v\n after = %v", idsAfterFirst, idsAfterRetry)
+	}
+	set := map[string]bool{}
+	for _, id := range idsAfterRetry {
+		set[id] = true
+	}
+	if !set["peer-1000"] {
+		t.Fatal("peer-1000 must survive the post-refresh retry of the stale request")
+	}
+}
+
+// TestLegacyAddressBookSyncTagTruncationRoundTrip 回归 Issue #30 复审 576786b1
+// P1-2：标签数量超过 GET 上限时客户端只能读到前 1000 个；原样回传不得删除客户端
+// 从未见过的第 1001 个标签。
+func TestLegacyAddressBookSyncTagTruncationRoundTrip(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_tag_trunc?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := 1001
+	tags := make([]*model.Tag, 0, total)
+	for i := 0; i < total; i++ {
+		tags = append(tags, &model.Tag{
+			UserId: user.Id, CollectionId: 0,
+			Name: fmt.Sprintf("tag-%04d", i), Color: uint(i),
+		})
+	}
+	if err := DB.CreateInBatches(tags, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 客户端读取前 1000 个（tag-0000..tag-0999）并原样回传。
+	recordClientReadSnapshot(t, user.Id)
+	payloadTags := map[string]uint{}
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		payloadTags[fmt.Sprintf("tag-%04d", i)] = uint(i)
+	}
+	if err := (&TagService{}).UpdateTags(user.Id, payloadTags); err != nil {
+		t.Fatal(err)
+	}
+	// 全部 1001 个标签保留：tag-1000（从未见过）不被删除。
+	names := fetchTagNames(t, user.Id)
+	if len(names) != total {
+		t.Fatalf("tags after sync = %d, want %d (truncated read must not delete the unseen tag)", len(names), total)
+	}
+	set := map[string]bool{}
+	for _, n := range names {
+		set[n] = true
+	}
+	if !set["tag-1000"] {
+		t.Fatal("tag-1000 (never shown to the client) must be preserved")
+	}
+}
+
+// TestLegacyAddressBookSyncTagAddedAfterReadPreserved 回归 Issue #30 复审
+// 576786b1 P1-2：客户端读取之后另一客户端新增标签，旧请求的写回不得删除该编辑
+// 客户端从未读到的标签。
+func TestLegacyAddressBookSyncTagAddedAfterReadPreserved(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_tag_added?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t1", Color: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t2", Color: 2}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A 读取（t1、t2）。
+	recordClientReadSnapshot(t, user.Id)
+	// B 新增 t3。
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t3", Color: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A 按所读回传 {t1, t2}（更新 t1 颜色）。
+	if err := (&TagService{}).UpdateTags(user.Id, map[string]uint{"t1": 10, "t2": 2}); err != nil {
+		t.Fatal(err)
+	}
+	names := fetchTagNames(t, user.Id)
+	if !equalStringSlices(names, []string{"t1", "t2", "t3"}) {
+		t.Fatalf("tag set after sync = %v, want [t1 t2 t3] (t3 added after the read must survive)", names)
+	}
+	var t1 model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "t1").First(&t1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if t1.Color != 10 {
+		t.Fatalf("t1 color = %d, want 10", t1.Color)
+	}
+}
+
+// TestLegacyAddressBookSyncConflictRollsBackDevicesAndTags 回归 Issue #30 复审
+// 576786b1 P1-1/P1-2：读取历史发生冲突时整笔写回被拒绝——设备与标签变更一并
+// 回滚（UpAb 联合事务），不出现部分提交。
+func TestLegacyAddressBookSyncConflictRollsBackDevicesAndTags(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_conflict_rollback?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{Id: "peer-a", UserId: user.Id, CollectionId: 0, Username: "orig-a", Hostname: "host-a", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{Id: "peer-b", UserId: user.Id, CollectionId: 0, Username: "orig-b", Hostname: "host-b", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t1", Color: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t2", Color: 2}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A 读取（peer-a、peer-b；t1、t2）。
+	recordClientReadSnapshot(t, user.Id)
+	// B（同账号）新增 peer-c + t3，随后执行一次 GET。
+	if err := DB.Create(&model.AddressBook{Id: "peer-c", UserId: user.Id, CollectionId: 0, Username: "orig-c", Hostname: "host-c", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "t3", Color: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	recordClientReadSnapshot(t, user.Id)
+	// A 按所读回传（peer-a、peer-b；t1、t2），更新 peer-a 用户名与 t1 颜色。
+	// 读取历史冲突（B 的读取暗示删除 peer-c，A 的读取不暗示）→ 整笔写回被拒绝。
+	payload := []*model.AddressBook{
+		{Id: "peer-a", Username: "new-a", Hostname: "host-a", Platform: "Windows"},
+		{Id: "peer-b", Username: "orig-b", Hostname: "host-b", Platform: "Windows"},
+	}
+	err := (&AddressBookService{}).UpdateAddressBookAndTags(payload, user.Id, map[string]uint{"t1": 10, "t2": 2})
+	if !errors.Is(err, ErrLegacySyncScopeConflict) {
+		t.Fatalf("err = %v, want ErrLegacySyncScopeConflict", err)
+	}
+	// 整体回滚：peer-a 保持原用户名、peer-c 仍在；t1 颜色不变、t3 仍在。
+	var peerA model.AddressBook
+	if err := DB.Where("user_id = ? AND id = ?", user.Id, "peer-a").First(&peerA).Error; err != nil {
+		t.Fatal(err)
+	}
+	if peerA.Username != "orig-a" {
+		t.Fatalf("peer-a username = %q, want orig-a (rolled back)", peerA.Username)
+	}
+	var t1 model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "t1").First(&t1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if t1.Color != 1 {
+		t.Fatalf("t1 color = %d, want 1 (rolled back)", t1.Color)
+	}
+	ids := fetchIDSet(t, user.Id)
+	if !equalStringSlices(ids, []string{"peer-a", "peer-b", "peer-c"}) {
+		t.Fatalf("device set = %v, want [peer-a peer-b peer-c]", ids)
+	}
+	names := fetchTagNames(t, user.Id)
+	if !equalStringSlices(names, []string{"t1", "t2", "t3"}) {
+		t.Fatalf("tag set = %v, want [t1 t2 t3]", names)
 	}
 }

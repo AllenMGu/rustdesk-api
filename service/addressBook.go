@@ -1,11 +1,13 @@
 package service
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
+	"slices"
 	"strings"
 )
 
@@ -64,27 +66,100 @@ func (s *AddressBookService) AddAddressBook(ab *model.AddressBook) error {
 // truncated — the client never saw the omitted rows.
 const LegacyAddressBookSyncLimit = 1000
 
-// ErrLegacySyncSnapshotMissing marks a legacy write-back that has no recorded
-// read snapshot for the user (Issue #30 re-review fef88f63 P1). The deletion
-// scope cannot be confirmed without the snapshot; the endpoint surfaces this
-// error as a re-sync prompt instead of inferring deletions from write-back-time
-// row numbers.
+// ErrLegacySyncSnapshotMissing marks a legacy write-back whose payload matches
+// no recorded read for the user (Issue #30 re-review fef88f63 P1, extended in
+// 576786b1 P1-1). The deletion scope cannot be confirmed; the endpoint surfaces
+// this error as a re-sync prompt instead of inferring deletions.
 var ErrLegacySyncSnapshotMissing = errors.New("legacy sync snapshot missing; re-fetch the address book before syncing")
 
-// RecordLegacySyncSnapshot stores the row ids returned by a legacy address-book
-// GET as the user's sync snapshot (overwritten on every read). The write-back
-// deletes exactly "snapshot − payload" from it.
-func (s *AddressBookService) RecordLegacySyncSnapshot(userId uint, rowIds []uint) error {
+// ErrLegacySyncScopeConflict marks a legacy write-back whose matching recorded
+// reads disagree on the deletion scope (Issue #30 re-review 576786b1 P1-1).
+// This happens when another client's read interleaved between the editing
+// client's read and its write-back: the scope cannot be confirmed, so the
+// write-back is refused with a re-sync prompt instead of risking deletion of
+// rows the editing client never saw.
+var ErrLegacySyncScopeConflict = errors.New("legacy sync reads conflict; re-fetch the address book before syncing")
+
+// LegacySyncReadHistoryLimit bounds how many recent legacy reads are kept per
+// user for write-back conflict detection (Issue #30 re-review 576786b1 P1).
+const LegacySyncReadHistoryLimit = 5
+
+// RecordLegacySyncSnapshot records one legacy address-book read — the device
+// row ids and tag names the GET returned — as the newest entry of the user's
+// read history (Issue #30 re-review 576786b1 P1). The history is bounded to
+// LegacySyncReadHistoryLimit entries. Write-backs confirm their deletion scope
+// against these reads.
+func (s *AddressBookService) RecordLegacySyncSnapshot(userId uint, rowIds []uint, tagNames []string) error {
 	var snapshot model.AddressBookSyncSnapshot
 	err := DB.Where("user_id = ?", userId).First(&snapshot).Error
-	if err == nil {
-		snapshot.RowIds = rowIds
-		return DB.Save(&snapshot).Error
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
-	return DB.Create(&model.AddressBookSyncSnapshot{UserId: userId, RowIds: rowIds}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		snapshot = model.AddressBookSyncSnapshot{UserId: userId}
+	}
+	read := model.LegacySyncRead{RowIds: rowIds, TagNames: tagNames}
+	snapshot.Reads = append([]model.LegacySyncRead{read}, snapshot.Reads...)
+	if len(snapshot.Reads) > LegacySyncReadHistoryLimit {
+		snapshot.Reads = snapshot.Reads[:LegacySyncReadHistoryLimit]
+	}
+	return DB.Save(&snapshot).Error
+}
+
+// confirmLegacySyncDeletions computes the deletable ids a legacy write-back may
+// act on, given the user's recorded reads (Issue #30 re-review 576786b1 P1).
+// `candidateLists` holds, per recorded read, the ids that read returned (device
+// row ids or tag names); `kept` holds the ids the payload retains that exist in
+// the database; `existing` holds the ids currently in the database.
+//
+// Per read, the candidate scope is the read's ids minus the ids the payload
+// retains, restricted to ids that still exist (ids already gone are no-ops, so
+// an older read's already-applied deletions converge with the current one). All
+// recorded reads must agree on that scope: agreement means every recent read
+// implies the same deletion, so the scope is confirmed. Disagreement means an
+// interleaved read (another client's) changed the implied scope, so it is
+// refused (ErrLegacySyncScopeConflict) rather than risking deletion of rows the
+// editing client never saw. No recorded reads at all means the scope cannot be
+// confirmed (ErrLegacySyncSnapshotMissing).
+func confirmLegacySyncDeletions[T cmp.Ordered](candidateLists [][]T, kept map[T]struct{}, existing map[T]struct{}) ([]T, error) {
+	if len(candidateLists) == 0 {
+		return nil, ErrLegacySyncSnapshotMissing
+	}
+	var confirmed map[T]struct{}
+	for i, candidates := range candidateLists {
+		scope := make(map[T]struct{})
+		for _, c := range candidates {
+			if _, k := kept[c]; k {
+				continue
+			}
+			if _, e := existing[c]; e {
+				scope[c] = struct{}{}
+			}
+		}
+		if i == 0 {
+			confirmed = scope
+		} else if !sameIdSet(confirmed, scope) {
+			return nil, ErrLegacySyncScopeConflict
+		}
+	}
+	out := make([]T, 0, len(confirmed))
+	for c := range confirmed {
+		out = append(out, c)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func sameIdSet[T comparable](a, b map[T]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId uint) error {
@@ -173,26 +248,31 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 			}
 		}
 	}
-	//2.4 删除（仅限客户端本次读取快照中、且不在载荷内的行）
-	// Issue #30 re-review fef88f63 P1: 删除范围以该用户最近一次旧版 GET 记录的
-	// 快照为准——快照 − 载荷 = 客户端显式删除的行。截断读取不会暴露快照外的
-	// 行；同一请求重试时快照不变、删除范围不变（幂等）；读取之后新增的行不在
-	// 快照内、一律保留；删除最新行/清空末行仍可确认、照常执行。此前按"写回时
-	// 既有行的最大 row_id"推断的实现在混合增删重试时会扩大范围（首次新增的
-	// 设备在重试时变成已有行，把快照外的行暴露进删除范围）。无快照时无法确认
-	// 删除范围——拒绝推断，返回 ErrLegacySyncSnapshotMissing 提示重新同步。
+	//2.4 删除（仅限读取历史确认、且不在载荷内的行）
+	// Issue #30 re-review 576786b1 P1-1: 删除范围对照用户"读取历史"确认，而非
+	// 单一被覆盖的快照。一次读取与载荷匹配，当且仅当载荷保留（且存在）的行都在
+	// 该次读取中；确认的删除范围 = 各匹配读取的"读取行 − 保留行"∩ 仍存在的行，
+	// 且所有匹配读取必须一致。匹配读取之间存在分歧（另一客户端的读取交错进来、
+	// 改变了范围）或没有任何匹配读取时，拒绝写回并提示重新同步——而不是删除编辑
+	// 客户端可能从未读到的行。单客户端的正常同步（读取→写回）只有一个匹配读取，
+	// 照常执行；重试幂等（历史不变、范围不变）。
 	keptRowIds := make(map[uint]struct{}, len(aBIds))
+	existingRowIds := make(map[uint]struct{}, len(dbABs))
+	for _, dbAb := range dbABs {
+		existingRowIds[dbAb.RowId] = struct{}{}
+	}
 	for id := range aBIds {
 		if dbAB, ok := dbABIds[id]; ok {
 			keptRowIds[dbAB.RowId] = struct{}{}
 		}
 	}
-	deleteRowIds := make([]uint, 0, len(snapshot.RowIds))
-	for _, rid := range snapshot.RowIds {
-		if _, kept := keptRowIds[rid]; kept {
-			continue
-		}
-		deleteRowIds = append(deleteRowIds, rid)
+	candidateLists := make([][]uint, 0, len(snapshot.Reads))
+	for _, r := range snapshot.Reads {
+		candidateLists = append(candidateLists, r.RowIds)
+	}
+	deleteRowIds, err := confirmLegacySyncDeletions(candidateLists, keptRowIds, existingRowIds)
+	if err != nil {
+		return err
 	}
 	if len(deleteRowIds) > 0 {
 		if err := tx.Where("row_id IN ? AND user_id = ? AND collection_id = ?", deleteRowIds, userId, 0).

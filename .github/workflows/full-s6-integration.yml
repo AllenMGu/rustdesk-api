@@ -369,6 +369,22 @@ jobs:
           fi
           echo "Generator container is healthy (declared healthcheck)"
           docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/rdgen-poller
+          # Issue #30 re-review 576786b1: confirm the API is still available after
+          # stopping the poller — the unhealthy verdict below must be caused by the
+          # healthcheck's poller probe failing, not by an unrelated service failure.
+          api_ok=""
+          for _ in $(seq 1 10); do
+            if curl -sf http://127.0.0.1:21114/api/health >/dev/null 2>&1; then
+              api_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$api_ok" ]; then
+            echo "the API stopped answering /api/health after the poller was stopped (unexpected)" >&2
+            exit 1
+          fi
+          echo "API still answers /api/health with the poller stopped"
           if ! wait_health unhealthy 60; then
             echo "stopping the poller did not make the container unhealthy" >&2
             exit 1

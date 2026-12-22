@@ -11,7 +11,12 @@ package model
 // 275：新增 address_book_sync_snapshots 表（Issue #30 复审 fef88f63 P1）——
 // 旧版地址簿写回的删除范围以 GET 记录的快照为准，存量库升级后由 AutoMigrate
 // 建表；无快照的写回拒绝并提示重新同步。
-const DatabaseVersion = 275
+//
+// 276：快照表升级为"近期读取历史"（Issue #30 复审 576786b1 P1-1/P1-2）——
+// 单一快照被每次 GET 覆盖会让同账号另一客户端的读取改变在途写回的删除范围，
+// 且标签完全没有快照。改为保留近期多次读取（设备 row_ids + 标签 names），
+// 写回按历史校验删除范围，无法确认或冲突时拒绝并提示重新同步。
+const DatabaseVersion = 276
 
 type Version struct {
 	IdModel
