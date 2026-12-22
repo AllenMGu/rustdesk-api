@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
 )
@@ -411,21 +412,178 @@ func TestLegacyAddressBookSyncTagsAreUpsertOnly(t *testing.T) {
 	if !set["tag-1000"] {
 		t.Fatal("tag-1000 (never shown to the client) must be preserved")
 	}
-	// 同名重建场景（P1-2）：标签 twin 曾被删除、后又以同名重建（新记录）。
-	// 旧请求的载荷不含 twin，但仅 upsert 的写回不会按名称删除它——重建记录安全。
-	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "twin", Color: 77}).Error; err != nil {
+	// 同名重建场景（P1-2，复审 1057598e 补强）：记录原 ID、删除后同名重建并确认
+	// ID 已改变；再分别回传包含与不包含该标签的旧请求，检查最终 ID 与颜色——
+	// 仅 upsert 不会按名称删除（重建记录安全）；包含它的载荷会按名称更新颜色
+	// （最后写入者覆盖，兼容性说明已写明）。
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "twin", Color: 10}).Error; err != nil {
 		t.Fatal(err)
 	}
-	// 旧请求载荷：不含 twin（模拟客户端按旧快照回传）。
-	stalePayload := map[string]uint{"tag-0000": 0}
-	if err := (&TagService{}).UpdateTags(user.Id, stalePayload); err != nil {
+	var twinOld model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "twin").First(&twinOld).Error; err != nil {
 		t.Fatal(err)
 	}
-	var twin model.Tag
-	if err := DB.Where("user_id = ? AND name = ?", user.Id, "twin").First(&twin).Error; err != nil {
-		t.Fatalf("recreated tag 'twin' was deleted by a stale write-back: %v", err)
+	// 模拟显式删除 + 同名重建（新 ID、新颜色）。
+	if err := DB.Delete(&model.Tag{}, twinOld.Id).Error; err != nil {
+		t.Fatal(err)
 	}
-	if twin.Color != 77 {
-		t.Fatalf("recreated tag 'twin' color = %d, want 77 (identity preserved)", twin.Color)
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "twin", Color: 20}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var twinRecreated model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "twin").First(&twinRecreated).Error; err != nil {
+		t.Fatal(err)
+	}
+	if twinRecreated.Id == twinOld.Id {
+		t.Fatalf("recreated tag should have a new ID (old=%d new=%d)", twinOld.Id, twinRecreated.Id)
+	}
+	// 不包含 twin 的旧请求：仅 upsert → twin 保留（新 ID、颜色 20）。
+	if err := (&TagService{}).UpdateTags(user.Id, map[string]uint{"tag-0000": 0}); err != nil {
+		t.Fatal(err)
+	}
+	var twinAfterWithout model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "twin").First(&twinAfterWithout).Error; err != nil {
+		t.Fatalf("recreated tag 'twin' was deleted by a stale write-back that omits it: %v", err)
+	}
+	if twinAfterWithout.Id != twinRecreated.Id || twinAfterWithout.Color != 20 {
+		t.Fatalf("twin after omitting write-back: id=%d color=%d, want id=%d color=20",
+			twinAfterWithout.Id, twinAfterWithout.Color, twinRecreated.Id)
+	}
+	// 包含 twin（旧颜色 10）的旧请求：按名称更新颜色 → 保留新 ID、颜色改回 10。
+	if err := (&TagService{}).UpdateTags(user.Id, map[string]uint{"twin": 10}); err != nil {
+		t.Fatal(err)
+	}
+	var twinAfterWith model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "twin").First(&twinAfterWith).Error; err != nil {
+		t.Fatal(err)
+	}
+	if twinAfterWith.Id != twinRecreated.Id {
+		t.Fatalf("twin ID changed by a name-based update (want %d, got %d)", twinRecreated.Id, twinAfterWith.Id)
+	}
+	if twinAfterWith.Color != 10 {
+		t.Fatalf("twin color = %d, want 10 (name-based update reverts to the stale value — last-writer-wins)", twinAfterWith.Color)
+	}
+}
+
+// TestLegacyAddressBookSyncCompletesIncompleteDeviceWithinTransaction 回归
+// Issue #30 复审 1057598e P2：单连接配置（MaxOpenConns=1，测试环境即如此）下，
+// 新增信息不完整的设备时，补全查询必须复用事务连接——否则经全局 DB 的查询会
+// 等待事务已持有的唯一连接之外的空闲连接，与外层事务互相等待造成死锁。本测试
+// 用缺少主机名的设备触发补全分支，并带超时保护：若死锁则测试失败而非挂起。
+func TestLegacyAddressBookSyncCompletesIncompleteDeviceWithinTransaction(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_complete_single_conn?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 存在对应 peer（供补全）；地址簿载荷设备缺少平台/用户名/主机名。
+	peer := model.Peer{Id: "peer-incomplete", Os: "Windows", Username: "peer-user", Hostname: "peer-host"}
+	if err := DB.Create(&peer).Error; err != nil {
+		t.Fatal(err)
+	}
+	payload := []*model.AddressBook{
+		{Id: "peer-incomplete", Platform: "", Username: "", Hostname: ""},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- (&AddressBookService{}).UpdateAddressBook(payload, user.Id)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("UpdateAddressBook deadlocked completing an incomplete device under MaxOpenConns=1")
+	}
+	// 设备已创建，且信息从 peer 补全。
+	var ab model.AddressBook
+	if err := DB.Where("user_id = ? AND id = ?", user.Id, "peer-incomplete").First(&ab).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ab.Hostname != "peer-host" || ab.Username != "peer-user" || ab.Platform != "Windows" {
+		t.Fatalf("incomplete device not completed from peer: %+v", ab)
+	}
+}
+
+// TestLegacyAddressBookSyncStaleListLastWriterWins 回归 Issue #30 复审 1057598e
+// P2（最后写入者覆盖，影响已在兼容性说明写明）：A 读取后，B 经显式接口操作
+// （删除记录、修改别名并同名重建标签），A 再回传包含这些记录的旧列表——upsert
+// 会重建被删记录（主键改变）、把别名改回旧值、把同名标签颜色按名称改回旧值。
+// 旧版只新增/更新、不推断删除；显式删除的记录可能被旧列表恢复，这是
+// "最后写入者覆盖"的预期行为（不恢复按缺项删除）。
+func TestLegacyAddressBookSyncStaleListLastWriterWins(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_stale_lww?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{Id: "peer-x", UserId: user.Id, CollectionId: 0, Username: "old-x", Hostname: "hx", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.AddressBook{Id: "peer-y", UserId: user.Id, CollectionId: 0, Username: "y", Hostname: "hy", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "tag-t", Color: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var tOld model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "tag-t").First(&tOld).Error; err != nil {
+		t.Fatal(err)
+	}
+	// B 显式删除 peer-y 与 tag-t，修改 peer-x 别名，并同名重建 tag-t（新 ID、颜色 77）。
+	if err := DB.Delete(&model.AddressBook{}, "user_id = ? AND id = ?", user.Id, "peer-y").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Delete(&model.Tag{}, tOld.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Tag{UserId: user.Id, CollectionId: 0, Name: "tag-t", Color: 77}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ? AND id = ?", user.Id, "peer-x").Update("username", "new-x-by-b").Error; err != nil {
+		t.Fatal(err)
+	}
+	var tRecreated model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "tag-t").First(&tRecreated).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tRecreated.Id == tOld.Id {
+		t.Fatal("recreated tag should have a new ID")
+	}
+	// A 回传旧列表：peer-x（旧别名 old-x）、peer-y（B 已删）、tag-t（旧颜色 1）。
+	payload := []*model.AddressBook{
+		{Id: "peer-x", Username: "old-x", Hostname: "hx", Platform: "Windows"},
+		{Id: "peer-y", Username: "y", Hostname: "hy", Platform: "Windows"},
+	}
+	if err := (&AddressBookService{}).UpdateAddressBookAndTags(payload, user.Id, map[string]uint{"tag-t": 1}); err != nil {
+		t.Fatal(err)
+	}
+	// 最后写入者覆盖：peer-y 被重建（显式删除被旧列表恢复）；peer-x 别名改回旧值；
+	// tag-t 保留新 ID、颜色按名称改回 1。
+	ids := fetchIDSet(t, user.Id)
+	set := map[string]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	if !set["peer-x"] || !set["peer-y"] {
+		t.Fatalf("device set = %v, want peer-x and peer-y (stale list restores the deleted peer-y)", ids)
+	}
+	var x model.AddressBook
+	if err := DB.Where("user_id = ? AND id = ?", user.Id, "peer-x").First(&x).Error; err != nil {
+		t.Fatal(err)
+	}
+	if x.Username != "old-x" {
+		t.Fatalf("peer-x username = %q, want old-x (stale list reverts B's change — last-writer-wins)", x.Username)
+	}
+	var tagT model.Tag
+	if err := DB.Where("user_id = ? AND name = ?", user.Id, "tag-t").First(&tagT).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tagT.Id != tRecreated.Id {
+		t.Fatalf("tag-t ID = %d, want %d (name-based update keeps the recreated record)", tagT.Id, tRecreated.Id)
+	}
+	if tagT.Color != 1 {
+		t.Fatalf("tag-t color = %d, want 1 (name-based update reverts to the stale value — last-writer-wins)", tagT.Color)
 	}
 }

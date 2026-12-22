@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
@@ -83,7 +84,9 @@ func (s *AddressBookService) UpdateAddressBookAndTags(abs []*model.AddressBook, 
 }
 
 func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.AddressBook, userId uint) error {
-	//比较peers和数据库中的数据，如果peers中的数据在数据库中不存在，则添加，如果存在则更新，如果数据库中的数据在peers中不存在，则删除
+	//比较peers和数据库中的数据：peers 中不存在的添加、存在的更新；peers 中缺席
+	//的数据库行一律保留。Issue #30 复审 81c086ca（方案 A）：旧版写回为"仅 upsert"，
+	//不再按缺项推断删除——删除属于显式删除操作的职责。
 	//1. 获取数据库中的数据（仅限该用户的默认集合）
 	var dbABs []*model.AddressBook
 	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&dbABs).Error; err != nil {
@@ -120,8 +123,17 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 		if !ok {
 			//添加
 			if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
-				peer := AllService.PeerService.FindById(ab.Id)
-				if peer.RowId != 0 {
+				// Issue #30 re-review 1057598e P2: 在**当前事务**内补全设备信息。
+				// 原先经全局 DB 的 PeerService.FindById 在 MaxOpenConns=1 时会等待
+				// 事务已持有的唯一连接之外的空闲连接，而外层事务又在等补全结果——
+				// 互相等待造成死锁。改用 tx 复用事务连接；并区分"查无此 peer"
+				// （保留空字段照常创建）与数据库错误（向上返回）。
+				var peer model.Peer
+				if err := tx.Where("id = ?", ab.Id).First(&peer).Error; err != nil {
+					if !errors.Is(err, gorm.ErrRecordNotFound) {
+						return err
+					}
+				} else {
 					ab.Platform = AllService.AddressBookService.PlatformFromOs(peer.Os)
 					ab.Username = peer.Username
 					ab.Hostname = peer.Hostname
