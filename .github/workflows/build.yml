@@ -390,9 +390,13 @@ jobs:
           platforms: ${{ matrix.job.docker_platform }}
           push: true
           provenance: false
+          # Issue #30 re-review P2-4: also pin the web client ref (finding 33).
+          # The generator Dockerfile defaults WEBCLIENT_REF to master, so
+          # omitting it made these images build from a moving ref.
           build-args: |
             BUILDARCH=${{ matrix.job.platform }}
             WEBCLIENT_REPOSITORY=${{ env.WEBCLIENT_SOURCE_LOCATION }}
+            WEBCLIENT_REF=${{ env.WEBCLIENT_REF }}
           tags: |
             ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-${{ matrix.job.platform }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -437,9 +441,11 @@ jobs:
           platforms: ${{ matrix.job.docker_platform }}
           push: true
           provenance: false
+          # Issue #30 re-review P2-4: pin WEBCLIENT_REF like the Docker Hub step.
           build-args: |
             BUILDARCH=${{ matrix.job.platform }}
             WEBCLIENT_REPOSITORY=${{ env.WEBCLIENT_SOURCE_LOCATION }}
+            WEBCLIENT_REF=${{ env.WEBCLIENT_REF }}
           tags: |
             ghcr.io/${{ env.GHCR_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-${{ matrix.job.platform }}
           labels: ${{ steps.meta.outputs.labels }}
