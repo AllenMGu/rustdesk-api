@@ -57,8 +57,40 @@ jobs:
     uses: ./.github/workflows/ci-gate.yml
     secrets: inherit
 
+  # Issue #30 re-review b3b7138e P2-4 follow-up: resolve WEBCLIENT_REF to a
+  # full commit SHA exactly once, so the web client checkout (build job) and
+  # both generator image builds (docker job) pin the same commit. A floating
+  # ref like master — the tag-release default — could otherwise move between
+  # those jobs, leaving the bundled web client and the generator images on
+  # different commits.
+  resolve_webclient_ref:
+    name: Resolve web client ref
+    runs-on: ubuntu-latest
+    outputs:
+      webclient_ref: ${{ steps.resolve.outputs.webclient_ref }}
+    steps:
+      - name: Resolve WEBCLIENT_REF to a commit SHA
+        id: resolve
+        env:
+          WEBCLIENT_REF_INPUT: ${{ env.WEBCLIENT_REF }}
+          WEBCLIENT_SOURCE: ${{ env.WEBCLIENT_SOURCE_LOCATION }}
+        run: |
+          set -euo pipefail
+          ref="${WEBCLIENT_REF_INPUT}"
+          if printf '%s' "${ref}" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+            resolved="${ref}"
+          else
+            resolved="$(git ls-remote "${WEBCLIENT_SOURCE}" "${ref}" | awk '{print $1}' | head -n 1)"
+          fi
+          if [ -z "${resolved}" ]; then
+            echo "could not resolve WEBCLIENT_REF=${ref} in ${WEBCLIENT_SOURCE}" >&2
+            exit 1
+          fi
+          echo "webclient_ref=${resolved}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved WEBCLIENT_REF=${ref} -> ${resolved}"
+
   build:
-    needs: ci-gate
+    needs: [ci-gate, resolve_webclient_ref]
     runs-on: ubuntu-latest
 
     strategy:
@@ -79,7 +111,10 @@ jobs:
         with:
           repository: lejianwen/rustdesk-api-web
           path: rustdesk-api-web
-          ref: ${{ env.WEBCLIENT_REF }}
+          # Issue #30 re-review b3b7138e P2-4 follow-up: use the commit SHA
+          # resolved once by resolve_webclient_ref, so the bundled web client
+          # matches the generator image builds (which pin the same SHA).
+          ref: ${{ needs.resolve_webclient_ref.outputs.webclient_ref }}
 
       - name: Set up Go environment
         uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4.3.0
@@ -281,7 +316,7 @@ jobs:
 
   docker:
     name: Push Docker Image
-    needs: build
+    needs: [build, resolve_webclient_ref]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -393,10 +428,12 @@ jobs:
           # Issue #30 re-review P2-4: also pin the web client ref (finding 33).
           # The generator Dockerfile defaults WEBCLIENT_REF to master, so
           # omitting it made these images build from a moving ref.
+          # b3b7138e P2-4 follow-up: use the SHA resolved once by
+          # resolve_webclient_ref so this matches the bundled web client.
           build-args: |
             BUILDARCH=${{ matrix.job.platform }}
             WEBCLIENT_REPOSITORY=${{ env.WEBCLIENT_SOURCE_LOCATION }}
-            WEBCLIENT_REF=${{ env.WEBCLIENT_REF }}
+            WEBCLIENT_REF=${{ needs.resolve_webclient_ref.outputs.webclient_ref }}
           tags: |
             ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-${{ matrix.job.platform }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -442,10 +479,12 @@ jobs:
           push: true
           provenance: false
           # Issue #30 re-review P2-4: pin WEBCLIENT_REF like the Docker Hub step.
+          # b3b7138e P2-4 follow-up: use the SHA resolved once by
+          # resolve_webclient_ref so this matches the bundled web client.
           build-args: |
             BUILDARCH=${{ matrix.job.platform }}
             WEBCLIENT_REPOSITORY=${{ env.WEBCLIENT_SOURCE_LOCATION }}
-            WEBCLIENT_REF=${{ env.WEBCLIENT_REF }}
+            WEBCLIENT_REF=${{ needs.resolve_webclient_ref.outputs.webclient_ref }}
           tags: |
             ghcr.io/${{ env.GHCR_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-${{ matrix.job.platform }}
           labels: ${{ steps.meta.outputs.labels }}
