@@ -317,17 +317,16 @@ func (a *Ab) TagDel(c *gin.Context) {
 		return
 	}
 
-	for _, name := range *t {
-		tag := service.AllService.TagService.InfoByUserIdAndNameAndCollectionId(uid, name, cid)
-		if tag == nil || tag.Id == 0 {
+	// Issue #30 re-review 3d77c1f8 #22: delete all tags in one transaction — a
+	// mid-batch failure rolls the whole batch back instead of leaving some tags
+	// deleted while others survive.
+	if err := service.AllService.TagService.DeleteTagsByNameInTx(uid, cid, *t); err != nil {
+		if errors.Is(err, service.ErrTagNotFound) {
 			response.Error(c, response.TranslateMsg(c, "ItemNotFound"))
-			return
-		}
-		err = service.AllService.TagService.Delete(tag)
-		if err != nil {
+		} else {
 			response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
-			return
 		}
+		return
 	}
 	c.String(http.StatusOK, "")
 }
@@ -400,8 +399,9 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 	var res []*api.SharedProfilesPayload
 
 	user := service.AllService.UserService.CurUser(c)
-	myAbCollectionList := service.AllService.AddressBookService.ListCollectionByUserId(user.Id)
-	for _, ab := range myAbCollectionList.AddressBookCollection {
+	// Issue #30 re-review 3d77c1f8 #19: enumerate ALL owned collections via
+	// stable keyset pagination (the old single 100-item page omitted the rest).
+	for _, ab := range service.AllService.AddressBookService.ListAllCollectionsByUserId(user.Id) {
 		res = append(res, &api.SharedProfilesPayload{
 			Guid:  a.ComposeGuid(user.GroupId, user.Id, ab.Id),
 			Name:  ab.Name,
@@ -656,17 +656,16 @@ func (a *Ab) PeerDel(c *gin.Context) {
 		return
 	}
 
-	for _, id := range *f {
-		ab := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(uid, id, cid)
-		if ab == nil || ab.RowId == 0 {
+	// Issue #30 re-review 3d77c1f8 #22: delete all entries in one transaction — a
+	// mid-batch failure rolls the whole batch back instead of leaving some
+	// entries deleted while others survive.
+	if err := service.AllService.AddressBookService.DeleteByIdsInTx(uid, cid, *f); err != nil {
+		if errors.Is(err, service.ErrAddressBookNotFound) {
 			response.Error(c, response.TranslateMsg(c, "ItemNotFound"))
-			return
-		}
-		err = service.AllService.AddressBookService.Delete(ab)
-		if err != nil {
+		} else {
 			response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
-			return
 		}
+		return
 	}
 
 	c.String(http.StatusOK, "")

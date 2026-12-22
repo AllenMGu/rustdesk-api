@@ -795,3 +795,52 @@ func TestLegacy273UpgradeBackfillsInitMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestMigrate245HistoricalFailureKeepsOldVersion 回归 Issue #30 复审 3d77c1f8
+// #13：245/246 历史数据迁移现已移入 Migrate 事务内、在版本行提交**之前**执行，
+// 且错误向上传播。历史步骤失败时必须中止迁移、保持旧版本（不记录新版本），并
+// 可在下次启动重试。本测试用 SQLite 验证"旧库升级失败 → 保持旧版本 → 恢复重试"
+// 的时序与回滚语义（MySQL/PostgreSQL 的等价用例由 CI 覆盖）。
+func TestMigrate245HistoricalFailureKeepsOldVersion(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_hist?mode=memory&cache=shared")
+	// 旧库：版本 244（低于 245/246）。
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if v := maxVersion(t, db); v != 244 {
+		t.Fatalf("baseline version = %d, want 244", v)
+	}
+	// 插入一行 oauth，使 245 迁移的 UPDATE 确实触及行；并注入触发器让任意
+	// oauths UPDATE 失败，模拟历史迁移出错。
+	if err := db.Create(&model.Oauth{Op: "google", ClientId: "cid", ClientSecret: "sec"}).Error; err != nil {
+		t.Fatalf("seed oauth row: %v", err)
+	}
+	if err := db.Exec("CREATE TRIGGER fail_oauth_update BEFORE UPDATE ON oauths BEGIN SELECT RAISE(ABORT, 'oauths update blocked'); END").Error; err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	// 升级到 274 必须因 245 历史迁移出错而失败，且不得记录 274。
+	if err := Migrate(274); err == nil {
+		t.Fatal("Migrate(274) must fail when the 245 historical migration errors")
+	}
+	if v := maxVersion(t, db); v != 244 {
+		t.Fatalf("version after failed migration = %d, want 244 (old version kept for retry)", v)
+	}
+	// 修复 + 重试：移除触发器后迁移完成并记录 274。
+	if err := db.Exec("DROP TRIGGER fail_oauth_update").Error; err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274) after repair: %v", err)
+	}
+	if v := maxVersion(t, db); v != 274 {
+		t.Fatalf("version after retry = %d, want 274", v)
+	}
+	// 成功重试后 245 迁移的效果已落库：oauth_type 由 op 同步而来。
+	var oa model.Oauth
+	if err := db.Where("op = ?", "google").First(&oa).Error; err != nil {
+		t.Fatalf("read oauth row: %v", err)
+	}
+	if oa.OauthType != "google" {
+		t.Fatalf("oauth_type = %q, want google (245 migration synced it from op)", oa.OauthType)
+	}
+}

@@ -1,12 +1,18 @@
 package service
 
 import (
+	"errors"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
 type TagService struct {
 }
+
+// ErrTagNotFound is returned by DeleteTagsByNameInTx when one of the requested
+// tags does not exist, so the controller can map it to ItemNotFound. Issue #30
+// re-review 3d77c1f8 #22.
+var ErrTagNotFound = errors.New("tag not found")
 
 func (s *TagService) Info(id uint) *model.Tag {
 	p := &model.Tag{}
@@ -111,6 +117,29 @@ func (s *TagService) Create(u *model.Tag) error {
 }
 func (s *TagService) Delete(u *model.Tag) error {
 	return DB.Delete(u).Error
+}
+
+// DeleteTagsByNameInTx deletes the named tags of one user/collection in a
+// single transaction. Every tag must exist and every delete must succeed;
+// otherwise the whole batch rolls back, so a mid-batch failure never leaves
+// some tags deleted while others survive (Issue #30 re-review 3d77c1f8 #22 —
+// the old per-item loop committed each delete as it went).
+func (s *TagService) DeleteTagsByNameInTx(userid uint, cid uint, names []string) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, name := range names {
+			var tag model.Tag
+			if err := tx.Where("user_id = ? and name = ? and collection_id = ?", userid, name, cid).First(&tag).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrTagNotFound
+				}
+				return err
+			}
+			if err := tx.Delete(&tag).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Update 更新

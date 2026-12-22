@@ -6,6 +6,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
+	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 )
@@ -223,6 +224,13 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		return
 	}
 	pl := int64(len(f.PeerIds))
+	// Issue #30 re-review 3d77c1f8 #22: bound the batch size explicitly — the
+	// paginated peer load below saturates at MaxPageSize, and an unbounded list
+	// would be truncated, silently importing only part of the batch.
+	if pl > service.MaxPageSize {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	peers := service.AllService.PeerService.List(1, uint(pl), func(tx *gorm.DB) {
 		tx.Where("row_id in ?", f.PeerIds)
 		tx.Where("user_id = ?", u.Id)
@@ -233,15 +241,21 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 
 	tags, _ := json.Marshal(f.Tags)
+	abs := make([]*model.AddressBook, 0, len(peers.Peers))
 	for _, peer := range peers.Peers {
 		ab := service.AllService.AddressBookService.FromPeer(peer)
 		ab.Tags = tags
 		ab.CollectionId = f.CollectionId
-		ex := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(u.Id, ab.Id, ab.CollectionId)
-		if ex.RowId != 0 {
-			continue
-		}
-		service.AllService.AddressBookService.Create(ab)
+		ab.UserId = u.Id
+		abs = append(abs, ab)
+	}
+	// Issue #30 re-review 3d77c1f8 #22: all-or-nothing transactional creation
+	// with error propagation (the old loop discarded Create errors, so a
+	// per-item failure could leave a partial import). Existing entries are
+	// skipped idempotently inside the transaction.
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs); err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
 	}
 	response.Success(c, nil)
 }

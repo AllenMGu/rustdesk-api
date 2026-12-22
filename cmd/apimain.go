@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -366,30 +367,23 @@ func DatabaseAutoUpdate() error {
 	} else {
 		//查找最后一个version
 		var v model.Version
-		db.Last(&v)
+		// Issue #30 re-review 3d77c1f8 #13: 区分"版本表为空"（全新/未记录版本的
+		// 库，按 version=0 继续迁移）与"读取失败"（数据库错误，中止启动）。原代码
+		// 未检查 db.Last 的错误——读取失败时 v 保持零值，可能被误判为"需要迁移"
+		// 或静默跳过步骤。
+		if err := db.Last(&v).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("read database version: %w", err)
+			}
+			// 版本表为空：v.Version 保持 0，按未迁移处理。
+		}
+		// Issue #30 re-review 3d77c1f8 #13: 245/246 历史数据迁移已移入 Migrate，
+		// 在版本行提交**之前**执行并核验（错误向上传播、整体回滚、保持旧版本、
+		// 下次启动重试），不再在此处运行。
 		if v.Version < uint(version) {
 			if err := Migrate(uint(version)); err != nil {
 				return err
 			}
-		}
-
-		// 245迁移
-		if v.Version < 245 {
-			//oauths 表的 oauth_type 字段设置为 op同样的值
-			db.Exec("update oauths set oauth_type = op")
-			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google'")
-			db.Exec("update user_thirds set oauth_type = third_type, op = third_type")
-			//通过email迁移旧的google授权
-			uts := make([]model.UserThird, 0)
-			db.Where("oauth_type = ?", "google").Find(&uts)
-			for _, ut := range uts {
-				if ut.UserId > 0 {
-					db.Model(&model.User{}).Where("id = ?", ut.UserId).Update("email", ut.OpenId)
-				}
-			}
-		}
-		if v.Version < 246 {
-			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null")
 		}
 	}
 	// Issue #30 re-review P1-8: initial admin creation runs on EVERY startup
@@ -431,6 +425,45 @@ func deliverInitialAdminCredentials(path, username, password string) error {
 	// Re-review P1-1: always tighten to 0600 so a pre-existing wider mode can
 	// never retain plaintext credentials.
 	return os.Chmod(path, 0600)
+}
+
+// legacyOAuthTypeMigration performs the pre-245 historical data migration:
+// sync oauths.oauth_type from op, backfill the google issuer, sync
+// user_thirds.oauth_type/op from third_type, and migrate legacy google
+// authorizations into the user email. Issue #30 re-review 3d77c1f8 #13: every
+// step checks and propagates its error, so a failed historical migration aborts
+// the whole version transaction — the schema version is not recorded, the
+// database stays on its old version, and the next startup retries.
+func legacyOAuthTypeMigration(db *gorm.DB) error {
+	if err := db.Exec("update oauths set oauth_type = op").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google'").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("update user_thirds set oauth_type = third_type, op = third_type").Error; err != nil {
+		return err
+	}
+	//通过email迁移旧的google授权
+	uts := make([]model.UserThird, 0)
+	if err := db.Where("oauth_type = ?", "google").Find(&uts).Error; err != nil {
+		return err
+	}
+	for _, ut := range uts {
+		if ut.UserId > 0 {
+			if err := db.Model(&model.User{}).Where("id = ?", ut.UserId).Update("email", ut.OpenId).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// legacyGoogleIssuerMigration performs the pre-246 historical backfill of the
+// google OAuth issuer for rows that still have a null issuer. Issue #30
+// re-review 3d77c1f8 #13: error propagated so a failure aborts the migration.
+func legacyGoogleIssuerMigration(db *gorm.DB) error {
+	return db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null").Error
 }
 
 func Migrate(version uint) error {
@@ -554,6 +587,35 @@ func Migrate(version uint) error {
 						}
 					}
 				}
+			}
+		}
+		// Issue #30 re-review 3d77c1f8 #13: the historical 245/246 data
+		// migrations run here — after AutoMigrate (the schema they touch is
+		// ready) and BEFORE the version row is committed — with their errors
+		// propagated. Previously the version was recorded by Migrate first and
+		// 245/246 ran afterwards in DatabaseAutoUpdate with unchecked errors:
+		// a failed historical step left the version advanced, so the next
+		// startup skipped the incomplete step. Running them inside this
+		// transaction means any failure rolls the whole migration back, keeps
+		// the old version, and the next startup retries. Gated on the previous
+		// version so they only run when upgrading from below 245/246.
+		var prev model.Version
+		prevErr := tx.Last(&prev).Error
+		if prevErr != nil && !errors.Is(prevErr, gorm.ErrRecordNotFound) {
+			return prevErr
+		}
+		prevVersion := uint(0)
+		if prevErr == nil {
+			prevVersion = prev.Version
+		}
+		if prevVersion < 245 {
+			if err := legacyOAuthTypeMigration(tx); err != nil {
+				return fmt.Errorf("version 245 migration: %w", err)
+			}
+		}
+		if prevVersion < 246 {
+			if err := legacyGoogleIssuerMigration(tx); err != nil {
+				return fmt.Errorf("version 246 migration: %w", err)
 			}
 		}
 		return tx.Create(&model.Version{Version: version}).Error

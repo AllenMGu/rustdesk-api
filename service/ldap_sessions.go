@@ -107,7 +107,15 @@ func (ls *LdapService) checkSessionAccount(user *model.User) bool {
 		user.IsAdmin != nil && *user.IsAdmin {
 		denied = true
 	}
-	managedRole := cfg.User.Sync || strings.TrimSpace(cfg.User.AdminGroup) != ""
+	// Issue #30 re-review 3d77c1f8 #25: role management is driven solely by the
+	// admin-group configuration, matching the mapping path in ldap.go (finding
+	// 25). Coupling it to the profile-sync switch made every locally-promoted
+	// LDAP administrator look "role-changed" whenever Sync was on and no admin
+	// group was configured — the directory reports non-admin, which mismatched
+	// the local role, revoked the session and rejected login. The fail-closed
+	// case (directory authority removed) is handled separately by the
+	// LdapAdminManaged check above and is unaffected.
+	managedRole := strings.TrimSpace(cfg.User.AdminGroup) != ""
 	roleChanged := err == nil && managedRole && (user.IsAdmin == nil || *user.IsAdmin != admin)
 	if denied || roleChanged {
 		if deleteErr := (&UserService{}).FlushToken(user); deleteErr != nil && Logger != nil {

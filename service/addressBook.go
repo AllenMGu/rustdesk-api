@@ -12,6 +12,11 @@ import (
 type AddressBookService struct {
 }
 
+// ErrAddressBookNotFound is returned by DeleteByIdsInTx when one of the
+// requested address-book entries does not exist, so the controller can map it
+// to ItemNotFound. Issue #30 re-review 3d77c1f8 #22.
+var ErrAddressBookNotFound = errors.New("address book entry not found")
+
 func (s *AddressBookService) Info(id string) *model.AddressBook {
 	p := &model.AddressBook{}
 	DB.Where("id = ?", id).First(p)
@@ -200,6 +205,29 @@ func (s *AddressBookService) Delete(u *model.AddressBook) error {
 	return DB.Delete(u).Error
 }
 
+// DeleteByIdsInTx deletes the listed address-book entries of one user/collection
+// in a single transaction. Every entry must exist and every delete must
+// succeed; otherwise the whole batch rolls back, so a mid-batch failure never
+// leaves some entries deleted while others survive (Issue #30 re-review
+// 3d77c1f8 #22 — the old per-item loop committed each delete as it went).
+func (s *AddressBookService) DeleteByIdsInTx(userid uint, cid uint, ids []string) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, id := range ids {
+			var ab model.AddressBook
+			if err := tx.Where("user_id = ? and id = ? and collection_id = ?", userid, id, cid).First(&ab).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAddressBookNotFound
+				}
+				return err
+			}
+			if err := tx.Delete(&ab).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // Update 更新
 func (s *AddressBookService) Update(u *model.AddressBook) error {
 	return DB.Model(u).Updates(u).Error
@@ -273,6 +301,40 @@ func (s *AddressBookService) ListCollectionByUserId(userId uint) (res *model.Add
 		tx.Where("user_id = ?", userId)
 	})
 	return
+}
+
+// ListAllCollectionsByUserId enumerates every collection owned by a user using
+// stable keyset pagination on the collection primary key (id). The old
+// ListCollectionByUserId fetched a single page of 100, so owners with more than
+// 100 collections had the rest silently omitted from server-config and shared
+// profiles (Issue #30 re-review 3d77c1f8 #19). Keyset pagination
+// (id > lastId ORDER BY id ASC) is stable against concurrent inserts/deletes
+// during iteration and never skips or repeats a row, unlike offset paging.
+func (s *AddressBookService) ListAllCollectionsByUserId(userId uint) []*model.AddressBookCollection {
+	const batchSize = 500
+	collections := make([]*model.AddressBookCollection, 0)
+	lastId := uint(0)
+	for {
+		var batch []*model.AddressBookCollection
+		if err := DB.Where("user_id = ? AND id > ?", userId, lastId).
+			Order("id ASC").
+			Limit(batchSize).
+			Find(&batch).Error; err != nil {
+			// Enumeration degrades gracefully on a transient error: return what
+			// was collected rather than panicking, matching the codebase's
+			// non-erroring read helpers.
+			break
+		}
+		if len(batch) == 0 {
+			break
+		}
+		collections = append(collections, batch...)
+		lastId = batch[len(batch)-1].Id
+		if len(batch) < batchSize {
+			break
+		}
+	}
+	return collections
 }
 func (s *AddressBookService) CollectionInfoById(id uint) *model.AddressBookCollection {
 	p := &model.AddressBookCollection{}

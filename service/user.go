@@ -395,15 +395,19 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.ShareRecord{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 re-review 3d77c1f8 #14: unlink the user's peers in the SAME
+		// transaction. Previously the unlink (PeerService.EraseUserId) ran only
+		// after the commit and its error was merely logged — Delete still
+		// returned success, so devices could keep pointing at a now-deleted
+		// user. Now a failed unlink rolls the whole deletion back and the error
+		// reaches the caller, leaving no partially-deleted state.
+		if err := tx.Model(&model.Peer{}).Where("user_id = ?", current.Id).Update("user_id", 0).Error; err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return err
-	}
-	// 删除关联的peer
-	if err := AllService.PeerService.EraseUserId(u.Id); err != nil {
-		Logger.Warn("User deleted successfully, but failed to unlink peer.")
-		return nil
 	}
 	return nil
 }
