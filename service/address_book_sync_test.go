@@ -32,6 +32,11 @@ func TestLegacyAddressBookSyncIsolatedToDefaultCollection(t *testing.T) {
 	if err := DB.Create(&model.AddressBook{Id: "peer-b", UserId: user.Id, CollectionId: 0, Username: "old-b", Hostname: "host-b", Platform: "Windows"}).Error; err != nil {
 		t.Fatal(err)
 	}
+	// peer-b0：比 peer-b 更新的默认集合行。载荷保留它，使 peer-b 的删除可以
+	// 对照客户端快照确认（row_id 不超过载荷中既有行的最大值）——见下方断言。
+	if err := DB.Create(&model.AddressBook{Id: "peer-b0", UserId: user.Id, CollectionId: 0, Username: "old-b0", Hostname: "host-b0", Platform: "Windows"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	// 自定义集合：peer-c（不得受旧版同步影响）
 	if err := DB.Create(&model.AddressBook{Id: "peer-c", UserId: user.Id, CollectionId: 7, Username: "custom-c", Hostname: "host-c", Platform: "Linux"}).Error; err != nil {
 		t.Fatal(err)
@@ -48,9 +53,10 @@ func TestLegacyAddressBookSyncIsolatedToDefaultCollection(t *testing.T) {
 	}
 
 	// 载荷：仅默认集合的 peer-a（更新）+ peer-new（新增，携带越权的
-	// collection_id=99 与 row_id=777）。
+	// collection_id=99 与 row_id=777），外加更新的 peer-b0。
 	payload := []*model.AddressBook{
 		{Id: "peer-a", Username: "new-a", Hostname: "host-a", Platform: "Windows", CollectionId: 99},
+		{Id: "peer-b0", Username: "new-b0", Hostname: "host-b0", Platform: "Windows", CollectionId: 99},
 		{Id: "peer-new", Username: "new-n", Hostname: "host-n", Platform: "Windows", CollectionId: 99, RowId: 777},
 	}
 	if err := (&AddressBookService{}).UpdateAddressBook(payload, user.Id); err != nil {
@@ -60,7 +66,9 @@ func TestLegacyAddressBookSyncIsolatedToDefaultCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 地址簿：peer-a 更新且被强制回默认集合；peer-b 被删除；
+	// 地址簿：peer-a/peer-b0 更新且被强制回默认集合；peer-b 被删除——载荷
+	// 保留了更新的 peer-b0，peer-b 的删除可对照客户端快照确认。若尾行之后
+	// 载荷无任何更新行，则该尾行无法确认、必须保留（见重试安全测试）。
 	// peer-c 原封不动；peer-new 落在默认集合且 row_id 由服务端分配。
 	var books []model.AddressBook
 	if err := DB.Where("user_id = ?", user.Id).Order("id").Find(&books).Error; err != nil {
@@ -70,11 +78,14 @@ func TestLegacyAddressBookSyncIsolatedToDefaultCollection(t *testing.T) {
 	for _, b := range books {
 		byID[b.Id] = b
 	}
-	if len(books) != 3 {
-		t.Fatalf("expected 3 address book rows (peer-a, peer-new, peer-c), got %d: %+v", len(books), books)
+	if len(books) != 4 {
+		t.Fatalf("expected 4 address book rows (peer-a, peer-b0, peer-new, peer-c), got %d: %+v", len(books), books)
 	}
 	if b := byID["peer-a"]; b.Username != "new-a" || b.CollectionId != 0 {
 		t.Fatalf("peer-a not correctly synced into the default collection: %+v", b)
+	}
+	if b := byID["peer-b0"]; b.Username != "new-b0" || b.CollectionId != 0 {
+		t.Fatalf("peer-b0 not correctly synced into the default collection: %+v", b)
 	}
 	if _, ok := byID["peer-b"]; ok {
 		t.Fatal("peer-b should have been deleted from the default collection")
@@ -278,5 +289,71 @@ func TestLegacyAddressBookSyncTruncatedSnapshotKeepsUnseenRow(t *testing.T) {
 	}
 	if unseen != 1 {
 		t.Fatal("peer-1000 (beyond the visible window) must be preserved")
+	}
+}
+
+// TestLegacyAddressBookSyncDuplicateSubmissionRetrySafe 回归 Issue #30 复审
+// 1e6504d0 P1-2：同一载荷连续提交两次（响应丢失后重试）不得误删客户端从未
+// 见过的设备。1001 条：客户端读取前 1000 条、删除其中一条后回传 999。首次
+// 提交后剩余 1000 条；原样重试时第 1001 条必须仍保留——旧逻辑在每次写回时
+// 重新选取"当前前 1000 行"，首次提交后第 1001 条已进入窗口，重试会将其误删，
+// 最终仅剩 999 条。
+func TestLegacyAddressBookSyncDuplicateSubmissionRetrySafe(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_sync_retry?mode=memory&cache=shared")
+	user := model.User{Username: "alice", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	total := LegacyAddressBookSyncLimit + 1 // 1001
+	books := make([]*model.AddressBook, 0, total)
+	for i := 0; i < total; i++ {
+		books = append(books, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), UserId: user.Id, CollectionId: 0,
+			Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	if err := DB.CreateInBatches(books, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 客户端读取前 LegacyAddressBookSyncLimit 条（peer-0..peer-999），
+	// 删除 peer-500 后回传 999 条。
+	payload := make([]*model.AddressBook, 0, LegacyAddressBookSyncLimit-1)
+	for i := 0; i < LegacyAddressBookSyncLimit; i++ {
+		if i == 500 {
+			continue
+		}
+		payload = append(payload, &model.AddressBook{
+			Id: fmt.Sprintf("peer-%d", i), Username: fmt.Sprintf("user-%d", i), Hostname: fmt.Sprintf("host-%d", i), Platform: "Windows",
+		})
+	}
+	svc := &AddressBookService{}
+	// 首次提交。
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	// 响应丢失，客户端原样重试同一载荷。
+	if err := svc.UpdateAddressBook(payload, user.Id); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ?", user.Id).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != int64(total)-1 {
+		t.Fatalf("rows after duplicate submission = %d, want %d", count, int64(total)-1)
+	}
+	// peer-500（客户端显式删除）被移除；peer-1000（客户端从未见过）始终保留。
+	var peer500, peer1000 int64
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ? AND id = ?", user.Id, "peer-500").Count(&peer500).Error; err != nil {
+		t.Fatal(err)
+	}
+	if peer500 != 0 {
+		t.Fatal("peer-500 (deleted by the client) should be removed")
+	}
+	if err := DB.Model(&model.AddressBook{}).Where("user_id = ? AND id = ?", user.Id, "peer-1000").Count(&peer1000).Error; err != nil {
+		t.Fatal(err)
+	}
+	if peer1000 != 1 {
+		t.Fatal("peer-1000 (never shown to the client) must survive duplicate submissions")
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
-	"sort"
 	"strings"
 )
 
@@ -140,31 +139,30 @@ func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.Addre
 		}
 	}
 	//2.4 删除（仅限默认集合中不在本次同步载荷内的行）
-	// Issue #30 re-review P1-C (b3b7138e round): the legacy GET truncates at
-	// LegacyAddressBookSyncLimit rows in row_id order, so the client's snapshot
-	// covers at most the first cap rows. A raw "delete everything absent from
-	// the payload" would also remove rows beyond the cap that the client never
-	// saw (1001 server rows, client saw 1000, deleted 1, posted 999 → the raw
-	// diff deletes 2, including the unseen row). Restrict deletion to the
-	// visible window: a row absent from the payload is deleted only when it is
-	// within the first cap rows by row_id; rows beyond that window were never
-	// shown to the client and are always preserved.
-	byRowId := make([]*model.AddressBook, len(dbABs))
-	copy(byRowId, dbABs)
-	sort.Slice(byRowId, func(i, j int) bool { return byRowId[i].RowId < byRowId[j].RowId })
-	visibleCount := len(byRowId)
-	if visibleCount > LegacyAddressBookSyncLimit {
-		visibleCount = LegacyAddressBookSyncLimit
-	}
-	visible := make(map[uint]struct{}, visibleCount)
-	for _, ab := range byRowId[:visibleCount] {
-		visible[ab.RowId] = struct{}{}
+	// Issue #30 re-review 1e6504d0 P1-2: restrict deletion to rows the client's
+	// snapshot provably contained. The legacy GET returns the first cap rows in
+	// row_id order, so the client's snapshot never contained a row newer than
+	// the last row it kept. A raw "delete everything absent from the payload"
+	// removes rows the client never saw; re-selecting the current first-cap
+	// window on every write-back is additionally not retry-safe — after the
+	// first application a row beyond the snapshot moves into the window, so a
+	// duplicate submission deletes it too (1001 rows, client saw 1000 and
+	// deleted 1, posted 999; the retry then also deletes row 1001). Delete a
+	// row absent from the payload only when its row_id is at most the maximum
+	// row_id present in the payload; rows newer than that were never in the
+	// client's read — or cannot be confirmed to have been — and are always
+	// preserved.
+	payloadMaxRowId := uint(0)
+	for id := range aBIds {
+		if dbAB, ok := dbABIds[id]; ok && dbAB.RowId > payloadMaxRowId {
+			payloadMaxRowId = dbAB.RowId
+		}
 	}
 	for id, dbAB := range dbABIds {
 		if _, ok := aBIds[id]; ok {
 			continue
 		}
-		if _, seen := visible[dbAB.RowId]; !seen {
+		if dbAB.RowId > payloadMaxRowId {
 			continue
 		}
 		if err := tx.Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
