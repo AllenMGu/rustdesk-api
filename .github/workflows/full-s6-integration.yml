@@ -286,7 +286,10 @@ jobs:
           echo "RDGEN build service answered GET / (generator image)"
           poller_ok=""
           for _ in $(seq 1 30); do
-            if docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen-poller >/dev/null 2>&1; then
+            # Issue #30 re-review 1e6504d0 P1-3: s6-svstat exits 0 on a
+            # successful query even when the service is down; `-o up` prints
+            # the actual status — require "true".
+            if [ "$(docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen-poller 2>/dev/null)" = "true" ]; then
               poller_ok=1
               break
             fi

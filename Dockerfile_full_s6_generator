@@ -114,9 +114,12 @@ RUN addgroup -S rdgen \
       /opt/rdgen/png \
       /opt/rdgen/temp_zips \
     && printf '%s\n' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/api || exit 1' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen || exit 1' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen-poller || exit 1' \
+      '# Issue #30 re-review 1e6504d0 P1-3: s6-svstat exits 0 on a successful' \
+      '# query even when the service is down; -o up prints the actual status' \
+      '# and the check requires "true".' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/api)" = true ] || exit 1' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen)" = true ] || exit 1' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen-poller)" = true ] || exit 1' \
       '# Issue #30 finding 32: business health — the API must answer its health' \
       '# endpoint (database migration version + LDAP config state), not merely' \
       '# run as a process. Port 21114 matches the shipped default api-addr;' \
