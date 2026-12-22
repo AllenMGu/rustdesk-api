@@ -135,10 +135,20 @@ jobs:
       - name: Build Full S6 integration image
         shell: bash
         run: |
+          set -euo pipefail
           docker build --pull \
             --build-arg BUILDARCH=amd64 \
             --file Dockerfile_full_s6 \
             --tag rustdesk-api:full-s6-integration .
+          # Issue #30 re-review fef88f63 P2: the plain Full-S6 image must declare
+          # a healthcheck — without it Docker never runs healthcheck.sh unless a
+          # deployment configures one externally.
+          hc="$(docker inspect --format '{{.Config.Healthcheck}}' rustdesk-api:full-s6-integration)"
+          if [ -z "$hc" ] || [ "$hc" = "<no value>" ]; then
+            echo "the Full-S6 image does not declare a HEALTHCHECK" >&2
+            exit 1
+          fi
+          echo "Full-S6 image declares a healthcheck: $hc"
 
       - name: Reject MUST_LOGIN without JWT key
         shell: bash
@@ -224,6 +234,37 @@ jobs:
           # under `set -u` the old `exit "$status"` aborted with an unbound
           # variable error even on success. The `ok` guard above already fails
           # the step when the API never answered, so success exits 0.
+          # Issue #30 re-review fef88f63 P2: the declared image healthcheck must
+          # pass on the running container, and stopping a service must flip the
+          # container unhealthy — restarting recovers it. This covers process
+          # stop/recovery for the plain Full-S6 image.
+          wait_health() {
+            local want="$1" tries="$2"
+            for _ in $(seq 1 "$tries"); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' full-s6-api-probe 2>/dev/null)" = "$want" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          if ! wait_health healthy 60; then
+            echo "the Full-S6 container did not become healthy (declared healthcheck)" >&2
+            exit 1
+          fi
+          echo "Full-S6 container is healthy (declared healthcheck)"
+          docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/api
+          if ! wait_health unhealthy 60; then
+            echo "stopping the api service did not make the container unhealthy" >&2
+            exit 1
+          fi
+          echo "container is unhealthy with the api service stopped"
+          docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -u /run/s6-rc/servicedirs/api
+          if ! wait_health healthy 60; then
+            echo "the container did not recover to healthy after restarting the api service" >&2
+            exit 1
+          fi
+          echo "container recovered to healthy after api restart"
           exit 0
 
       - name: Build and smoke-test the Full S6 Generator image
@@ -241,6 +282,15 @@ jobs:
             --build-arg BUILDARCH=amd64 \
             --file Dockerfile_full_s6_generator \
             --tag rustdesk-api:full-s6-generator-integration .
+          # Issue #30 re-review fef88f63 P2: verify the Generator image declares
+          # a healthcheck too (it already does — keep the check so a future
+          # Dockerfile edit cannot silently drop it).
+          hc="$(docker inspect --format '{{.Config.Healthcheck}}' rustdesk-api:full-s6-generator-integration)"
+          if [ -z "$hc" ] || [ "$hc" = "<no value>" ]; then
+            echo "the Full-S6 Generator image does not declare a HEALTHCHECK" >&2
+            exit 1
+          fi
+          echo "Full-S6 Generator image declares a healthcheck: $hc"
           docker run --detach --name full-s6-generator-smoke \
             --publish 127.0.0.1:21114:21114 \
             --publish 127.0.0.1:18000:8000 \
@@ -300,3 +350,33 @@ jobs:
             exit 1
           fi
           echo "RDGEN artifact poller service is up (generator image)"
+          # Issue #30 re-review fef88f63 P2 / 1e6504d0 P1-3 验收场景：API 保持
+          # 可用的同时停止轮询进程——声明的健康检查必须让容器转为不健康，
+          # 重启轮询后恢复健康。覆盖 Generator 镜像的进程停止与恢复。
+          wait_health() {
+            local want="$1" tries="$2"
+            for _ in $(seq 1 "$tries"); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' full-s6-generator-smoke 2>/dev/null)" = "$want" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          if ! wait_health healthy 60; then
+            echo "the Generator container did not become healthy (declared healthcheck)" >&2
+            exit 1
+          fi
+          echo "Generator container is healthy (declared healthcheck)"
+          docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/rdgen-poller
+          if ! wait_health unhealthy 60; then
+            echo "stopping the poller did not make the container unhealthy" >&2
+            exit 1
+          fi
+          echo "container is unhealthy with the poller stopped (API still up)"
+          docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svc -u /run/s6-rc/servicedirs/rdgen-poller
+          if ! wait_health healthy 60; then
+            echo "the container did not recover to healthy after restarting the poller" >&2
+            exit 1
+          fi
+          echo "container recovered to healthy after poller restart"
