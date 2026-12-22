@@ -199,9 +199,14 @@ def _check_disk_space(root):
         )
 
 
-def _check_extraction_limits(members):
+def _check_extraction_limits(members, remaining_total=None):
     """Issue #30 finding 28: declared-size and compression-ratio bounds that
-    reject oversized outputs and zip bombs before any bytes are written."""
+    reject oversized outputs and zip bombs before any bytes are written.
+
+    Issue #30 re-review b3b7138e P2-1 follow-up: remaining_total lets the
+    caller share the total budget across a run's archives — the declared bound
+    then reflects what earlier archives left, not a fresh full budget."""
+    budget = MAX_TOTAL_EXTRACTED_BYTES if remaining_total is None else remaining_total
     total = 0
     for member in members:
         name = Path(member.filename).name
@@ -210,7 +215,7 @@ def _check_extraction_limits(members):
                 f"GitHub artifact output {name} exceeds the per-file capacity limit"
             )
         total += member.file_size
-        if total > MAX_TOTAL_EXTRACTED_BYTES:
+        if total > budget:
             raise ValueError(
                 "GitHub artifact extraction exceeds the total capacity limit"
             )
@@ -221,6 +226,18 @@ def _check_extraction_limits(members):
             raise ValueError(
                 f"GitHub artifact output {name} has an implausible compression ratio"
             )
+
+
+def _directory_size(path):
+    """Total bytes of the files under path. Issue #30 re-review b3b7138e
+    P2-1 follow-up: the download loop tracks how much decrypted output earlier
+    archives already wrote into the shared staging directory, so later
+    archives only get the remaining budget."""
+    total = 0
+    for entry in Path(path).rglob("*"):
+        if entry.is_file():
+            total += entry.stat().st_size
+    return total
 
 
 def _verify_archive_digest(archive_path, artifact):
@@ -344,11 +361,26 @@ def _download_artifacts(artifacts, github_run):
                             raise ValueError(
                                 "GitHub artifact must contain exactly one encrypted build archive"
                             )
+                        # Issue #30 re-review b3b7138e P2-1 follow-up: share
+                        # the total extraction budget across the run's archives
+                        # — each archive gets only what earlier ones left, so
+                        # the combined decrypted output stays within
+                        # MAX_TOTAL_EXTRACTED_BYTES (previously each archive
+                        # got a fresh full budget).
+                        remaining_budget = (
+                            MAX_TOTAL_EXTRACTED_BYTES - _directory_size(staging)
+                        )
+                        if remaining_budget <= 0:
+                            raise ValueError(
+                                "GitHub artifact extraction exceeds the total capacity limit"
+                            )
                         # Issue #30 finding 28: bound the encrypted-archive
                         # extraction before writing — declared size and
                         # zip-bomb ratio (encrypted payloads are incompressible,
                         # so the ratio bound stays meaningful).
-                        _check_extraction_limits(encrypted_members)
+                        _check_extraction_limits(
+                            encrypted_members, remaining_total=remaining_budget
+                        )
                         # Issue #30 finding 28: streamed write with a counter —
                         # defense against forged zip headers.
                         written = 0
@@ -375,6 +407,7 @@ def _download_artifacts(artifacts, github_run):
                         github_run.uuid,
                         settings.ZIP_PASSWORD,
                         validate_name=lambda name: _valid_output_for_run(name, github_run),
+                        max_total_bytes=remaining_budget,
                     )
                 except (OSError, ValueError) as exc:
                     raise ValueError(

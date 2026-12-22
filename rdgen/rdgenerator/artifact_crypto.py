@@ -84,11 +84,15 @@ def _safe_member_name(member: zipfile.ZipInfo) -> str:
     return name
 
 
-def _copy_bounded(source, target, max_bytes: int, name: str) -> int:
-    """Stream-copy while counting the actual bytes; abort past the limit.
+def _copy_bounded(source, target, max_bytes: int, name: str, remaining_total: int) -> int:
+    """Stream-copy while counting the actual bytes; abort past the per-file
+    limit or the remaining total budget.
 
     Issue #30 re-review P2-1: declared ZIP sizes can lie, so the capacity
-    limit is also enforced on the bytes actually decompressed."""
+    limit is also enforced on the bytes actually decompressed.
+    Issue #30 re-review b3b7138e P2-1 follow-up: the total budget is checked
+    before every write (not only after a file completes), so a single file can
+    never push the combined output past the limit."""
     written = 0
     while True:
         chunk = source.read(CHUNK_SIZE)
@@ -98,6 +102,10 @@ def _copy_bounded(source, target, max_bytes: int, name: str) -> int:
         if written > max_bytes:
             raise ValueError(
                 f"Decrypted artifact output {name} exceeds the capacity limit while writing"
+            )
+        if written > remaining_total:
+            raise ValueError(
+                "Decrypted artifact extraction exceeds the total capacity limit while writing"
             )
         target.write(chunk)
 
@@ -202,13 +210,12 @@ def decrypt_archive(
                 if name in names:
                     raise ValueError(f"Encrypted artifact contains a duplicate output: {name}")
                 output = destination / name
+                remaining_total = max_total_bytes - total_written
                 with archive.open(member, "r") as source, output.open("xb") as target:
-                    written = _copy_bounded(source, target, max_bytes_per_file, name)
-                total_written += written
-                if total_written > max_total_bytes:
-                    raise ValueError(
-                        "Decrypted artifact extraction exceeds the total capacity limit"
+                    written = _copy_bounded(
+                        source, target, max_bytes_per_file, name, remaining_total
                     )
+                total_written += written
                 names.add(name)
     except (RuntimeError, zipfile.BadZipFile, EOFError) as exc:
         raise ValueError(
