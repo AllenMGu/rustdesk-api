@@ -100,11 +100,13 @@ func TestPaginateBehavior(t *testing.T) {
 // maxInt64/pageSize 后回绕）产生的负偏移会绕过饱和检查、以负 OFFSET 到达
 // 驱动。修复后任何极大页码都直接饱和到有效偏移边界，不产生负值。
 func TestPaginateExtremePageNoOverflow(t *testing.T) {
-	extremePages := []uint{
-		1 << 63, // int64(page) 恰好为最小负数
-		(1 << 63) + 12345,
-		^uint(0), // uint 最大值
-	}
+	// 按架构安全地构造极值页码（不使用超出平台 uint 的常量，32 位也可编译）：
+	// ^uint(0) 是各架构的 uint 最大值；maxU/2+1 在 64 位平台为 2^63——使
+	// int64(page) 变为负值、即本修复针对的溢出——在 32 位平台为 2^31（大但可
+	// 表示的页码）。两者对任意页大小都饱和到有效偏移边界，饱和分支在两种架构
+	// 上都会被走到。
+	maxU := ^uint(0)
+	extremePages := []uint{maxU/2 + 1, maxU}
 	for _, pageSize := range []uint{1, 10, 1000} {
 		for _, page := range extremePages {
 			sql := paginateSQL(t, page, pageSize)
