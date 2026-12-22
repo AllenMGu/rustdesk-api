@@ -17,6 +17,7 @@ import shutil
 import uuid
 import pyzipper
 from django.conf import settings as _settings
+from django.db import IntegrityError
 from django.db.models import Q
 from django.utils import timezone
 from .custom_config import build_custom_config
@@ -501,13 +502,28 @@ def generator_view(request):
             # remote workflow. The dispatch call is bounded by a timeout, and
             # every failure path records a terminal state on the task row, so
             # failed attempts leave a trace and crash windows are reconcilable.
-            new_github_run = GithubRun(
-                uuid=myuuid,
-                status="dispatching",
-                platform=platform,
-                filename=filename,
-            )
-            new_github_run.save()
+            # Issue #30 re-review P2-2: create the row atomically. The
+            # existence guard above is check-then-act: two concurrent posts
+            # carrying the same build_uuid can both pass it, and the unique
+            # constraint on GithubRun.uuid would then surface the loser as an
+            # unhandled IntegrityError (500). Insert first and reconcile on
+            # the unique violation so the loser returns the winner's task
+            # state instead of dispatching a duplicate workflow.
+            try:
+                new_github_run = GithubRun.objects.create(
+                    uuid=myuuid,
+                    status="dispatching",
+                    platform=platform,
+                    filename=filename,
+                )
+            except IntegrityError:
+                existing_run = GithubRun.objects.filter(uuid=myuuid).first()
+                if existing_run is None:
+                    raise
+                Path(zip_path).unlink(missing_ok=True)
+                if is_json or _wants_json(request):
+                    return JsonResponse(_build_state_json(existing_run), status=202)
+                return _render_build_state(request, existing_run, filename, platform)
             try:
                 response = requests.post(
                     url, json=data, headers=headers,

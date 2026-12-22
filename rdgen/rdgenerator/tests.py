@@ -512,6 +512,43 @@ class BuildTaskPersistenceTests(TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_concurrent_duplicate_build_uuid_reconciles_without_redispatch(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review P2-2: 模拟竞态——守卫的存在性检查看不到行
+        # （竞态窗口），但原子插入撞上唯一约束。败者必须返回胜出者的任务
+        # 状态（202），而不是 500 或重复派发工作流。
+        existing = GithubRun.objects.create(
+            uuid="9a5b0e6f-1234-4cde-8f56-777777777777",
+            status="in_progress",
+            github_run_id=777,
+            platform="windows",
+            filename="ExampleRustDesk",
+        )
+        real_filter = GithubRun.objects.filter
+        state = {"guard_checked": False}
+
+        def race_filter(*args, **kwargs):
+            queryset = real_filter(*args, **kwargs)
+            if not state["guard_checked"]:
+                state["guard_checked"] = True
+                return queryset.none()  # 守卫：竞态窗口内看不到已存在的行
+            return queryset
+
+        with patch.object(GithubRun.objects, "filter", race_filter):
+            result = self._post_generator(
+                self.client, {"build_uuid": existing.uuid}
+            )
+        self.assertEqual(202, result.status_code)
+        body = json.loads(result.content)
+        self.assertEqual("in_progress", body["status"])
+        self.assertEqual(existing.uuid, body["uuid"])
+        post.assert_not_called()
+        upload_input_blob.assert_not_called()
+        self.assertEqual(1, GithubRun.objects.count())
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_invalid_build_uuid_is_rejected(self, upload_input_blob, post):
         result = self._post_generator(self.client, {"build_uuid": "not-a-uuid"})
         self.assertEqual(400, result.status_code)
