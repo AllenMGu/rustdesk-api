@@ -95,4 +95,22 @@ func TestHealthEndpointFailsWhenMigrationsIncomplete(t *testing.T) {
 			t.Fatalf("status = %d, want 503", code)
 		}
 	})
+	// Issue #30 复审 P2-5：迁移历史落后于本二进制要求版本的旧数据库不得
+	// 被判定为健康（仅有版本记录存在不够）。
+	t.Run("database behind the required version", func(t *testing.T) {
+		setupHealthTestEnv(t, "file:health_behind?mode=memory&cache=shared")
+		if err := service.DB.Create(&model.Version{Version: model.DatabaseVersion - 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+		code, payload := getHealth(t, newHealthEngine())
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503: %+v", code, payload)
+		}
+		if payload["status"] != "error" {
+			t.Fatalf("status = %v, want error", payload["status"])
+		}
+		if req, ok := payload["required_migration_version"].(float64); !ok || req != float64(model.DatabaseVersion) {
+			t.Fatalf("required_migration_version = %v, want %d", payload["required_migration_version"], model.DatabaseVersion)
+		}
+	})
 }

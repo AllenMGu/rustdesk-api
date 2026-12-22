@@ -26,8 +26,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// Preserve administrator release decisions independently of initial-claim state.
-const DatabaseVersion = 273
+// DatabaseVersion aliases the shared schema requirement in the model package
+// so the API health endpoint can validate databases against the version this
+// binary requires (Issue #30 re-review P2-5).
+const DatabaseVersion = model.DatabaseVersion
 const ldapSessionSourceVersion = 270
 const emergencyAdminIsolationVersion = 272
 const ldapAdminSourceVersion = 273

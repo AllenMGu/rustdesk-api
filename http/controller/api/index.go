@@ -155,6 +155,18 @@ func (i *Index) Health(c *gin.Context) {
 		})
 		return
 	}
+	// Issue #30 re-review P2-5: 仅存在版本记录并不足够——迁移历史落后于本
+	// 二进制所要求版本的旧数据库不得被判定为健康（例如升级后迁移尚未完成，
+	// 或降级残留的旧库）。
+	if latest.Version < model.DatabaseVersion {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"status":                     "error",
+			"message":                    "database migration behind the required version",
+			"db_migration_version":       latest.Version,
+			"required_migration_version": model.DatabaseVersion,
+		})
+		return
+	}
 	ldapEnabled, ldapRecovery := false, false
 	if service.AllService != nil && service.AllService.LdapService != nil {
 		ldapEnabled = service.AllService.LdapService.Enabled()
