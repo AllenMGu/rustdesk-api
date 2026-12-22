@@ -75,9 +75,12 @@ jwt:
   expire-duration: 168h
 ldap:
   enable: false
+  # TLS 为可选：ldap:// 明文与 ldaps:// 加密均由此处显式选择，不强制加密。
+  # 使用 ldaps:// 时证书校验默认开启（tls-verify 省略或 true）；显式 false
+  # 仅用于自签/测试环境的兼容场景。TLS 连接失败不会回退明文。
   url: "ldap://ldap.example.com:389"
   tls-ca-file: ""
-  tls-verify: false
+  tls-verify: true
   base-dn: "dc=example,dc=com"
   bind-dn: ""
   bind-password: ""
@@ -98,6 +101,6 @@ ldap:
     email: "mail"
     first-name: "givenName"
     last-name: "sn"
-    sync: false         # If true, the user will be synchronized to the database when the user logs in. If false, the user will be synchronized to the database when the user be created.
-    admin-group: "cn=admin,dc=example,dc=com" # The group name of the admin group, if the user is in this group, the user will be an admin.
+    sync: false         # Profile sync only: when true, email/nickname are overwritten from the directory on every login. It does NOT control admin-role synchronization (see admin-group below). Default false = directory profiles never overwrite local data.
+    admin-group: "cn=admin,dc=example,dc=com" # Role sync: when set, directory membership decides the admin role on EVERY login (independent of the sync switch above). When empty, the directory grants no roles and local roles stay locally managed.
     allow-group: "cn=users,dc=example,dc=com" # The group name of the users group, if the user is in this group, the user will be an login. 

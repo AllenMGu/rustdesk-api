@@ -28,6 +28,56 @@ const (
 	shareTokenMaxLen = 128
 )
 
+const (
+	// webClientPageSize 是组装 /server-config 完整载荷时的分页大小。
+	webClientPageSize = 1000
+	// webClientMaxEntries 是单次 /server-config 响应的安全上限。
+	// Issue #30 finding 19：载荷现在完整返回用户的地址簿与设备
+	// （不再固定 1000 条静默截断）；该上限仅防止极端账号造成无界
+	// 内存与响应体积，触达上限时记录告警而非静默丢弃。
+	webClientMaxEntries = 50000
+)
+
+// listAllAddressBooks 逐页取完一个属主/集合的地址簿。超过
+// webClientMaxEntries 的截断会记录告警（此前为静默截断）。
+func listAllAddressBooks(ownerID, collectionID uint) []*model.AddressBook {
+	all := make([]*model.AddressBook, 0)
+	total := int64(-1)
+	for page := uint(1); ; page++ {
+		res := service.AllService.AddressBookService.ListByUserIdAndCollectionId(ownerID, collectionID, page, webClientPageSize)
+		all = append(all, res.AddressBooks...)
+		total = res.Total
+		if len(res.AddressBooks) < webClientPageSize || len(all) >= webClientMaxEntries {
+			break
+		}
+	}
+	if total >= 0 && int64(len(all)) < total {
+		global.Logger.Warnf("web-client server-config truncated address book user=%d collection=%d: %d/%d entries (cap %d)",
+			ownerID, collectionID, len(all), total, webClientMaxEntries)
+	}
+	return all
+}
+
+// listAllPeers 逐页取完一个用户的全部设备。超过 webClientMaxEntries
+// 的截断会记录告警（此前为静默截断）。
+func listAllPeers(userID uint) []*model.Peer {
+	all := make([]*model.Peer, 0)
+	total := int64(-1)
+	for page := uint(1); ; page++ {
+		res := service.AllService.PeerService.ListByUserIds([]uint{userID}, page, webClientPageSize)
+		all = append(all, res.Peers...)
+		total = res.Total
+		if len(res.Peers) < webClientPageSize || len(all) >= webClientMaxEntries {
+			break
+		}
+	}
+	if total >= 0 && int64(len(all)) < total {
+		global.Logger.Warnf("web-client server-config truncated devices user=%d: %d/%d entries (cap %d)",
+			userID, len(all), total, webClientMaxEntries)
+	}
+	return all
+}
+
 // ServerConfig 服务配置
 // @Tags WEBCLIENT
 // @Summary 服务配置
@@ -49,8 +99,7 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 			Guid: guid, Name: name, Owner: owner.Username, Rule: rule, Tags: make([]string, 0),
 		}
 		seenTags := map[string]bool{}
-		abs := service.AllService.AddressBookService.ListByUserIdAndCollectionId(owner.Id, collectionID, 1, 1000)
-		for _, ab := range abs.AddressBooks {
+		for _, ab := range listAllAddressBooks(owner.Id, collectionID) {
 			for _, tag := range api.WebClientAddressBookTags(ab) {
 				if tag != "" && !seenTags[tag] {
 					profile.Tags = append(profile.Tags, tag)
@@ -88,8 +137,7 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 		addAddressBook(owner, collection.Id, collection.Name, maxRules[collection.Id])
 	}
 
-	devices := service.AllService.PeerService.ListByUserIds([]uint{u.Id}, 1, 1000)
-	for _, device := range devices.Peers {
+	for _, device := range listAllPeers(u.Id) {
 		if existing, ok := peers[device.Id]; ok {
 			existing.Managed = true
 			existing.Info.Online = device.LastOnlineTime > time.Now().Add(-90*time.Second).Unix()
@@ -116,9 +164,9 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 	response.Success(
 		c,
 		gin.H{
-			"id_server":    global.Config.Rustdesk.IdServer,
-			"key":          global.Config.Rustdesk.Key,
-			"peers":        peers,
+			"id_server":     global.Config.Rustdesk.IdServer,
+			"key":           global.Config.Rustdesk.Key,
+			"peers":         peers,
 			"address_books": addressBooks,
 		},
 	)
@@ -160,6 +208,14 @@ func (i *WebClient) SharedPeer(c *gin.Context) {
 	}
 	sr := service.AllService.AddressBookService.SharedPeer(t)
 	if sr == nil || sr.Id == 0 {
+		response.Fail(c, 101, "share not found")
+		return
+	}
+	// Issue #30 finding 24: revocation policy — a share is only valid while
+	// its owner account is enabled. Disabled (or deleted) owners lose their
+	// shares immediately, without waiting for expiry.
+	owner := service.AllService.UserService.InfoById(sr.UserId)
+	if owner == nil || owner.Id == 0 || owner.Status != model.COMMON_STATUS_ENABLE {
 		response.Fail(c, 101, "share not found")
 		return
 	}

@@ -77,6 +77,22 @@ func (ps *PeerService) FinalizeInitialDeviceClaim(id, uuid string) error {
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
+		// Issue #30 finding 17: every owner assignment — including the
+		// automatic initial claim — is recorded in the ownership audit trail,
+		// in the same transaction as the assignment itself. A failed audit
+		// write rolls the claim back, so ownership is never changed without
+		// a trace.
+		if err := tx.Create(&model.PeerOwnershipAudit{
+			ActorID:         userID,
+			DeviceID:        strings.TrimSpace(id),
+			PreviousOwnerID: 0,
+			NewOwnerID:      userID,
+			Action:          "claim",
+			Result:          "success",
+			OccurredAt:      time.Now().Unix(),
+		}).Error; err != nil {
+			return err
+		}
 		return clearPendingDeviceClaims(tx, id, uuid)
 	})
 }
@@ -124,6 +140,16 @@ func (ps *PeerService) TransferDeviceOwner(actor *model.User, deviceID, uuid str
 		if changed {
 			if err := clearPendingDeviceClaims(tx, entry.DeviceID, strings.TrimSpace(uuid)); err != nil {
 				return err
+			}
+			// Issue #30 finding 24: revocation policy — when ownership moves
+			// away from a user, that user's peer shares for the device are
+			// revoked in the same transaction (they no longer hold rights to
+			// the device).
+			if oldOwner != 0 {
+				if err := tx.Where("user_id = ? AND peer_id = ?", oldOwner, strings.TrimSpace(deviceID)).
+					Delete(&model.ShareRecord{}).Error; err != nil {
+					return err
+				}
 			}
 			entry.Result = "success"
 		}

@@ -27,18 +27,23 @@ type LdapUser struct {
 // }
 
 type Ldap struct {
-	Enable              bool          `mapstructure:"enable"`
-	Url                 string        `mapstructure:"url"`
-	TlsCaFile           string        `mapstructure:"tls-ca-file"`
-	TlsVerify           bool          `mapstructure:"tls-verify"`
-	BaseDn              string        `mapstructure:"base-dn"`
-	BindDn              string        `mapstructure:"bind-dn"`
-	BindPassword        string        `mapstructure:"bind-password"`
-	ConnectTimeout      time.Duration `mapstructure:"connect-timeout"`
-	OperationTimeout    time.Duration `mapstructure:"operation-timeout"`
-	NestedGroups        bool          `mapstructure:"nested-groups"`
-	EmergencyLocalAdmin      bool     `mapstructure:"emergency-local-admin"`
-	EmergencyLocalAdminUsers []string `mapstructure:"emergency-local-admin-users"`
-	User                LdapUser      `mapstructure:"user"`
+	Enable    bool   `mapstructure:"enable"`
+	Url       string `mapstructure:"url"`
+	TlsCaFile string `mapstructure:"tls-ca-file"`
+	// TlsVerify is the optional certificate-verification setting (Issue #30
+	// finding 09). nil means "not configured" and defaults to verifying when
+	// ldaps:// is used; an explicit false remains available as a compatibility
+	// opt-out for self-signed or test directories. TLS usage itself stays
+	// optional and is selected by the URL scheme.
+	TlsVerify                *bool         `mapstructure:"tls-verify"`
+	BaseDn                   string        `mapstructure:"base-dn"`
+	BindDn                   string        `mapstructure:"bind-dn"`
+	BindPassword             string        `mapstructure:"bind-password"`
+	ConnectTimeout           time.Duration `mapstructure:"connect-timeout"`
+	OperationTimeout         time.Duration `mapstructure:"operation-timeout"`
+	NestedGroups             bool          `mapstructure:"nested-groups"`
+	EmergencyLocalAdmin      bool          `mapstructure:"emergency-local-admin"`
+	EmergencyLocalAdminUsers []string      `mapstructure:"emergency-local-admin-users"`
+	User                     LdapUser      `mapstructure:"user"`
 	// Group        LdapGroup `mapstructure:"group"`
 }

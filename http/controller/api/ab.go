@@ -32,7 +32,11 @@ type Ab struct {
 func (a *Ab) Ab(c *gin.Context) {
 	user := service.AllService.UserService.CurUser(c)
 
-	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, 1000)
+	// Issue #30 re-review P1-4: share the cap constant with the write-back so
+	// GET truncation stays bounded. The write-back is upsert-only (Issue #30
+	// re-review 81c086ca option A) — it never deletes rows absent from the
+	// payload — so no read snapshot is recorded here.
+	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, service.LegacyAddressBookSyncLimit)
 	tags := service.AllService.TagService.ListByUserIdAndCollectionId(user.Id, 0)
 
 	tagColors := map[string]uint{}
@@ -87,13 +91,13 @@ func (a *Ab) UpAb(c *gin.Context) {
 	}
 	user := service.AllService.UserService.CurUser(c)
 
-	err = service.AllService.AddressBookService.UpdateAddressBook(abd.Peers, user.Id)
-	if err != nil {
+	// Issue #30 re-review P1-4: apply the address-book and tag write-back in a
+	// single transaction so a tag failure rolls back the address-book changes
+	// instead of leaving the devices partially committed.
+	if err = service.AllService.AddressBookService.UpdateAddressBookAndTags(abd.Peers, user.Id, tc); err != nil {
 		response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
-
-	service.AllService.TagService.UpdateTags(user.Id, tc)
 
 	c.JSON(http.StatusOK, nil)
 }
@@ -146,6 +150,11 @@ func (a *Ab) TagAdd(c *gin.Context) {
 		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
 		return
 	}
+	// Issue #30 finding 21: strict DTO — the primary key is server-assigned
+	// and the collection association is never taken from the client (a nested
+	// "collection" object would let GORM upsert arbitrary collection rows).
+	t.IdModel = model.IdModel{}
+	t.Collection = nil
 
 	u := service.AllService.UserService.CurUser(c)
 	guid := c.Param("guid")
@@ -595,6 +604,9 @@ func (a *Ab) PeerAdd(c *gin.Context) {
 	f.UserId = uid
 	ab := f.ToAddressBook()
 	ab.CollectionId = cid
+	// Issue #30 finding 21: the primary key is server-assigned; ignore any
+	// client-supplied row_id on this write path.
+	ab.RowId = 0
 	if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
 		peer := service.AllService.PeerService.FindById(ab.Id)
 		if peer.RowId != 0 {
@@ -699,7 +711,14 @@ func (a *Ab) PeerUpdate(c *gin.Context) {
 		response.Error(c, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	fidstr := fid.(string)
+	// Issue #30 finding 21: safe type assertion — a non-string id (number,
+	// null, object) is a parameter error, not a panic (the bare assertion
+	// turned malformed input into a Gin-Recovery 500 / log-DoS vector).
+	fidstr, isStr := fid.(string)
+	if !isStr || fidstr == "" {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 
 	ab := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(uid, fidstr, cid)
 	if ab == nil || ab.RowId == 0 {
@@ -712,6 +731,24 @@ func (a *Ab) PeerUpdate(c *gin.Context) {
 	for k := range f {
 		if !utils.InArray(k, allowUp) {
 			delete(f, k)
+		}
+	}
+	// Issue #30 finding 21: strict DTO semantics for the remaining fields —
+	// password/hash/alias must be strings and tags must be a JSON array;
+	// anything else is a parameter error instead of reaching the database as
+	// an untyped value.
+	for _, key := range []string{"password", "hash", "alias"} {
+		if v, exists := f[key]; exists {
+			if _, isStr := v.(string); !isStr {
+				response.Error(c, response.TranslateMsg(c, "ParamsError"))
+				return
+			}
+		}
+	}
+	if v, exists := f["tags"]; exists {
+		if _, isArr := v.([]interface{}); !isArr {
+			response.Error(c, response.TranslateMsg(c, "ParamsError"))
+			return
 		}
 	}
 	//fmt.Println(f)

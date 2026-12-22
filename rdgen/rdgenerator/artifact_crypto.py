@@ -6,7 +6,6 @@ import base64
 import hashlib
 import hmac
 import os
-import shutil
 import stat
 import struct
 import sys
@@ -20,6 +19,17 @@ import pyzipper
 
 ARTIFACT_ARCHIVE_NAME = "rdgen-artifact.aes.zip"
 CHUNK_SIZE = 1024 * 1024
+
+# Issue #30 re-review P2-1: capacity limits for decrypted output. The GitHub
+# artifact poller checks declared sizes before calling decrypt_archive, but
+# decrypt_archive is also a standalone entry point (CLI) and declared ZIP
+# sizes can lie — a forged header can claim a small size while decompressing
+# to far more. Enforce per-file, total, and compression-ratio bounds here,
+# including the actual bytes written during streaming. Values mirror the
+# finding-28 limits in github_artifacts.py.
+MAX_DECRYPTED_BYTES_PER_FILE = 2 * 1024 * 1024 * 1024  # single output
+MAX_TOTAL_DECRYPTED_BYTES = 4 * 1024 * 1024 * 1024  # all outputs combined
+MAX_DECRYPT_COMPRESSION_RATIO = 100  # zip-bomb guard
 
 
 def derive_artifact_password(master_password: str, build_uuid: str) -> bytes:
@@ -74,6 +84,32 @@ def _safe_member_name(member: zipfile.ZipInfo) -> str:
     return name
 
 
+def _copy_bounded(source, target, max_bytes: int, name: str, remaining_total: int) -> int:
+    """Stream-copy while counting the actual bytes; abort past the per-file
+    limit or the remaining total budget.
+
+    Issue #30 re-review P2-1: declared ZIP sizes can lie, so the capacity
+    limit is also enforced on the bytes actually decompressed.
+    Issue #30 re-review b3b7138e P2-1 follow-up: the total budget is checked
+    before every write (not only after a file completes), so a single file can
+    never push the combined output past the limit."""
+    written = 0
+    while True:
+        chunk = source.read(CHUNK_SIZE)
+        if not chunk:
+            return written
+        written += len(chunk)
+        if written > max_bytes:
+            raise ValueError(
+                f"Decrypted artifact output {name} exceeds the capacity limit while writing"
+            )
+        if written > remaining_total:
+            raise ValueError(
+                "Decrypted artifact extraction exceeds the total capacity limit while writing"
+            )
+        target.write(chunk)
+
+
 def encrypt_files(
     files: list[str | Path],
     output_path: str | Path,
@@ -120,6 +156,9 @@ def decrypt_archive(
     build_uuid: str,
     master_password: str,
     validate_name: Callable[[str], bool] | None = None,
+    max_bytes_per_file: int = MAX_DECRYPTED_BYTES_PER_FILE,
+    max_total_bytes: int = MAX_TOTAL_DECRYPTED_BYTES,
+    max_compression_ratio: int = MAX_DECRYPT_COMPRESSION_RATIO,
 ) -> list[str]:
     """Decrypt a build-scoped AES ZIP into a fresh directory."""
     password = derive_artifact_password(master_password, build_uuid)
@@ -132,6 +171,9 @@ def decrypt_archive(
             members = archive.infolist()
             if not members:
                 raise ValueError("Encrypted artifact is empty")
+            # Issue #30 re-review P2-1: reject oversized outputs and zip bombs
+            # from the declared sizes before any bytes are written.
+            declared_total = 0
             for member in members:
                 if member.is_dir():
                     continue
@@ -139,11 +181,41 @@ def decrypt_archive(
                 name = _safe_member_name(member)
                 if validate_name is not None and not validate_name(name):
                     continue
+                if member.file_size > max_bytes_per_file:
+                    raise ValueError(
+                        f"Decrypted artifact output {name} exceeds the per-file capacity limit"
+                    )
+                declared_total += member.file_size
+                if declared_total > max_total_bytes:
+                    raise ValueError(
+                        "Decrypted artifact extraction exceeds the total capacity limit"
+                    )
+                if (
+                    member.compress_size > 0
+                    and member.file_size / member.compress_size
+                    > max_compression_ratio
+                ):
+                    raise ValueError(
+                        f"Decrypted artifact entry {name} exceeds the compression-ratio limit"
+                    )
+            # Issue #30 re-review P2-1: declared sizes can lie, so enforce the
+            # limits again on the actual bytes while streaming each entry.
+            total_written = 0
+            for member in members:
+                if member.is_dir():
+                    continue
+                name = _safe_member_name(member)
+                if validate_name is not None and not validate_name(name):
+                    continue
                 if name in names:
                     raise ValueError(f"Encrypted artifact contains a duplicate output: {name}")
                 output = destination / name
+                remaining_total = max_total_bytes - total_written
                 with archive.open(member, "r") as source, output.open("xb") as target:
-                    shutil.copyfileobj(source, target, length=CHUNK_SIZE)
+                    written = _copy_bounded(
+                        source, target, max_bytes_per_file, name, remaining_total
+                    )
+                total_written += written
                 names.add(name)
     except (RuntimeError, zipfile.BadZipFile, EOFError) as exc:
         raise ValueError(

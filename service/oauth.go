@@ -12,9 +12,9 @@ import (
 	"golang.org/x/oauth2/github"
 
 	// "golang.org/x/oauth2/google"
-	"gorm.io/gorm"
-	// "io"
 	"fmt"
+	"gorm.io/gorm"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +25,15 @@ import (
 
 type OauthService struct {
 }
+
+// Issue #30 finding 04: OAuth auto-linking must not silently inherit an
+// existing account from provider-supplied data alone. These errors force an
+// explicit, authenticated bind for sensitive targets.
+var (
+	ErrOauthAdminAutoLinkRestricted = errors.New("administrator accounts cannot be auto-linked to OAuth identities; an explicit administrator bind is required")
+	ErrOauthLDAPAutoLinkRestricted  = errors.New("directory-managed accounts cannot be auto-linked to OAuth identities")
+	ErrOauthSubjectMismatch         = errors.New("OIDC subject does not match the verified identity")
+)
 
 // Define a struct to parse the .well-known/openid-configuration response
 type OidcEndpoint struct {
@@ -51,6 +60,26 @@ type OauthCacheItem struct {
 	Nonce      string `json:"nonce"`
 }
 
+// OauthCachePublicView is the restricted projection of a cached
+// authorization state returned to API consumers (Issue #30 finding 10).
+// One-time secrets (Verifier, Nonce), internal device identifiers, and the
+// bound user id are never serialized.
+type OauthCachePublicView struct {
+	Op       string `json:"op"`
+	Username string `json:"username,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Email    string `json:"email,omitempty"`
+}
+
+func (oci *OauthCacheItem) PublicView() OauthCachePublicView {
+	return OauthCachePublicView{
+		Op:       oci.Op,
+		Username: oci.Username,
+		Name:     oci.Name,
+		Email:    oci.Email,
+	}
+}
+
 func (oci *OauthCacheItem) ToOauthUser() *model.OauthUser {
 	return &model.OauthUser{
 		OpenId:   oci.OpenId,
@@ -65,6 +94,11 @@ var OauthCache = &sync.Map{}
 const (
 	OauthActionTypeLogin = "login"
 	OauthActionTypeBind  = "bind"
+	// OauthActionTypeBindPending marks a login paused for admin binding
+	// (Issue #30 re-review P1-3): an unbound user's OAuth login with
+	// auto-registration disabled. The polling client keeps waiting; the state
+	// is consumable by BindConfirm, which hands it back to the login flow.
+	OauthActionTypeBindPending = "bind_pending"
 )
 
 func (oci *OauthCacheItem) UpdateFromOauthUser(oauthUser *model.OauthUser) {
@@ -93,6 +127,22 @@ func (os *OauthService) SetOauthCache(key string, item *OauthCacheItem, expire u
 
 func (os *OauthService) DeleteOauthCache(key string) {
 	OauthCache.Delete(key)
+}
+
+// ConsumeOauthCache atomically removes and returns the cached
+// authorization state (Issue #30 finding 10). One-time states must not be
+// consumable twice: concurrent holders of the same state race on a single
+// LoadAndDelete, and exactly one caller receives the item.
+func (os *OauthService) ConsumeOauthCache(key string) (*OauthCacheItem, bool) {
+	v, ok := OauthCache.LoadAndDelete(key)
+	if !ok {
+		return nil, false
+	}
+	item, ok := v.(*OauthCacheItem)
+	if !ok {
+		return nil, false
+	}
+	return item, true
 }
 
 func (os *OauthService) BeginAuth(op string) (error error, state, verifier, nonce, url string) {
@@ -134,7 +184,10 @@ func (os *OauthService) FetchOidcProvider(issuer string) (error, *oidc.Provider)
 	// Get the HTTP client (with or without proxy based on configuration)
 	client := getHTTPClientWithProxy()
 
-	ctx := oidc.ClientContext(context.Background(), client)
+	// Issue #30 finding 23: explicit deadline on the discovery round-trips.
+	ctx, cancel := oauthContext()
+	defer cancel()
+	ctx = oidc.ClientContext(ctx, client)
 
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
@@ -145,6 +198,10 @@ func (os *OauthService) FetchOidcProvider(issuer string) (error, *oidc.Provider)
 }
 
 func (os *OauthService) GithubProvider() *oidc.Provider {
+	// Issue #30 finding 23: provider construction must not run on an
+	// unbounded background context.
+	ctx, cancel := oauthContext()
+	defer cancel()
 	return (&oidc.ProviderConfig{
 		IssuerURL:     "",
 		AuthURL:       github.Endpoint.AuthURL,
@@ -153,10 +210,12 @@ func (os *OauthService) GithubProvider() *oidc.Provider {
 		UserInfoURL:   model.UserEndpointGithub,
 		JWKSURL:       "",
 		Algorithms:    nil,
-	}).NewProvider(context.Background())
+	}).NewProvider(ctx)
 }
 
 func (os *OauthService) LinuxdoProvider() *oidc.Provider {
+	ctx, cancel := oauthContext()
+	defer cancel()
 	return (&oidc.ProviderConfig{
 		IssuerURL:     "",
 		AuthURL:       "https://connect.linux.do/oauth2/authorize",
@@ -165,7 +224,7 @@ func (os *OauthService) LinuxdoProvider() *oidc.Provider {
 		UserInfoURL:   model.UserEndpointLinuxdo,
 		JWKSURL:       "",
 		Algorithms:    nil,
-	}).NewProvider(context.Background())
+	}).NewProvider(ctx)
 }
 
 // GetOauthConfig retrieves the OAuth2 configuration based on the provider name
@@ -212,31 +271,54 @@ func (os *OauthService) GetOauthConfig(op string) (err error, oauthInfo *model.O
 	return nil, oauthInfo, oauthConfig, provider
 }
 
+// oauthHTTPTimeout bounds every outbound OAuth HTTP request (Issue #30
+// finding 23) — proxy and non-proxy paths alike. oauthResponseLimit caps
+// the size of IdP responses read into memory. A hung or malicious IdP
+// endpoint can no longer tie up server resources or memory indefinitely.
+const (
+	oauthHTTPTimeout   = 60 * time.Second
+	oauthResponseLimit = 1 << 20 // 1 MiB
+)
+
+// oauthContext returns a context with an explicit deadline for OAuth HTTP
+// round-trips (Issue #30 finding 23).
+func oauthContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), oauthHTTPTimeout)
+}
+
 func getHTTPClientWithProxy() *http.Client {
-	//add timeout 30s
-	timeout := time.Duration(60) * time.Second
+	// Issue #30 finding 23: every path returns a client with an explicit
+	// timeout — http.DefaultClient (no timeout) is never returned, including
+	// the non-proxy path and the proxy misconfiguration fallbacks.
+	fallback := &http.Client{Timeout: oauthHTTPTimeout}
 	if Config.Proxy.Enable {
 		if Config.Proxy.Host == "" {
 			Logger.Warn("Proxy is enabled but proxy host is empty.")
-			return http.DefaultClient
+			return fallback
 		}
 		proxyURL, err := url.Parse(Config.Proxy.Host)
 		if err != nil {
 			Logger.Warn("Invalid proxy URL: ", err)
-			return http.DefaultClient
+			return fallback
 		}
 		transport := &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		}
-		return &http.Client{Transport: transport, Timeout: timeout}
+		return &http.Client{Transport: transport, Timeout: oauthHTTPTimeout}
 	}
-	return http.DefaultClient
+	return fallback
 }
-func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.Provider, code string, verifier string, nonce string, userData interface{}) (err error, client *http.Client) {
+func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.Provider, code string, verifier string, nonce string, userData interface{}) (err error, client *http.Client, idToken *oidc.IDToken) {
 
 	// 设置代理客户端
 	httpClient := getHTTPClientWithProxy()
-	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
+	// Issue #30 finding 23: explicit deadline for the token exchange, ID
+	// token verification (JWKS fetch), and the userinfo round-trip; the same
+	// bounded client serves the oauth2 library and the oidc key set.
+	ctx, cancel := oauthContext()
+	defer cancel()
+	ctx = oidc.ClientContext(ctx, httpClient)
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	exchangeOpts := make([]oauth2.AuthCodeOption, 0, 1)
 	if verifier != "" {
@@ -247,7 +329,7 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 
 	if err != nil {
 		Logger.Warn("oauthConfig.Exchange() failed: ", err)
-		return errors.New("GetOauthTokenError"), nil
+		return errors.New("GetOauthTokenError"), nil, nil
 	}
 
 	// 获取 ID Token， github没有id_token
@@ -255,10 +337,11 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	if ok && rawIDToken != "" {
 		// 验证 ID Token
 		v := provider.Verifier(&oidc.Config{ClientID: oauthConfig.ClientID})
-		idToken, err2 := v.Verify(ctx, rawIDToken)
+		var err2 error
+		idToken, err2 = v.Verify(ctx, rawIDToken)
 		if err2 != nil {
 			Logger.Warn("IdTokenVerifyError: ", err2)
-			return errors.New("IdTokenVerifyError"), nil
+			return errors.New("IdTokenVerifyError"), nil, nil
 		}
 		if nonce != "" {
 			// 验证 nonce
@@ -267,22 +350,29 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 			}
 			if err2 = idToken.Claims(&claims); err2 != nil {
 				Logger.Warn("Failed to parse ID Token claims: ", err)
-				return errors.New("IDTokenClaimsError"), nil
+				return errors.New("IDTokenClaimsError"), nil, nil
 			}
 
 			if claims.Nonce != nonce {
 				Logger.Warn("Nonce does not match")
-				return errors.New("NonceDoesNotMatch"), nil
+				return errors.New("NonceDoesNotMatch"), nil, nil
 			}
 		}
 	}
 
 	// 获取用户信息
 	client = oauthConfig.Client(ctx, token)
-	resp, err := client.Get(provider.UserInfoEndpoint())
+	// Issue #30 finding 23: carry the deadline/cancellation on the request
+	// itself (client.Get would run on a background context).
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, provider.UserInfoEndpoint(), nil)
+	if reqErr != nil {
+		Logger.Warn("failed building user info request: ", reqErr)
+		return errors.New("GetOauthUserInfoError"), nil, nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		Logger.Warn("failed getting user info: ", err)
-		return errors.New("GetOauthUserInfoError"), nil
+		return errors.New("GetOauthUserInfoError"), nil, nil
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -291,18 +381,20 @@ func (os *OauthService) callbackBase(oauthConfig *oauth2.Config, provider *oidc.
 	}()
 
 	// 解析用户信息
-	if err = json.NewDecoder(resp.Body).Decode(userData); err != nil {
+	// Issue #30 finding 23: bound the response read — userinfo payloads are
+	// small JSON documents.
+	if err = json.NewDecoder(io.LimitReader(resp.Body, oauthResponseLimit)).Decode(userData); err != nil {
 		Logger.Warn("failed decoding user info: ", err)
-		return errors.New("DecodeOauthUserInfoError"), nil
+		return errors.New("DecodeOauthUserInfoError"), nil, nil
 	}
 
-	return nil, client
+	return nil, client, idToken
 }
 
 // githubCallback github回调
 func (os *OauthService) githubCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.GithubUser{}
-	err, client := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	err, client, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
 	if err != nil {
 		return err, nil
 	}
@@ -316,7 +408,7 @@ func (os *OauthService) githubCallback(oauthConfig *oauth2.Config, provider *oid
 // linuxdoCallback linux.do回调
 func (os *OauthService) linuxdoCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.LinuxdoUser{}
-	err, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	err, _, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
 	if err != nil {
 		return err, nil
 	}
@@ -326,8 +418,30 @@ func (os *OauthService) linuxdoCallback(oauthConfig *oauth2.Config, provider *oi
 // oidcCallback oidc回调, 通过code获取用户信息
 func (os *OauthService) oidcCallback(oauthConfig *oauth2.Config, provider *oidc.Provider, code, verifier, nonce string) (error, *model.OauthUser) {
 	var user = &model.OidcUser{}
-	if err, _ := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user); err != nil {
+	err, _, idToken := os.callbackBase(oauthConfig, provider, code, verifier, nonce, user)
+	if err != nil {
 		return err, nil
+	}
+	// Issue #30 finding 10: OIDC requires a verified ID token; the userinfo
+	// response alone is not an authenticated assertion and must not create
+	// or link an identity.
+	if idToken == nil {
+		Logger.Warn("OIDC provider returned no id_token; rejecting the callback")
+		return errors.New("IdTokenRequired"), nil
+	}
+	// Issue #30 finding 04: the userinfo subject must match the subject inside
+	// the verified ID token, so the userinfo endpoint cannot substitute a
+	// different identity for the authenticated one.
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err := idToken.Claims(&claims); err != nil {
+		Logger.Warn("Failed to parse ID Token subject: ", err)
+		return errors.New("IDTokenClaimsError"), nil
+	}
+	if claims.Subject == "" || claims.Subject != user.Sub {
+		Logger.Warn("OIDC subject mismatch between ID token and userinfo response")
+		return ErrOauthSubjectMismatch, nil
 	}
 	return nil, user.ToOauthUser()
 }
@@ -512,7 +626,8 @@ func (os *OauthService) getGithubPrimaryEmail(client *http.Client, githubUser *m
 		Verified bool   `json:"verified"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&emails); err != nil {
+	// Issue #30 finding 23: bound the response read.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, oauthResponseLimit)).Decode(&emails); err != nil {
 		return fmt.Errorf("failed to decode response: %w", err)
 	}
 

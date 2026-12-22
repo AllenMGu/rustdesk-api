@@ -1,0 +1,54 @@
+# Dependency update mechanism (Issue #30 finding 33).
+#
+# All GitHub Actions in .github/workflows/ are pinned to full commit SHAs;
+# Dependabot keeps those pins current (it updates the SHA and the version
+# comment together). Base images are pinned by multi-arch manifest digest
+# and are likewise maintained by the docker ecosystem.
+#
+# Exceptions — actions WITHOUT release tags are pinned to branch commits and
+# must be updated manually (see docs/supply-chain.md):
+#   jlumbroso/free-disk-space@main
+#   pierotofy/set-swap-space@master
+#   rustdesk-org/arch-makepkg-action@master
+#   rustdesk-org/run-on-arch-action@amd64-support
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: pip
+    directory: /rdgen
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: docker
+    directory: /rdgen
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope

@@ -55,6 +55,20 @@ class GenerateForm(forms.Form):
     sh_secret_field = forms.CharField(required=False)
     ui_mode = forms.BooleanField(initial=True, required=False)
 
+    # Issue #30 finding 27: optional client-provided idempotency key. A
+    # re-post with the same build_uuid returns the existing task state
+    # instead of dispatching a duplicate workflow. Must be a UUID so the
+    # build URL stays unguessable.
+    build_uuid = forms.CharField(
+        required=False,
+        validators=[
+            RegexValidator(
+                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                "build_uuid must be a UUID.",
+            )
+        ],
+    )
+
     #Platform
     platform = forms.ChoiceField(choices=[('windows','Windows 64Bit'),('windows-x86','Windows 32Bit'),('linux','Linux'),('android','Android'),('macos','macOS')], initial='windows')
     version = forms.ChoiceField(choices=RUSTDESK_VERSIONS, initial='1.4.9')

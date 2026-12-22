@@ -64,7 +64,7 @@ The relevant variables are:
 | `RUSTDESK_API_JWT_KEY` | Shared HS256 key used by the API issuer and hbbs verifier; generate with `openssl rand -hex 32` and keep unchanged | required when `MUST_LOGIN=Y` |
 | `RUSTDESK_API_SETTINGS_KEY` | Encrypts LDAP bind passwords saved in API Web; generate with `openssl rand -hex 32` and keep unchanged | required for UI password saves |
 | `RDGEN_SECRET_KEY` | Unique Django secret; generate with `openssl rand -hex 32` | required |
-| `RDGEN_INTERNAL_TOKEN` | Authenticates the API proxy to the internal RDGen service | required |
+| `RDGEN_INTERNAL_TOKEN` | Authenticates the API proxy to the internal RDGen service. RDGen internal endpoints fail closed (Issue #30 finding 29): without this token the API and RDGen must share the same value, and unconfigured RDGen rejects all internal requests with 503 | required |
 | `RDGEN_GITHUB_USER` | Owner of this repository | `AllenMGu` |
 | `RDGEN_GITHUB_REPOSITORY` | Repository containing API and RDGen | `rustdesk-api` |
 | `RDGEN_GITHUB_BRANCH` | Branch containing the dispatched RDGen workflows | `master` |
@@ -205,8 +205,14 @@ leave `SKIP_GHCR=false`. The resulting image is
 - Do not place GitHub tokens, passwords, private keys, or permanent RustDesk
   passwords in the Dockerfile, compose file, or Git repository.
 - When `MUST_LOGIN=Y`, set a strong `RUSTDESK_API_JWT_KEY`. The same value
-  must be visible to the API token issuer and the hbbs verifier. The S6
-  preflight check stops the container before `hbbs` starts if the key is empty.
+  must be visible to the API token issuer and the hbbs verifier — both read
+  the same `RUSTDESK_API_JWT_KEY` environment variable, so export it (do not
+  set `jwt.key` only in the config file; hbbs reads the environment only).
+  The S6 preflight check (Issue #30 finding 31) stops the container before
+  `hbbs` starts when the key is empty with `MUST_LOGIN=Y`, and validates any
+  non-empty key: at least 32 characters, not a repeated character, and not a
+  known placeholder value. A key present only in the config file (without the
+  environment variable) produces a consistency warning.
 - Generator creation, artifact listing, downloads, and local deletion require
   an authenticated RustDesk API Web administrator.
 - Keep `RDGEN_BIND_HOST=127.0.0.1`; port `8000` is an internal service and
@@ -217,3 +223,19 @@ leave `SKIP_GHCR=false`. The resulting image is
   that field or `RUSTDESK_PUBLIC_KEY_FILE`.
 - A preset permanent password is embedded in the generated client. Rotate any
   password that has previously been pasted into chat or logs.
+
+## Health checks
+
+The container `HEALTHCHECK` verifies business health, not just process
+existence (Issue #30 finding 32):
+
+- the S6 services (`api`, `rdgen`, `rdgen-poller`) must be up;
+- the API must answer `GET /api/health` — an anonymous, read-only endpoint
+  that reports the database migration version (`db_migration_version`) and
+  the LDAP configuration state (`ldap_enabled`, `ldap_recovery`). It returns
+  **503** when the database is unreachable or migrations are incomplete;
+- a container whose LDAP settings are in the recovery state (unreadable /
+  undecryptable) is reported unhealthy via `ldap_recovery:true`.
+
+The healthcheck targets port `21114`, the shipped default `api-addr`;
+deployments that override `api-addr` must adjust the healthcheck accordingly.

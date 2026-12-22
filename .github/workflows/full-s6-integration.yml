@@ -2,6 +2,7 @@ name: Full S6 Integration
 
 on:
   workflow_dispatch:
+  workflow_call:
   pull_request:
     paths:
       - 'Dockerfile_full_s6'
@@ -38,19 +39,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
       - name: Checkout upstream admin UI
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: lejianwen/rustdesk-api-web
           path: rustdesk-api-web
           ref: master
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20'
 
@@ -72,7 +73,7 @@ jobs:
             rustdesk-api-web/src/views/address_book/components/shareByWebClient.vue
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.23'
           cache: false
@@ -86,7 +87,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
@@ -100,15 +101,54 @@ jobs:
       - name: Validate registration probe
         run: python3 -m py_compile tests/desktop_websocket_register.py
 
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23.10'
+          cache: false
+
+      - name: Build the real API binary from source
+        # Issue #30 finding 35: the integration image must embed the API
+        # actually built from this commit — not the prebuilt
+        # tests/fixtures/apimain substitute. Static musl build so the binary
+        # runs on the alpine base image.
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl musl-dev musl-tools
+          mkdir -p amd64/release
+          CC=musl-gcc CGO_ENABLED=1 CGO_LDFLAGS="-static" \
+            go build -mod=mod -ldflags "-s -w" -o amd64/release/apimain ./cmd/apimain.go
+          # Issue #30 re-review P1-6: stage the runtime resources exactly like
+          # the official packaging (build.yml) does. The integration image
+          # previously copied only the binary into amd64/release, so the API's
+          # config read (conf/config.yaml) failed inside the image and startup
+          # was aborted (config.go panics on a ReadInConfig error). conf and
+          # resources are required to boot; docs and the data/runtime dirs
+          # complete the official layout.
+          cp -ar resources amd64/release/
+          cp -ar docs amd64/release/
+          cp -ar conf amd64/release/
+          mkdir -p amd64/release/data amd64/release/runtime
+
       - name: Build Full S6 integration image
         shell: bash
         run: |
-          mkdir -p amd64/release
-          install -m 0755 tests/fixtures/apimain amd64/release/apimain
+          set -euo pipefail
           docker build --pull \
             --build-arg BUILDARCH=amd64 \
             --file Dockerfile_full_s6 \
             --tag rustdesk-api:full-s6-integration .
+          # Issue #30 re-review fef88f63 P2: the plain Full-S6 image must declare
+          # a healthcheck — without it Docker never runs healthcheck.sh unless a
+          # deployment configures one externally.
+          hc="$(docker inspect --format '{{.Config.Healthcheck}}' rustdesk-api:full-s6-integration)"
+          if [ -z "$hc" ] || [ "$hc" = "<no value>" ]; then
+            echo "the Full-S6 image does not declare a HEALTHCHECK" >&2
+            exit 1
+          fi
+          echo "Full-S6 image declares a healthcheck: $hc"
 
       - name: Reject MUST_LOGIN without JWT key
         shell: bash
@@ -135,6 +175,7 @@ jobs:
         run: |
           docker run --detach --name full-s6-websocket \
             --publish 127.0.0.1:21118:21118 \
+            --publish 127.0.0.1:21114:21114 \
             --env RELAY=127.0.0.1:21117 \
             --env MUST_LOGIN=Y \
             --env RUSTDESK_API_JWT_KEY=integration-test-jwt-key-0123456789abcdef \
@@ -148,4 +189,210 @@ jobs:
             docker logs full-s6-websocket
           fi
           docker rm --force full-s6-websocket >/dev/null
+          # Issue #30 re-review P1-5: propagate the probe's exit code AFTER
+          # cleanup. Without this the step ended on `docker rm` (always 0), so
+          # a failing WebSocket probe was reported as a passing step.
           exit "$status"
+
+      - name: Probe the real HTTP API
+        # Issue #30 finding 35: cover the actual API served by the binary
+        # built in this job, not only the substitute probe program.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name full-s6-api-probe \
+            --publish 127.0.0.1:21114:21114 \
+            --env RELAY=127.0.0.1:21117 \
+            rustdesk-api:full-s6-integration
+          trap 'docker logs full-s6-api-probe || true; docker rm --force full-s6-api-probe >/dev/null 2>&1 || true' EXIT
+          ok=""
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:21114/api/version >/tmp/api-version.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "the real API did not answer GET /api/version" >&2
+            exit 1
+          fi
+          echo "GET /api/version answered:"
+          cat /tmp/api-version.json
+          # Issue #30 re-review P1-6 / finding 32: the business-level health
+          # endpoint must answer too — not merely the version endpoint. It
+          # verifies the database is migrated and reports LDAP state, so a
+          # container that booted but cannot serve is caught here.
+          if ! curl -sf http://127.0.0.1:21114/api/health >/tmp/api-health.json 2>/dev/null; then
+            echo "the real API did not answer GET /api/health" >&2
+            exit 1
+          fi
+          echo "GET /api/health answered:"
+          cat /tmp/api-health.json
+          # Issue #30 re-review P1-5: judge this step's result independently.
+          # `status` is not defined here (it belonged to the WebSocket step);
+          # under `set -u` the old `exit "$status"` aborted with an unbound
+          # variable error even on success. The `ok` guard above already fails
+          # the step when the API never answered, so success exits 0.
+          # Issue #30 re-review fef88f63 P2: the declared image healthcheck must
+          # pass on the running container, and stopping a service must flip the
+          # container unhealthy — restarting recovers it. This covers process
+          # stop/recovery for the plain Full-S6 image.
+          wait_health() {
+            local want="$1" tries="$2"
+            for _ in $(seq 1 "$tries"); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' full-s6-api-probe 2>/dev/null)" = "$want" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          if ! wait_health healthy 60; then
+            echo "the Full-S6 container did not become healthy (declared healthcheck)" >&2
+            exit 1
+          fi
+          echo "Full-S6 container is healthy (declared healthcheck)"
+          docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/api
+          if ! wait_health unhealthy 60; then
+            echo "stopping the api service did not make the container unhealthy" >&2
+            exit 1
+          fi
+          echo "container is unhealthy with the api service stopped"
+          docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -u /run/s6-rc/servicedirs/api
+          if ! wait_health healthy 60; then
+            echo "the container did not recover to healthy after restarting the api service" >&2
+            exit 1
+          fi
+          echo "container recovered to healthy after api restart"
+          exit 0
+
+      - name: Build and smoke-test the Full S6 Generator image
+        # Issue #30 re-review P1-6 / b3b7138e P1-B: the release gate must cover
+        # the Full-S6-Generator image end to end — not only the Go API's
+        # /api/health, but also the RDGEN build service and its artifact poller
+        # (rdgen-prepare fails closed without SECRET_KEY / RDGEN_INTERNAL_TOKEN
+        # / GHUSER / GHBEARER / ZIP_PASSWORD). It reuses the staged
+        # amd64/release (conf/resources staged by the build step above),
+        # mirroring the official packaging flow.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            --build-arg BUILDARCH=amd64 \
+            --file Dockerfile_full_s6_generator \
+            --tag rustdesk-api:full-s6-generator-integration .
+          # Issue #30 re-review fef88f63 P2: verify the Generator image declares
+          # a healthcheck too (it already does — keep the check so a future
+          # Dockerfile edit cannot silently drop it).
+          hc="$(docker inspect --format '{{.Config.Healthcheck}}' rustdesk-api:full-s6-generator-integration)"
+          if [ -z "$hc" ] || [ "$hc" = "<no value>" ]; then
+            echo "the Full-S6 Generator image does not declare a HEALTHCHECK" >&2
+            exit 1
+          fi
+          echo "Full-S6 Generator image declares a healthcheck: $hc"
+          docker run --detach --name full-s6-generator-smoke \
+            --publish 127.0.0.1:21114:21114 \
+            --publish 127.0.0.1:18000:8000 \
+            --env RELAY=127.0.0.1:21117 \
+            --env RUSTDESK_API_JWT_KEY=integration-test-jwt-key-0123456789abcdef \
+            --env SECRET_KEY=integration-test-secret-key-0123456789abcdef \
+            --env RDGEN_INTERNAL_TOKEN=integration-test-internal-token \
+            --env GHUSER=integration-test-user \
+            --env GHBEARER=integration-test-token \
+            --env ZIP_PASSWORD=integration-test-zip-password-0123456789 \
+            rustdesk-api:full-s6-generator-integration
+          trap 'docker logs full-s6-generator-smoke || true; docker rm --force full-s6-generator-smoke >/dev/null 2>&1 || true' EXIT
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:21114/api/health >/tmp/generator-health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "the Full S6 Generator image did not answer GET /api/health" >&2
+            exit 1
+          fi
+          echo "GET /api/health answered (generator image):"
+          cat /tmp/generator-health.json
+          # Issue #30 re-review b3b7138e P1-B: the Go API health alone does not
+          # confirm the generator booted. rdgen-prepare fails closed without the
+          # env vars above, so verify the RDGEN build service answers (migrate
+          # succeeded + Django app up) and the artifact poller service is up.
+          rdgen_ok=""
+          for _ in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:18000/ 2>/dev/null; then
+              rdgen_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$rdgen_ok" ]; then
+            echo "the RDGEN build service did not answer GET / on :8000" >&2
+            exit 1
+          fi
+          echo "RDGEN build service answered GET / (generator image)"
+          poller_ok=""
+          for _ in $(seq 1 30); do
+            # Issue #30 re-review 1e6504d0 P1-3: s6-svstat exits 0 on a
+            # successful query even when the service is down; `-o up` prints
+            # the actual status — require "true".
+            if [ "$(docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen-poller 2>/dev/null)" = "true" ]; then
+              poller_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$poller_ok" ]; then
+            echo "the RDGEN artifact poller service is not up" >&2
+            exit 1
+          fi
+          echo "RDGEN artifact poller service is up (generator image)"
+          # Issue #30 re-review fef88f63 P2 / 1e6504d0 P1-3 验收场景：API 保持
+          # 可用的同时停止轮询进程——声明的健康检查必须让容器转为不健康，
+          # 重启轮询后恢复健康。覆盖 Generator 镜像的进程停止与恢复。
+          wait_health() {
+            local want="$1" tries="$2"
+            for _ in $(seq 1 "$tries"); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' full-s6-generator-smoke 2>/dev/null)" = "$want" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          if ! wait_health healthy 60; then
+            echo "the Generator container did not become healthy (declared healthcheck)" >&2
+            exit 1
+          fi
+          echo "Generator container is healthy (declared healthcheck)"
+          docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/rdgen-poller
+          # Issue #30 re-review 576786b1: confirm the API is still available after
+          # stopping the poller — the unhealthy verdict below must be caused by the
+          # healthcheck's poller probe failing, not by an unrelated service failure.
+          api_ok=""
+          for _ in $(seq 1 10); do
+            if curl -sf http://127.0.0.1:21114/api/health >/dev/null 2>&1; then
+              api_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$api_ok" ]; then
+            echo "the API stopped answering /api/health after the poller was stopped (unexpected)" >&2
+            exit 1
+          fi
+          echo "API still answers /api/health with the poller stopped"
+          if ! wait_health unhealthy 60; then
+            echo "stopping the poller did not make the container unhealthy" >&2
+            exit 1
+          fi
+          echo "container is unhealthy with the poller stopped (API still up)"
+          docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svc -u /run/s6-rc/servicedirs/rdgen-poller
+          if ! wait_health healthy 60; then
+            echo "the container did not recover to healthy after restarting the poller" >&2
+            exit 1
+          fi
+          echo "container recovered to healthy after poller restart"

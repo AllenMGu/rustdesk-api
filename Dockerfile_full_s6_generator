@@ -2,7 +2,9 @@
 ARG RUSTDESK_SERVER_IMAGE=lejianwen/rustdesk-server-s6:v0.1.2@sha256:eabc3d1a845b0bbb717b819c36627a261931d7325fcf5dff0a8605645a3cce62
 FROM ${RUSTDESK_SERVER_IMAGE} AS server
 
-FROM --platform=$BUILDPLATFORM node:20-alpine AS web
+# Base images are pinned by multi-arch manifest digest (Issue #30 finding 33).
+# Update via the mechanism documented in docs/supply-chain.md.
+FROM --platform=$BUILDPLATFORM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS web
 
 ARG WEBCLIENT_REPOSITORY=https://github.com/lejianwen/rustdesk-api-web.git
 ARG WEBCLIENT_REF=master
@@ -40,7 +42,7 @@ RUN mkdir -p \
       --no-fund \
     && npm run build
 
-FROM python:3.13-alpine
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
 ARG BUILDARCH
 
@@ -112,9 +114,18 @@ RUN addgroup -S rdgen \
       /opt/rdgen/png \
       /opt/rdgen/temp_zips \
     && printf '%s\n' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/api || exit 1' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen || exit 1' \
-      '/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen-poller || exit 1' \
+      '# Issue #30 re-review 1e6504d0 P1-3: s6-svstat exits 0 on a successful' \
+      '# query even when the service is down; -o up prints the actual status' \
+      '# and the check requires "true".' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/api)" = true ] || exit 1' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen)" = true ] || exit 1' \
+      '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/rdgen-poller)" = true ] || exit 1' \
+      '# Issue #30 finding 32: business health — the API must answer its health' \
+      '# endpoint (database migration version + LDAP config state), not merely' \
+      '# run as a process. Port 21114 matches the shipped default api-addr;' \
+      '# deployments overriding api-addr must adjust this healthcheck.' \
+      'body=$(wget -q -O - http://127.0.0.1:21114/api/health 2>/dev/null) || exit 1' \
+      'if echo "$body" | grep -q "\"ldap_recovery\":true"; then exit 1; fi' \
       >> /usr/bin/healthcheck.sh \
     && ln -s /run /var/run
 

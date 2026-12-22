@@ -60,6 +60,23 @@ type Config struct {
 	Telemetry  Telemetry
 }
 
+// DefaultSessionExpiry 是会话生命周期的缺省值（七天），与历史行为一致。
+const DefaultSessionExpiry = 7 * 24 * time.Hour
+
+// SessionExpiry 是会话生命周期的唯一来源（Issue #30 finding 16）：
+// app.token-expire 同时决定数据库会话过期时间与 JWT 签名过期时间，二者
+// 不允许再各自配置出不同值。jwt.expire-duration 仅作为只配置了它的旧
+// 配置的兼容回退；两者都缺省时使用 DefaultSessionExpiry。
+func (c *Config) SessionExpiry() time.Duration {
+	if c.App.TokenExpire > 0 {
+		return c.App.TokenExpire
+	}
+	if c.Jwt.ExpireDuration > 0 {
+		return c.Jwt.ExpireDuration
+	}
+	return DefaultSessionExpiry
+}
+
 func (a *Admin) Init() {
 	if a.IdServerPort == 0 {
 		a.IdServerPort = DefaultIdServerPort

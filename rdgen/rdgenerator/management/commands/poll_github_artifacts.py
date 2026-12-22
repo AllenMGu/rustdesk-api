@@ -5,7 +5,11 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from rdgenerator.github_artifacts import TERMINAL_FAILURES, sync_github_run
+from rdgenerator.github_artifacts import (
+    TERMINAL_FAILURES,
+    prune_old_artifacts,
+    sync_github_run,
+)
 from rdgenerator.models import GithubRun
 
 
@@ -21,10 +25,31 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         interval = max(10, int(settings.GITHUB_POLL_INTERVAL))
-        terminal = TERMINAL_FAILURES | {"success"}
+        terminal = TERMINAL_FAILURES | {
+            "success",
+            "dispatch_failed",
+            "dispatch_lost",
+            # Issue #30 re-review P1-1: preparation failures are terminal too.
+            "prepare_failed",
+        }
         while True:
             active_runs = GithubRun.objects.exclude(status__in=terminal)
             for github_run in active_runs.iterator():
+                # Issue #30 finding 27: orphan recovery. A task that never
+                # recorded a workflow run ID (crash during dispatch) cannot be
+                # reconciled against GitHub; after the dispatch window it moves
+                # to a terminal state instead of being polled forever.
+                if not github_run.github_run_id:
+                    age = timezone.now() - github_run.created_at
+                    if age.total_seconds() > settings.GITHUB_DISPATCH_STALE_SECONDS:
+                        github_run.status = "dispatch_lost"
+                        github_run.last_error = (
+                            "Dispatch attempt lost: no workflow run ID was recorded"
+                        )
+                        github_run.save(
+                            update_fields=["status", "last_error", "updated_at"]
+                        )
+                    continue
                 age = timezone.now() - github_run.created_at
                 if age.total_seconds() > settings.GITHUB_BUILD_TIMEOUT:
                     github_run.status = "timed_out"
@@ -60,6 +85,13 @@ class Command(BaseCommand):
                     self.stderr.write(
                         f"rdgen poll failed for {github_run.uuid}: {exc}"
                     )
+            # Issue #30 finding 28: local retention policy — prune old
+            # artifact directories after every polling cycle so build outputs
+            # are not kept indefinitely.
+            try:
+                prune_old_artifacts()
+            except OSError as exc:
+                self.stderr.write(f"artifact pruning failed: {exc}")
             if options["once"]:
                 return
             time.sleep(interval)

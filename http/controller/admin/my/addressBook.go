@@ -254,15 +254,22 @@ func (ct *AddressBook) BatchUpdateTags(c *gin.Context) {
 	}
 	u := service.AllService.UserService.CurUser(c)
 
-	abs := service.AllService.AddressBookService.List(1, 999, func(tx *gorm.DB) {
+	// Issue #30 finding 22: bound the batch and require every requested row
+	// to exist — a truncated load would silently update only part of the
+	// batch while reporting success.
+	if len(f.RowIds) == 0 || len(f.RowIds) > service.MaxPageSize {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	abs := service.AllService.AddressBookService.List(1, service.MaxPageSize, func(tx *gorm.DB) {
 		tx.Where("row_id in ?", f.RowIds)
 		tx.Where("user_id = ?", u.Id)
 	})
-	if abs.Total == 0 {
+	if abs.Total == 0 || int64(len(f.RowIds)) != abs.Total {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
-	err := service.AllService.AddressBookService.BatchUpdateTags(abs.AddressBooks, f.Tags)
+	err := service.AllService.AddressBookService.BatchUpdateTagsForUser(u.Id, abs.AddressBooks, f.Tags)
 	if err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return

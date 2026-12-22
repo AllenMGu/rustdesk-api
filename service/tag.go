@@ -32,34 +32,55 @@ func (s *TagService) ListByUserIdAndCollectionId(userId, cid uint) (res *model.T
 	})
 	return
 }
-func (s *TagService) UpdateTags(userId uint, tags map[string]uint) {
-	tx := DB.Begin()
-	//先查询所有tag
+
+// UpdateTags synchronizes the tags of the legacy (default) address book.
+// Issue #30 finding 12: collection-scoped — tags belonging to custom
+// collections are never read, modified, or deleted through this path, and
+// the whole sync runs in one transaction with error propagation.
+func (s *TagService) UpdateTags(userId uint, tags map[string]uint) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		return s.updateTagsTx(tx, userId, tags)
+	})
+}
+
+func (s *TagService) updateTagsTx(tx *gorm.DB, userId uint, tags map[string]uint) error {
+	// Issue #30 re-review 81c086ca (option A): 旧版标签写回为"仅 upsert"——载荷中
+	// 存在的标签被新增/更新，载荷中**缺席**的标签一律保留、不删除。此前"删除
+	// 请求中缺少的标签"会误删 GET 截断之外的标签、GET 之后其他客户端新增的标签，
+	// 乃至同名但 ID 已变化的重建标签（P1-2）；旧协议无法携带读取版本，删除范围
+	// 无法确认。删除属于显式删除操作的职责，本端点不再承担。
+	//先查询已有标签（仅限该用户的默认集合），更新载荷中同名标签的颜色。
 	var allTags []*model.Tag
-	tx.Where("user_id = ?", userId).Find(&allTags)
+	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&allTags).Error; err != nil {
+		return err
+	}
 	for _, t := range allTags {
-		if _, ok := tags[t.Name]; !ok {
-			//删除
-			tx.Delete(t)
-		} else {
-			if tags[t.Name] != t.Color {
+		if color, ok := tags[t.Name]; ok {
+			if color != t.Color {
 				//更新
-				t.Color = tags[t.Name]
-				tx.Save(t)
+				if err := tx.Model(&model.Tag{}).
+					Where("id = ? AND user_id = ? AND collection_id = ?", t.Id, userId, 0).
+					Update("color", color).Error; err != nil {
+					return err
+				}
 			}
-			//移除
+			//移除（已处理，新增阶段跳过）
 			delete(tags, t.Name)
 		}
+		// 其余：载荷缺席 → 保留（不删除）。
 	}
-	//新增
+	//新增（默认集合）
 	for tag, color := range tags {
 		t := &model.Tag{}
 		t.Name = tag
 		t.Color = color
 		t.UserId = userId
-		tx.Create(t)
+		t.CollectionId = 0
+		if err := tx.Create(t).Error; err != nil {
+			return err
+		}
 	}
-	tx.Commit()
+	return nil
 }
 
 // InfoById 根据用户id取用户信息

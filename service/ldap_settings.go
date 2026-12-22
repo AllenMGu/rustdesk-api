@@ -38,10 +38,13 @@ var (
 // and the encrypted settings file. Durations are seconds to keep the JSON easy
 // to inspect and edit with deployment tooling.
 type LdapEditableConfig struct {
-	Enable                  bool                   `json:"enable"`
-	URL                     string                 `json:"url"`
-	TLSCAFile               string                 `json:"tls_ca_file"`
-	TLSVerify               bool                   `json:"tls_verify"`
+	Enable    bool   `json:"enable"`
+	URL       string `json:"url"`
+	TLSCAFile string `json:"tls_ca_file"`
+	// TLSVerify mirrors the optional certificate-verification setting
+	// (Issue #30 finding 09): null/absent defaults to verifying under
+	// ldaps://, false is an explicit compatibility opt-out, true verifies.
+	TLSVerify               *bool                  `json:"tls_verify"`
 	BaseDN                  string                 `json:"base_dn"`
 	BindDN                  string                 `json:"bind_dn"`
 	ConnectTimeoutSeconds   int                    `json:"connect_timeout_seconds"`
@@ -75,6 +78,11 @@ type LdapSettingsDocument struct {
 	CanRollback        bool               `json:"can_rollback"`
 	LoadError          string             `json:"load_error,omitempty"`
 	UpdatedAt          *time.Time         `json:"updated_at,omitempty"`
+	// RecoveryActive marks the explicit safe recovery state of Issue #30
+	// finding 08: a saved LDAP settings file exists but could not be loaded
+	// or decrypted. Directory authentication fails closed until the operator
+	// resolves the settings file or key.
+	RecoveryActive bool `json:"recovery_active,omitempty"`
 }
 
 type LdapSaveRequest struct {
@@ -134,7 +142,7 @@ func newLDAPConfigManager(base config.Ldap, logger *log.Logger) *ldapConfigManag
 	if err := m.load(); err != nil {
 		m.loadErr = err.Error()
 		if logger != nil {
-			logger.WithError(err).Warn("LDAP saved settings could not be loaded; using environment/config.yaml")
+			logger.WithError(err).Error("LDAP saved settings could not be loaded; entering safe recovery state: directory authentication is denied until the settings file is repaired or removed and the service is restarted")
 		}
 	} else if m.state.Current != nil {
 		if effective, err := m.effectiveConfig(m.state.Current); err == nil {
@@ -145,12 +153,20 @@ func newLDAPConfigManager(base config.Ldap, logger *log.Logger) *ldapConfigManag
 			m.state = ldapSettingsFile{Version: ldapSettingsVersion}
 			m.loadErr = err.Error()
 			if logger != nil {
-				logger.WithError(err).Warn("LDAP saved password could not be decrypted; using environment/config.yaml")
+				logger.WithError(err).Error("LDAP saved password could not be decrypted; entering safe recovery state: directory authentication is denied until the settings key or file is restored and the service is restarted")
 			}
 		}
 	}
 	m.current.Store(cloneLDAPConfig(initial))
 	return m
+}
+
+// recoveryActive reports the safe recovery state: a saved LDAP settings file
+// exists but is unreadable or undecryptable (Issue #30 finding 08). Callers
+// must fail closed instead of silently applying the config.yaml/environment
+// baseline, which could downgrade directory authentication.
+func (m *ldapConfigManager) recoveryActive() bool {
+	return m.loadErr != ""
 }
 
 func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
@@ -181,6 +197,10 @@ func normalizeLDAPConfig(cfg config.Ldap) config.Ldap {
 func cloneLDAPConfig(cfg config.Ldap) *config.Ldap {
 	copy := cfg
 	copy.EmergencyLocalAdminUsers = append([]string(nil), cfg.EmergencyLocalAdminUsers...)
+	if cfg.TlsVerify != nil {
+		verify := *cfg.TlsVerify
+		copy.TlsVerify = &verify
+	}
 	return &copy
 }
 
@@ -237,6 +257,7 @@ func (m *ldapConfigManager) document() LdapSettingsDocument {
 		CanSavePassword:    len(m.key) > 0,
 		CanRollback:        m.state.Previous != nil,
 		LoadError:          m.loadErr,
+		RecoveryActive:     m.recoveryActive(),
 	}
 	if m.state.Current != nil {
 		updatedAt := m.state.Current.UpdatedAt
@@ -349,6 +370,7 @@ func (m *ldapConfigManager) documentUnlocked() LdapSettingsDocument {
 		CanSavePassword:    len(m.key) > 0,
 		CanRollback:        m.state.Previous != nil,
 		LoadError:          m.loadErr,
+		RecoveryActive:     m.recoveryActive(),
 	}
 	if m.state.Current != nil {
 		updatedAt := m.state.Current.UpdatedAt
@@ -476,7 +498,7 @@ func editableLDAPConfig(cfg config.Ldap) LdapEditableConfig {
 		Enable:                  cfg.Enable,
 		URL:                     cfg.Url,
 		TLSCAFile:               cfg.TlsCaFile,
-		TLSVerify:               cfg.TlsVerify,
+		TLSVerify:               copyBoolPointer(cfg.TlsVerify),
 		BaseDN:                  cfg.BaseDn,
 		BindDN:                  cfg.BindDn,
 		ConnectTimeoutSeconds:   int(cfg.ConnectTimeout / time.Second),
@@ -497,6 +519,14 @@ func editableLDAPConfig(cfg config.Ldap) LdapEditableConfig {
 			AllowGroup:      cfg.User.AllowGroup,
 		},
 	}
+}
+
+func copyBoolPointer(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 func ldapConfigFromEditable(editable LdapEditableConfig) config.Ldap {

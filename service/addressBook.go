@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
@@ -52,21 +53,66 @@ func (s *AddressBookService) AddAddressBook(ab *model.AddressBook) error {
 }
 
 // UpdateAddressBook
+// UpdateAddressBook synchronizes the legacy (default) address book.
+// Issue #30 finding 12: the legacy endpoint is bound to collection 0 —
+// custom collections must not be read, written, moved, or deleted through
+// this path, and every statement runs in one transaction with error
+// propagation.
+// LegacyAddressBookSyncLimit is the row cap the legacy /ab GET applies to its
+// payload (Issue #30 re-review P1-4). The legacy write-back is upsert-only
+// (Issue #30 re-review 81c086ca option A): it never deletes rows that are
+// absent from the payload, so a truncated read can never expose rows for
+// deletion and no cross-client or stale request can cause a misdeletion.
+const LegacyAddressBookSyncLimit = 1000
+
 func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId uint) error {
-	//比较peers和数据库中的数据，如果peers中的数据在数据库中不存在，则添加，如果存在则更新，如果数据库中的数据在peers中不存在，则删除
-	// 开始事务
-	tx := DB.Begin()
-	//1. 获取数据库中的数据
+	return DB.Transaction(func(tx *gorm.DB) error {
+		return s.updateAddressBookTx(tx, abs, userId)
+	})
+}
+
+// UpdateAddressBookAndTags applies the legacy address-book and tag write-back
+// in a single transaction (Issue #30 re-review P1-4): a tag failure must roll
+// back the address-book changes instead of leaving a partial commit.
+func (s *AddressBookService) UpdateAddressBookAndTags(abs []*model.AddressBook, userId uint, tags map[string]uint) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := s.updateAddressBookTx(tx, abs, userId); err != nil {
+			return err
+		}
+		return (&TagService{}).updateTagsTx(tx, userId, tags)
+	})
+}
+
+func (s *AddressBookService) updateAddressBookTx(tx *gorm.DB, abs []*model.AddressBook, userId uint) error {
+	//比较peers和数据库中的数据：peers 中不存在的添加、存在的更新；peers 中缺席
+	//的数据库行一律保留。Issue #30 复审 81c086ca（方案 A）：旧版写回为"仅 upsert"，
+	//不再按缺项推断删除——删除属于显式删除操作的职责。
+	//1. 获取数据库中的数据（仅限该用户的默认集合）
 	var dbABs []*model.AddressBook
-	tx.Where("user_id = ?", userId).Find(&dbABs)
+	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&dbABs).Error; err != nil {
+		return err
+	}
 	//2. 比较peers和数据库中的数据
 	//2.1 获取peers中的id
-	aBIds := make(map[string]*model.AddressBook)
+	aBIds := make(map[string]*model.AddressBook, len(abs))
 	for _, ab := range abs {
+		if ab == nil {
+			continue
+		}
+		// The legacy sync owns the default collection only; a client
+		// cannot move rows across collections through this endpoint.
+		ab.CollectionId = 0
+		// Issue #30 finding 21: never take the collection association
+		// from client JSON — a nested "collection" object would let GORM
+		// upsert arbitrary collection rows during Create.
+		ab.Collection = nil
+		// RowId is server-assigned; ignore any client-supplied primary
+		// key to avoid collisions or row takeover.
+		ab.RowId = 0
 		aBIds[ab.Id] = ab
 	}
 	//2.2 获取数据库中的id
-	dbABIds := make(map[string]*model.AddressBook)
+	dbABIds := make(map[string]*model.AddressBook, len(dbABs))
 	for _, dbAb := range dbABs {
 		dbABIds[dbAb.Id] = dbAb
 	}
@@ -77,29 +123,43 @@ func (s *AddressBookService) UpdateAddressBook(abs []*model.AddressBook, userId 
 		if !ok {
 			//添加
 			if ab.Platform == "" || ab.Username == "" || ab.Hostname == "" {
-				peer := AllService.PeerService.FindById(ab.Id)
-				if peer.RowId != 0 {
+				// Issue #30 re-review 1057598e P2: 在**当前事务**内补全设备信息。
+				// 原先经全局 DB 的 PeerService.FindById 在 MaxOpenConns=1 时会等待
+				// 事务已持有的唯一连接之外的空闲连接，而外层事务又在等补全结果——
+				// 互相等待造成死锁。改用 tx 复用事务连接；并区分"查无此 peer"
+				// （保留空字段照常创建）与数据库错误（向上返回）。
+				var peer model.Peer
+				if err := tx.Where("id = ?", ab.Id).First(&peer).Error; err != nil {
+					if !errors.Is(err, gorm.ErrRecordNotFound) {
+						return err
+					}
+				} else {
 					ab.Platform = AllService.AddressBookService.PlatformFromOs(peer.Os)
 					ab.Username = peer.Username
 					ab.Hostname = peer.Hostname
 				}
 			}
-			tx.Create(ab)
+			if err := tx.Create(ab).Error; err != nil {
+				return err
+			}
 		} else {
-			//更新
-			tx.Model(&model.AddressBook{}).Where("row_id = ?", dbAB.RowId).Updates(ab)
+			//更新（限定到目标用户的默认集合行）
+			if err := tx.Model(&model.AddressBook{}).
+				Where("row_id = ? AND user_id = ? AND collection_id = ?", dbAB.RowId, userId, 0).
+				Updates(ab).Error; err != nil {
+				return err
+			}
 		}
 	}
-	//2.4 删除
-	for id, dbAB := range dbABIds {
-		_, ok := aBIds[id]
-		if !ok {
-			tx.Delete(dbAB)
-		}
-	}
-	tx.Commit()
+	// Issue #30 re-review 81c086ca (option A): 旧版写回为"仅 upsert"——载荷中
+	// 存在的设备被新增/更新，载荷中**缺席**的设备一律保留、不删除。此前按
+	// "快照/读取历史 − 载荷"推断删除的做法无法在不绑定读取版本的前提下区分
+	// "客户端看到后删除"与"客户端从未读到"（两者结构相同），跨客户端交错、
+	// 历史挤出、重试旧请求都会误删；旧协议（AddressBookFormData 仅
+	// tags/peers/tag_colors）又无法携带版本。故彻底移除推断删除：删除属于
+	// 显式删除操作的职责（本端点不再承担）。这样任何读不到的行都不会被误删，
+	// 重试天然幂等（upsert 重复执行结果一致）。
 	return nil
-
 }
 
 func (s *AddressBookService) List(page, pageSize uint, where func(tx *gorm.DB)) (res *model.AddressBookList) {
@@ -112,6 +172,11 @@ func (s *AddressBookService) List(page, pageSize uint, where func(tx *gorm.DB)) 
 	}
 	tx.Count(&res.Total)
 	tx.Scopes(Paginate(page, pageSize))
+	// Issue #30 re-review P1-C (b3b7138e round): order the listing
+	// deterministically so the legacy GET's truncation (first cap rows by
+	// row_id) matches the visible-window deletion in updateAddressBookTx —
+	// the write-back must know exactly which rows the client could have seen.
+	tx.Order("row_id ASC")
 	tx.Find(&res.AddressBooks)
 	return
 }
@@ -280,11 +345,17 @@ func (s *AddressBookService) UpdateCollection(t *model.AddressBookCollection) er
 
 func (s *AddressBookService) DeleteCollection(t *model.AddressBookCollection) error {
 	//删除集合下的所有规则、地址簿，再删除集合
-	tx := DB.Begin()
-	tx.Where("collection_id = ?", t.Id).Delete(&model.AddressBookCollectionRule{})
-	tx.Where("collection_id = ?", t.Id).Delete(&model.AddressBook{})
-	tx.Delete(t)
-	return tx.Commit().Error
+	// Issue #30 finding 14: all three deletes run in one transaction with
+	// error propagation, so a partially removed collection is never committed.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("collection_id = ?", t.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("collection_id = ?", t.Id).Delete(&model.AddressBook{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(t).Error
+	})
 }
 
 func (s *AddressBookService) RuleInfoById(u uint) *model.AddressBookCollectionRule {
@@ -332,11 +403,52 @@ func (s *AddressBookService) CheckCollectionOwner(uid uint, cid uint) bool {
 	return p.UserId == uid
 }
 
-func (s *AddressBookService) BatchUpdateTags(abs []*model.AddressBook, tags []string) error {
-	ids := make([]uint, 0)
+// BatchUpdateTagsForUser updates the tags of the given address books in one
+// statement, scoped to the target user (Issue #30 finding 22): the update is
+// atomic and can never touch rows belonging to another user even if the
+// caller passes foreign row ids.
+func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, abs []*model.AddressBook, tags []string) error {
+	ids := make([]uint, 0, len(abs))
 	for _, ab := range abs {
+		if ab == nil {
+			continue
+		}
 		ids = append(ids, ab.RowId)
 	}
+	if len(ids) == 0 {
+		return nil
+	}
 	tagsv, _ := json.Marshal(tags)
-	return DB.Model(&model.AddressBook{}).Where("row_id in ?", ids).Update("tags", tagsv).Error
+	return DB.Model(&model.AddressBook{}).
+		Where("row_id in ? AND user_id = ?", ids, userId).
+		Update("tags", tagsv).Error
+}
+
+// CreateAddressBooksInTx creates the given address books in one transaction
+// (Issue #30 finding 22): entries that already exist for the same
+// user/id/collection are skipped (idempotent), any database error fails the
+// whole batch, and no partial state is ever committed. Callers must propagate
+// the error — the batch contract is all-or-nothing.
+func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, ab := range abs {
+			if ab == nil || ab.UserId == 0 {
+				continue
+			}
+			var count int64
+			if err := tx.Model(&model.AddressBook{}).
+				Where("user_id = ? AND id = ? AND collection_id = ?", ab.UserId, ab.Id, ab.CollectionId).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				// Already present: skip idempotently.
+				continue
+			}
+			if err := tx.Create(ab).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

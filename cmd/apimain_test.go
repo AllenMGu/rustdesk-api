@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,11 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 
 	prevDB, prevConfig, prevLogger, prevLocalizer := global.DB, global.Config, global.Logger, global.Localizer
 	prevServiceDB, prevAllService, prevServiceLogger := service.DB, service.AllService, service.Logger
+	// Re-review P1-1: redirect the one-time credentials file into a temp dir so
+	// first-run initialization in migration tests never writes plaintext
+	// credentials into the source tree (CWD).
+	prevCredFile := initialAdminCredentialsFileName
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), prevCredFile)
 	global.DB = db
 	service.DB = db
 	global.Config = config.Config{Gorm: config.Gorm{Type: dbType}}
@@ -67,6 +73,7 @@ func setupMigrationDatabase(t *testing.T, dialector gorm.Dialector, dbType strin
 	t.Cleanup(func() {
 		global.DB, global.Config, global.Logger, global.Localizer = prevDB, prevConfig, prevLogger, prevLocalizer
 		service.DB, service.AllService, service.Logger = prevServiceDB, prevAllService, prevServiceLogger
+		initialAdminCredentialsFileName = prevCredFile
 		_ = sqlDB.Close()
 	})
 	return db
@@ -403,7 +410,13 @@ func TestMigrationAcrossDatabases(t *testing.T) {
 			}
 			audit, err := peers.OwnershipAudit(1, 10)
 			must(err)
-			if audit.Total != 1 || audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" {
+			// Issue #30 finding 17: the automatic initial claim is audited too,
+			// so the trail now holds the claim followed by the admin release
+			// (entries are ordered newest first).
+			if audit.Total != 2 ||
+				audit.Entries[0].Action != "release" || audit.Entries[0].Result != "success" ||
+				audit.Entries[1].Action != "claim" || audit.Entries[1].Result != "success" ||
+				audit.Entries[1].NewOwnerID != operator.Id || audit.Entries[1].PreviousOwnerID != 0 {
 				t.Fatalf("unexpected release audit: %+v", audit)
 			}
 
@@ -574,5 +587,211 @@ func TestEmergencyAdminIsolationMigrationInvalidatesExistingSessions(t *testing.
 	}
 	if version.Version != emergencyAdminIsolationVersion {
 		t.Fatalf("migration version = %d, want %d", version.Version, emergencyAdminIsolationVersion)
+	}
+}
+
+// TestDeliverInitialAdminCredentials 回归 Issue #30 26：初始凭证写入 0600
+// 权限的一次性文件，包含用户名、密码与清理指引；明文密码不再进入持久日志
+// （日志侧由 Migrate 中的 Warn 消息保证只提示文件路径）。
+func TestDeliverInitialAdminCredentials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, initialAdminCredentialsFileName)
+	pwd := "Str0ngTestPassword123"
+	if err := deliverInitialAdminCredentials(path, "admin", pwd); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("credentials file mode = %o, want 0600", perm)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(content)
+	if !strings.Contains(s, "admin") || !strings.Contains(s, pwd) {
+		t.Fatalf("credentials file missing username/password: %q", s)
+	}
+	if !strings.Contains(strings.ToLower(s), "delete this file") {
+		t.Fatal("credentials file missing cleanup instruction")
+	}
+
+	// Re-review P1-1: overwriting a pre-existing broader-permission file must
+	// tighten the mode back to 0600 — os.WriteFile alone leaves the old mode.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := deliverInitialAdminCredentials(path, "admin", pwd); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("overwritten credentials file mode = %o, want 0600", perm)
+	}
+}
+
+// TestInitialAdminRetryAfterWriteFailure 回归 Issue #30 复审 P1-8：首次初始化的
+// 凭证/管理员写入失败后，重启必须能安全重试并恰好创建一个可用初始管理员。
+// 修复前：版本号先于管理员创建提交，写入失败后重启时 Migrate 因版本已记录而
+// 跳过、vc==1 门禁也失效——部署将永远没有管理员。
+func TestInitialAdminRetryAfterWriteFailure(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:initial_admin_retry?mode=memory&cache=shared")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 让凭证写入失败：指向一个不存在的目录。
+	origFile := initialAdminCredentialsFileName
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), "missing", "creds.txt")
+	defer func() { initialAdminCredentialsFileName = origFile }()
+
+	// 首次启动：版本提交但凭证写入失败 → 返回错误，且没有管理员。
+	if err := DatabaseAutoUpdate(); err == nil {
+		t.Fatal("first run must fail when the credentials file cannot be written")
+	}
+	var admins int64
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 0 {
+		t.Fatalf("admin must not exist after a failed first run, got %d", admins)
+	}
+
+	// 修复（凭证路径可用）后重启：必须重试并恰好创建一个可用管理员。
+	initialAdminCredentialsFileName = filepath.Join(t.TempDir(), "creds.txt")
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("restart after repair must succeed: %v", err)
+	}
+	var admin model.User
+	must(db.Where("username = ?", "admin").First(&admin).Error)
+	if admin.Password == "" {
+		t.Fatal("initial admin must have a usable (non-empty) password hash")
+	}
+	if admin.IsAdmin == nil || !*admin.IsAdmin {
+		t.Fatal("initial admin must be an administrator")
+	}
+
+	// 幂等：再次启动不得重复创建管理员（也不重复建组）。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("idempotent restart must succeed: %v", err)
+	}
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 1 {
+		t.Fatalf("restart must not duplicate the initial admin, got %d", admins)
+	}
+	var groups int64
+	must(db.Model(&model.Group{}).Count(&groups).Error)
+	if groups > 2 {
+		t.Fatalf("restart must not duplicate groups, got %d", groups)
+	}
+}
+
+// TestInitialAdminNotRecreatedAfterDeletion 回归 Issue #30 复审 b3b7138e P1-D：
+// 首次初始化已完成（标记已持久化）后，管理员按管理要求删除默认账号，重启
+// 不得重建该管理员、不得生成新凭证。修复前：创建条件只看 admin 用户名是否
+// 存在，已删除的默认账号会在重启时被重新创建并再次写出明文凭证。
+func TestInitialAdminNotRecreatedAfterDeletion(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:initial_admin_no_recreate?mode=memory&cache=shared")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 首次启动：创建管理员并持久化初始化标记。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	var admin model.User
+	must(db.Where("username = ?", "admin").First(&admin).Error)
+
+	// 管理员按管理要求删除默认账号，并取走/删除凭证文件。
+	must(db.Delete(&model.User{}, admin.Id).Error)
+	must(os.Remove(initialAdminCredentialsFileName))
+
+	// 重启：初始化已完成（标记存在）——不重建管理员、不再写凭证。
+	if err := DatabaseAutoUpdate(); err != nil {
+		t.Fatalf("restart after admin removal must succeed: %v", err)
+	}
+	var admins int64
+	must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+	if admins != 0 {
+		t.Fatalf("removed default admin must not be recreated, got %d", admins)
+	}
+	if _, err := os.Stat(initialAdminCredentialsFileName); !os.IsNotExist(err) {
+		t.Fatal("restart must not regenerate the initial credentials file")
+	}
+}
+
+// TestLegacy273UpgradeBackfillsInitMarker 回归 Issue #30 复审 1e6504d0 P1-1：
+// 273 版存量库升级时，旧逻辑（273 → 273）整体跳过迁移，initialization_markers
+// 表不会创建，启动检查查询该表直接报错终止启动。目标版本升至 274 后：迁移
+// 重建该表并为已完成初始化的存量库回填标记——即使默认管理员已被删除或改名
+// （且另有管理员），升级与再次重启都不会重建账号、不再写出新凭证。
+func TestLegacy273UpgradeBackfillsInitMarker(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	scenarios := []struct {
+		name        string
+		removeAdmin bool // true：默认管理员已删除/改名，且另有管理员
+	}{
+		{name: "admin_kept"},
+		{name: "admin_removed_with_other_admin", removeAdmin: true},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			db := setupMigrateTestEnv(t, "file:legacy273_"+sc.name+"?mode=memory&cache=shared")
+			// 新代码首次启动：创建管理员、标记与 274 版本行。
+			must(DatabaseAutoUpdate())
+			// 构造成 273 存量库：删除标记表、版本回退到 273，并按场景
+			// 处理默认管理员账号。
+			must(db.Migrator().DropTable(&model.InitializationMarker{}))
+			must(db.Exec("UPDATE versions SET version = 273").Error)
+			if sc.removeAdmin {
+				must(db.Model(&model.User{}).Where("username = ?", "admin").
+					Update("username", "former-admin").Error)
+				isAdmin := true
+				must(db.Create(&model.User{
+					Username: "other-admin", AuthSource: model.AuthSourceLocal,
+					Status: model.COMMON_STATUS_ENABLE, IsAdmin: &isAdmin, GroupId: 1,
+				}).Error)
+			}
+			// 运维已取走凭证文件。
+			must(os.Remove(initialAdminCredentialsFileName))
+			// 升级 + 再次重启。
+			must(DatabaseAutoUpdate())
+			must(DatabaseAutoUpdate())
+			// 标记已在迁移中回填。
+			var markers int64
+			must(db.Model(&model.InitializationMarker{}).Count(&markers).Error)
+			if markers != 1 {
+				t.Fatalf("initialization markers = %d, want 1 (backfilled on upgrade)", markers)
+			}
+			// 不重建默认管理员账号、不写出新凭证。
+			var admins int64
+			must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+			if sc.removeAdmin {
+				if admins != 0 {
+					t.Fatalf("removed default admin must not be re-created on legacy upgrade, got %d", admins)
+				}
+			} else if admins != 1 {
+				t.Fatalf("kept admin must remain after legacy upgrade, got %d", admins)
+			}
+			if _, err := os.Stat(initialAdminCredentialsFileName); !os.IsNotExist(err) {
+				t.Fatal("legacy upgrade must not write new initial credentials")
+			}
+		})
 	}
 }

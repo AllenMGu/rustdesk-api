@@ -42,6 +42,16 @@ GITHUB_BUILD_TIMEOUT = max(
     600,
     int(os.environ.get("GITHUB_BUILD_TIMEOUT", "21600")),
 )
+# Issue #30 finding 27: the workflow-dispatch call and the orphan-recovery
+# window for build tasks that never recorded a workflow run ID.
+GITHUB_DISPATCH_TIMEOUT = (
+    int(os.environ.get("GITHUB_DISPATCH_CONNECT_TIMEOUT", "10")),
+    int(os.environ.get("GITHUB_DISPATCH_READ_TIMEOUT", "60")),
+)
+GITHUB_DISPATCH_STALE_SECONDS = max(
+    120,
+    int(os.environ.get("GITHUB_DISPATCH_STALE_SECONDS", "300")),
+)
 SH_SECRET = os.environ.get('SH_SECRET', '')
 DEFAULT_PERMANENT_PASSWORD = os.environ.get('DEFAULT_PERMANENT_PASSWORD', '')
 RDGEN_INTERNAL_TOKEN = os.environ.get('RDGEN_INTERNAL_TOKEN', '')

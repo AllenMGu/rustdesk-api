@@ -13,3 +13,9 @@ data/api/ldap-settings.json
 .env
 .env.*
 !.env.full-s6-generator.example
+
+# Issue #30 re-review P1-1: never commit one-time initial-admin credentials
+# or Python bytecode caches.
+initial-admin-credentials.txt
+*.pyc
+__pycache__/

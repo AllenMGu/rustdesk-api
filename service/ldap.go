@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -41,11 +42,29 @@ var (
 	ErrLdapPermissionSyncFailed = errors.New("LdapPermissionSyncFailed")
 	ErrLdapUserSyncFailed       = errors.New("LdapUserSyncFailed")
 	ErrLdapUserNotAllowed       = errors.New("LdapUserNotAllowed")
+	// ErrLdapSettingsRecoveryRequired marks the safe recovery state of
+	// Issue #30 finding 08: saved LDAP settings exist but are unreadable, so
+	// directory authentication fails closed instead of silently falling back
+	// to the config.yaml/environment baseline.
+	ErrLdapSettingsRecoveryRequired = errors.New("LdapSettingsRecoveryRequired")
 )
 
 const activeDirectoryMatchingRuleInChain = "1.2.840.113556.1.4.1941"
 
 var ldapAttributePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.-]*$`)
+
+// warnPlaintextLDAP limits the plaintext-scheme notice to one line per
+// process; plaintext LDAP stays an explicit, optional compatibility choice
+// (Issue #30 finding 09) rather than an enforced rejection.
+var warnPlaintextLDAP sync.Once
+
+// ldapTlsVerifyEnabled resolves the optional certificate-verification
+// setting: unset (nil) defaults to verifying when TLS is used, and an
+// explicit false remains available as a compatibility opt-out for
+// self-signed or test directories.
+func ldapTlsVerifyEnabled(cfg *config.Ldap) bool {
+	return cfg == nil || cfg.TlsVerify == nil || *cfg.TlsVerify
+}
 
 // ldapConnection is the subset of the LDAP client used by authentication.
 // Keeping it as an interface allows deterministic failure-path tests.
@@ -83,6 +102,13 @@ func (ls *LdapService) Enabled() bool {
 
 func (ls *LdapService) EmergencyLocalAdminEnabled() bool {
 	return ls.currentConfig().EmergencyLocalAdmin
+}
+
+// SettingsRecoveryActive reports whether saved LDAP settings are unreadable
+// and the service is in the explicit safe recovery state (Issue #30 finding
+// 08). While active, directory authentication and mapping fail closed.
+func (ls *LdapService) SettingsRecoveryActive() bool {
+	return ls != nil && ls.configManager != nil && ls.configManager.recoveryActive()
 }
 
 // IsEmergencyLocalAdminUsername checks the deployment-owned exact username
@@ -188,7 +214,7 @@ func (ls *LdapService) tlsConfig(cfg *config.Ldap, parsedURL *url.URL) (*tls.Con
 	tlsConfig := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         parsedURL.Hostname(),
-		InsecureSkipVerify: !cfg.TlsVerify, // #nosec G402 -- explicitly controlled by the administrator.
+		InsecureSkipVerify: !ldapTlsVerifyEnabled(cfg), // #nosec G402 -- explicitly controlled by the administrator.
 	}
 	if cfg.TlsCaFile == "" {
 		return tlsConfig, nil
@@ -219,6 +245,17 @@ func (ls *LdapService) dialLDAP(cfg *config.Ldap) (ldapConnection, error) {
 	}
 	if parsedURL.Host == "" || (parsedURL.Scheme != "ldap" && parsedURL.Scheme != "ldaps") {
 		return nil, errors.Join(ErrUrlParseFailed, errors.New("LDAP URL must use ldap:// or ldaps:// and include a host"))
+	}
+	if parsedURL.Scheme == "ldap" {
+		// Issue #30 finding 09: plaintext LDAP is not enforced away — it
+		// remains an explicit deployment choice for compatibility — but the
+		// operator is warned once that credentials and directory data travel
+		// unencrypted. A TLS connection failure is never retried as plaintext.
+		warnPlaintextLDAP.Do(func() {
+			if Logger != nil {
+				Logger.Warn("LDAP is configured with the plaintext ldap:// scheme; credentials and directory data are not encrypted. Prefer ldaps:// (optionally with tls-ca-file), or keep this explicit compatibility choice.")
+			}
+		})
 	}
 
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}
@@ -273,6 +310,9 @@ func (ls *LdapService) verifyCredentials(cfg *config.Ldap, username, password st
 }
 
 func (ls *LdapService) Authenticate(username, password string) (*model.User, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	cfg := ls.currentConfig()
 	ldapUser, err := ls.getUserInfoByUsername(cfg, username)
 	if err != nil {
@@ -412,13 +452,18 @@ func (ls *LdapService) mapToLocalUser(cfg *config.Ldap, lu *LdapUser) (*model.Us
 }
 
 // mapToLocalUserWithRole persists LDAP-managed authorization before returning
-// a local account. Profile synchronization follows User.Sync. When an LDAP
-// admin group is configured, its role is always synchronized even when profile
-// synchronization is disabled, and the role-origin marker records that the
-// directory granted it. Without an admin group, local admin roles remain
-// locally managed for backward compatibility; accounts whose role was granted
-// by a previously configured admin group keep the marker, and session checks
-// fail closed for them until the group is reconfigured or they are demoted.
+// a local account. The two synchronization concerns are strictly decoupled
+// (Issue #30 finding 25): profile sync (email/nickname) follows User.Sync
+// only, while role (admin) sync follows the admin-group configuration alone —
+// when an admin group is configured, its role is always synchronized on every
+// login, even when profile synchronization is disabled, and the role-origin
+// marker records that the directory granted it. The profile switch can never
+// disable permission synchronization. Without an admin group the directory
+// grants no roles, so local roles stay locally managed regardless of the
+// profile switch — the profile switch must not silently demote locally
+// promoted administrators; accounts whose role was granted by a previously
+// configured admin group keep the marker, and session checks fail closed for
+// them until the group is reconfigured or they are demoted.
 func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, isAdmin bool) (*model.User, error) {
 	if lu == nil || strings.TrimSpace(lu.Username) == "" {
 		return nil, errors.Join(ErrLdapUserSyncFailed, errors.New("LDAP username is required"))
@@ -455,14 +500,24 @@ func (ls *LdapService) mapToLocalUserWithRole(cfg *config.Ldap, lu *LdapUser, is
 			updates["email"] = lu.Email
 			updates["nickname"] = lu.Name()
 		}
-		if managedRole || cfg.User.Sync {
+		// Issue #30 finding 25: role synchronization is driven solely by the
+		// admin-group configuration — never by the profile-sync switch. The
+		// old `managedRole || cfg.User.Sync` coupling let the profile switch
+		// hijack permission sync: with no admin group and Sync=true every
+		// login demoted locally promoted LDAP administrators to non-admin.
+		if managedRole {
 			if oldAdmin && !isAdmin {
-				var count int64
-				if err := tx.Model(&model.User{}).Where("is_admin = ?", true).Count(&count).Error; err != nil {
-					return err
-				}
-				if count <= 1 {
-					return errors.New("The last admin user cannot be disabled or demoted")
+				// Issue #30 finding 11: block demoting the last enabled
+				// administrator; disabled admin rows do not count as effective
+				// coverage. The count runs inside the mapping transaction.
+				if localUser.Status == model.COMMON_STATUS_ENABLE {
+					adminIDs, err := lockedEnabledAdminIDs(tx)
+					if err != nil {
+						return err
+					}
+					if otherEnabledAdmins(adminIDs, localUser.Id) == 0 {
+						return errors.New("The last admin user cannot be disabled or demoted")
+					}
 				}
 			}
 			localUser.IsAdmin = &isAdmin
@@ -512,6 +567,9 @@ func (ls *LdapService) GetUserInfoByUsernameLdap(username string) (*LdapUser, er
 }
 
 func (ls *LdapService) getUserInfoByUsername(cfg *config.Ldap, username string) (*LdapUser, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	if !cfg.Enable {
 		return nil, ErrLdapNotEnabled
 	}
@@ -543,6 +601,9 @@ func (ls *LdapService) GetUserInfoByEmailLdap(email string) (*LdapUser, error) {
 }
 
 func (ls *LdapService) getUserInfoByEmail(cfg *config.Ldap, email string) (*LdapUser, error) {
+	if ls.SettingsRecoveryActive() {
+		return nil, ErrLdapSettingsRecoveryRequired
+	}
 	if !cfg.Enable {
 		return nil, ErrLdapNotEnabled
 	}
@@ -813,15 +874,31 @@ type LdapTestStep struct {
 }
 
 type LdapTestResult struct {
-	Success   bool           `json:"success"`
-	Steps     []LdapTestStep `json:"steps"`
-	User      *LdapUser      `json:"user,omitempty"`
-	IsAdmin   bool           `json:"is_admin"`
-	IsAllowed bool           `json:"is_allowed"`
+	Success bool           `json:"success"`
+	Steps   []LdapTestStep `json:"steps"`
+	User    *LdapUser      `json:"user,omitempty"`
+	IsAdmin bool           `json:"is_admin"`
+
+	// IsAllowed reports whether the account passes the group authorization
+	// rules used by real logins.
+	IsAllowed bool `json:"is_allowed"`
+
+	// AccountEnabled explicitly reports whether the directory account passed
+	// the enable check that real logins enforce (Issue #30 finding 20).
+	AccountEnabled bool `json:"account_enabled"`
+
+	// PasswordTested explicitly reports whether the supplied test password
+	// was verified against the directory (Issue #30 finding 20). Every real
+	// login verifies credentials even when a configuration test omits them.
+	PasswordTested bool `json:"password_tested"`
 }
 
 func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 	result := LdapTestResult{Success: false}
+	if ls.SettingsRecoveryActive() {
+		result.Steps = append(result.Steps, LdapTestStep{Name: "recovery", Message: "saved LDAP settings are unreadable; restore the settings file or key and restart before testing or saving configuration"})
+		return result
+	}
 	cfg := ldapConfigFromEditable(req.Config)
 	current := ls.currentConfig()
 	if req.BindPassword != "" {
@@ -860,6 +937,27 @@ func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 	user := ls.userResultToLdapUser(&cfg, searchResult.Entries[0])
 	result.User = user
 	result.Steps = append(result.Steps, LdapTestStep{Name: "user_search", Success: true, Message: "user found"})
+
+	// Issue #30 finding 20: mirror the real login rules so a passing test
+	// implies a passing login. Authenticate rejects reserved emergency
+	// usernames and disabled directory accounts before group authorization.
+	if ls.IsEmergencyLocalAdminUsername(user.Username) {
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "reserved_account",
+			Message: ErrLdapEmergencyAccountReserved.Error() + ": reserved emergency-local-admin usernames cannot authenticate through LDAP",
+		})
+		return result
+	}
+	result.AccountEnabled = user.Enabled
+	if !result.AccountEnabled {
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "account_status",
+			Message: ErrLdapUserDisabled.Error() + ": the directory account is disabled; logins will be rejected",
+		})
+		return result
+	}
+	result.Steps = append(result.Steps, LdapTestStep{Name: "account_status", Success: true, Message: "account is enabled"})
+
 	result.IsAdmin, err = ls.isUserAdmin(&cfg, user)
 	if err != nil {
 		result.Steps = append(result.Steps, LdapTestStep{Name: "group_access", Message: err.Error()})
@@ -883,7 +981,16 @@ func (ls *LdapService) TestConfiguration(req LdapTestRequest) LdapTestResult {
 			result.Steps = append(result.Steps, LdapTestStep{Name: "user_bind", Message: err.Error()})
 			return result
 		}
+		result.PasswordTested = true
 		result.Steps = append(result.Steps, LdapTestStep{Name: "user_bind", Success: true, Message: "user credentials are valid"})
+	} else {
+		// Issue #30 finding 20: state explicitly that the password was not
+		// verified — real logins always verify credentials.
+		result.Steps = append(result.Steps, LdapTestStep{
+			Name:    "user_bind",
+			Success: true,
+			Message: "password not provided; every login verifies the user's credentials",
+		})
 	}
 	result.Success = true
 	return result

@@ -79,7 +79,7 @@ func (ct *User) Create(c *gin.Context) {
 // @Param page query int false "页码"
 // @Param page_size query int false "页大小"
 // @Param username query int false "账户"
-// @Success 200 {object} response.Response{data=model.UserList}
+// @Success 200 {object} response.Response{data=model.UserDTOList}
 // @Failure 500 {object} response.Response
 // @Router /admin/user/list [get]
 // @Security token
@@ -89,7 +89,7 @@ func (ct *User) List(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
 		return
 	}
-	res := service.AllService.UserService.List(query.Page, query.PageSize, func(tx *gorm.DB) {
+	res := service.AllService.UserService.ListDTO(query.Page, query.PageSize, func(tx *gorm.DB) {
 		if query.Username != "" {
 			tx.Where("username like ?", "%"+query.Username+"%")
 		}
@@ -297,7 +297,9 @@ func (ct *User) MyOauth(c *gin.Context) {
 // groupUsers
 func (ct *User) GroupUsers(c *gin.Context) {
 	aG := service.AllService.GroupService.List(1, 999, nil)
-	aU := service.AllService.UserService.List(1, 9999, nil)
+	// Issue #30 finding 07: minimal-field projection; this endpoint is
+	// admin-only and only needs to identify users for group assignment.
+	aU := service.AllService.UserService.ListDTO(1, 9999, nil)
 	response.Success(c, gin.H{
 		"groups": aG.Groups,
 		"users":  aU.Users,

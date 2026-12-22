@@ -95,6 +95,10 @@ type ShareByWebClientForm struct {
 	PasswordType string `json:"password_type" validate:"required,oneof=once fixed"` //只能是once,fixed
 	Password     string `json:"password" validate:"required"`
 	Expire       int64  `json:"expire"`
+	// Permanent explicitly authorizes a non-expiring share (Issue #30
+	// finding 24). Without it, an omitted expire defaults to
+	// service.DefaultShareExpireSeconds.
+	Permanent bool `json:"permanent"`
 }
 
 func (sbwcf ShareByWebClientForm) ToShareRecord() *model.ShareRecord {

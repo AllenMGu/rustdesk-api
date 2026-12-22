@@ -2,7 +2,9 @@
 ARG RUSTDESK_SERVER_IMAGE=lejianwen/rustdesk-server-s6:v0.1.2@sha256:eabc3d1a845b0bbb717b819c36627a261931d7325fcf5dff0a8605645a3cce62
 FROM ${RUSTDESK_SERVER_IMAGE} AS server
 
-FROM alpine
+# Pinned by multi-arch manifest digest of alpine:latest as of 2026-12-21
+# (Issue #30 finding 33). See docs/supply-chain.md for the update mechanism.
+FROM alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ARG BUILDARCH
 WORKDIR /app
@@ -31,7 +33,7 @@ RUN \
   echo "./apimain" >> /etc/s6-overlay/s6-rc.d/api/run && \
   touch /etc/s6-overlay/s6-rc.d/user/contents.d/api && \
   chmod 755 /etc/s6-overlay/s6-rc.d/config-check/up.real && \
-  echo "/package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/api || exit 1" >> /usr/bin/healthcheck.sh && \
+  echo '[ "$(/package/admin/s6/command/s6-svstat -o up /run/s6-rc/servicedirs/api)" = true ] || exit 1' >> /usr/bin/healthcheck.sh && \
   ln -s /run /var/run
 
 ENV RELAY=relay.example.com
@@ -42,5 +44,11 @@ VOLUME /data
 VOLUME /app/data
 
 EXPOSE 21114 21115 21116 21116/udp 21117 21118 21119
+
+# Issue #30 re-review fef88f63 P2: declare the default healthcheck — the final
+# stage copies and extends /usr/bin/healthcheck.sh but without this declaration
+# Docker never runs it unless the deployment configures one externally (the
+# Generator image already declares it).
+HEALTHCHECK --interval=30s --timeout=5s CMD /usr/bin/healthcheck.sh
 
 ENTRYPOINT ["/init"]

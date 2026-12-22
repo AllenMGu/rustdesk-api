@@ -1,0 +1,109 @@
+name: CI Release Gate
+
+# 统一 CI 发布门禁（Issue #30 finding 35）。
+#
+# 所有到 master 的 Pull Request、master 推送以及发布 tag 都会运行完整套件：
+#   - Go 全量测试 + vet + race 检测
+#   - 依赖漏洞扫描（govulncheck + pip-audit，版本固定）
+#   - RDGEN Django 测试（复用 rdgen-test.yml）
+#   - Web Client V1 源码与可复现性套件（复用 webclient-v1.yml）
+#   - Full-S6 集成测试（复用 full-s6-integration.yml；自 finding 35 起，
+#     集成镜像嵌入从本提交源码真实构建的 apimain，并对真实 HTTP API 探针）
+# 最后的 release-gate 作业聚合全部结果，作为单一必过状态检查（分支保护用）。
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+    tags:
+      - 'v*.*.*'
+      - 'test*'
+  workflow_dispatch:
+  # Issue #30 re-review P1-7: callable so the release workflow (build.yml) can
+  # gate its Release/image push on this exact check suite for the same commit,
+  # instead of the two workflows racing in parallel on a tag.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go-tests:
+    name: Go tests, vet, and race detection
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23.10'
+          cache: false
+
+      - name: Vet
+        run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/...
+
+      - name: Test
+        # 不用 ./... ：lib/cache 的 Redis 测试依赖外部服务器。
+        run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/...
+
+      - name: Race detection
+        run: go test -mod=mod -count=1 -race ./http/... ./service ./utils ./config ./cmd/...
+
+  dependency-scan:
+    name: Dependency vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23.10'
+          cache: false
+
+      - name: Scan Go modules
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+
+      - name: Scan RDGEN Python dependencies
+        run: |
+          pip install --disable-pip-version-check pip-audit==2.10.1
+          pip-audit -r rdgen/requirements.txt --strict
+
+  rdgen-tests:
+    name: RDGEN Django tests
+    uses: ./.github/workflows/rdgen-test.yml
+
+  webclient-v1:
+    name: Web Client V1 source and reproducibility
+    uses: ./.github/workflows/webclient-v1.yml
+
+  full-s6-integration:
+    name: Full-S6 integration (real API binary)
+    uses: ./.github/workflows/full-s6-integration.yml
+
+  release-gate:
+    name: Release gate
+    needs:
+      - go-tests
+      - dependency-scan
+      - rdgen-tests
+      - webclient-v1
+      - full-s6-integration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gate passed
+        run: echo "All release gate checks passed."

@@ -8,14 +8,14 @@ import (
 )
 
 type WebClientPeerPayload struct {
-	ViewStyle         string                              `json:"view-style"`
-	Tm                int64                               `json:"tm"`
-	Info              WebClientPeerInfoPayload            `json:"info"`
-	Tmppwd            string                              `json:"tmppwd"`
-	AddressBook       bool                                `json:"address_book"`
-	AddressBooks      []string                            `json:"address_books"`
+	ViewStyle          string                              `json:"view-style"`
+	Tm                 int64                               `json:"tm"`
+	Info               WebClientPeerInfoPayload            `json:"info"`
+	Tmppwd             string                              `json:"tmppwd"`
+	AddressBook        bool                                `json:"address_book"`
+	AddressBooks       []string                            `json:"address_books"`
 	AddressBookDetails map[string]WebClientPeerInfoPayload `json:"address_book_details"`
-	Managed           bool                                `json:"managed"`
+	Managed            bool                                `json:"managed"`
 }
 
 type WebClientAddressBookPayload struct {

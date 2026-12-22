@@ -13,6 +13,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type UserService struct {
@@ -52,15 +53,32 @@ func (us *UserService) InfoByUsernamePassword(username, password string, metadat
 	if len(metadata) > 0 {
 		auditMeta = metadata[0]
 	}
-	if AllService != nil && AllService.LdapService != nil && AllService.LdapService.Enabled() {
-		u, err := AllService.LdapService.Authenticate(username, password)
-		if err == nil {
-			return u
+	if AllService != nil && AllService.LdapService != nil {
+		// Issue #30 re-review P1-2: the safe recovery state (saved LDAP settings
+		// exist but are unreadable/undecryptable) must be handled fail closed
+		// BEFORE the Enabled() check. When LDAP is enabled only through saved
+		// (admin-page) settings while config.yaml keeps ldap.enable=false,
+		// Enabled() falls back to the baseline and the login would silently
+		// downgrade to local password authentication. Deny and audit instead.
+		if AllService.LdapService.SettingsRecoveryActive() {
+			if Logger != nil {
+				Logger.Warn("LDAP settings are in safe recovery state; denying password login until the settings file is repaired or removed and the service is restarted")
+			}
+			if err := us.recordEmergencyAuthAudit(nil, username, auditMeta, emergencyAuthOutcomeDenied, "ldap_settings_recovery"); err != nil && Logger != nil {
+				Logger.WithError(err).Error("failed to persist settings-recovery denial audit")
+			}
+			return &model.User{}
 		}
-		if Logger != nil {
-			Logger.WithError(err).Warn("LDAP password authentication failed")
+		if AllService.LdapService.Enabled() {
+			u, err := AllService.LdapService.Authenticate(username, password)
+			if err == nil {
+				return u
+			}
+			if Logger != nil {
+				Logger.WithError(err).Warn("LDAP password authentication failed")
+			}
+			return us.emergencyLocalLogin(username, password, err, auditMeta)
 		}
-		return us.emergencyLocalLogin(username, password, err, auditMeta)
 	}
 	return us.authenticateLocalPassword(username, password)
 }
@@ -188,6 +206,26 @@ func (us *UserService) List(page, pageSize uint, where func(tx *gorm.DB)) (res *
 	return
 }
 
+// ListDTO is the minimal-field directory projection used by the admin user
+// list (Issue #30 finding 07). Contact details and internal remarks stay on
+// the admin-only Detail record.
+func (us *UserService) ListDTO(page, pageSize uint, where func(tx *gorm.DB)) (res *model.UserDTOList) {
+	res = &model.UserDTOList{}
+	res.Page = int64(page)
+	res.PageSize = int64(pageSize)
+	tx := DB.Model(&model.User{})
+	if where != nil {
+		where(tx)
+	}
+	tx.Count(&res.Total)
+	var users []model.User
+	tx.Scopes(Paginate(page, pageSize)).Find(&users)
+	for i := range users {
+		res.Users = append(res.Users, model.NewUserDTO(&users[i]))
+	}
+	return
+}
+
 func (us *UserService) ListByIds(ids []uint) (res []*model.User) {
 	DB.Where("id in ?", ids).Find(&res)
 	return res
@@ -219,8 +257,54 @@ func (us *UserService) CheckUserEnable(u *model.User) bool {
 	return u.Status == model.COMMON_STATUS_ENABLE
 }
 
+// validAccountStatus strictly validates the account status enum (Issue #30
+// finding 11). Only ENABLE and DISABLED are meaningful: any other value
+// would make an account invisible to both CheckUserEnable and the
+// effective-admin count, silently producing an account-less administrator.
+func validAccountStatus(status model.StatusCode) bool {
+	return status == model.COMMON_STATUS_ENABLE || status == model.COMMON_STATUS_DISABLED
+}
+
+// lockedEnabledAdminIDs returns the IDs of enabled administrators inside a
+// transaction (Issue #30 finding 11). Disabled administrator rows do not
+// count as effective coverage. On MySQL/PostgreSQL the rows are locked with
+// SELECT ... FOR UPDATE so the last-admin check serializes against
+// concurrent deletion/demotion/disablement of other administrators;
+// SQLite serializes writers natively.
+func lockedEnabledAdminIDs(tx *gorm.DB) ([]uint, error) {
+	query := tx.Model(&model.User{}).
+		Where("is_admin = ? AND status = ?", true, model.COMMON_STATUS_ENABLE)
+	switch tx.Dialector.Name() {
+	case "mysql", "postgres":
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var admins []model.User
+	if err := query.Find(&admins).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]uint, 0, len(admins))
+	for i := range admins {
+		ids = append(ids, admins[i].Id)
+	}
+	return ids, nil
+}
+
+// otherEnabledAdmins counts enabled administrators other than excludeID.
+func otherEnabledAdmins(ids []uint, excludeID uint) int {
+	count := 0
+	for _, id := range ids {
+		if id != excludeID {
+			count++
+		}
+	}
+	return count
+}
+
 // Create 创建
 func (us *UserService) Create(u *model.User) error {
+	if !validAccountStatus(u.Status) {
+		return errors.New("Invalid account status")
+	}
 	// The initial username should be formatted, and the username should be unique
 	if us.IsUsernameExists(u.Username) {
 		return errors.New("UsernameExists")
@@ -262,37 +346,60 @@ func (us *UserService) Delete(u *model.User) error {
 	if u.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(u)) {
 		return errors.New("Emergency local administrator accounts cannot be deleted through the application")
 	}
-	userCount := us.getAdminUserCount()
-	if userCount <= 1 && us.IsAdmin(u) {
-		return errors.New("The last admin user cannot be deleted")
-	}
-	tx := DB.Begin()
-	// 删除用户
-	if err := tx.Delete(u).Error; err != nil {
-		tx.Rollback()
+	// Issue #30 finding 11: the last-admin check and the deletion run in one
+	// transaction against the committed database state, based on enabled
+	// administrators only. Disabled admin rows no longer count as effective
+	// coverage, and concurrent deletions serialize on the locked admin rows.
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		current := &model.User{}
+		if err := tx.First(current, u.Id).Error; err != nil {
+			return err
+		}
+		if current.IsAdmin != nil && *current.IsAdmin && current.Status == model.COMMON_STATUS_ENABLE {
+			adminIDs, err := lockedEnabledAdminIDs(tx)
+			if err != nil {
+				return err
+			}
+			if otherEnabledAdmins(adminIDs, current.Id) == 0 {
+				return errors.New("The last admin user cannot be deleted")
+			}
+		}
+		// 删除用户
+		if err := tx.Delete(current).Error; err != nil {
+			return err
+		}
+		// 删除关联的 OAuth 信息
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.UserThird{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的ab
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBook{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的abc
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollection{}).Error; err != nil {
+			return err
+		}
+		//  删除关联的abcr
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
+			return err
+		}
+		// Issue #30 finding 15: revoke the account's sessions in the same
+		// transaction so a deleted user can never keep a live session and no
+		// orphaned token rows are left behind.
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.UserToken{}).Error; err != nil {
+			return err
+		}
+		// Issue #30 finding 24: revoke the account's peer shares in the same
+		// transaction — a deleted user must not leave reachable shares.
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.ShareRecord{}).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	// 删除关联的 OAuth 信息
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.UserThird{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的ab
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBook{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的abc
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBookCollection{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	//  删除关联的abcr
-	if err := tx.Where("user_id = ?", u.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-	tx.Commit()
 	// 删除关联的peer
 	if err := AllService.PeerService.EraseUserId(u.Id); err != nil {
 		Logger.Warn("User deleted successfully, but failed to unlink peer.")
@@ -312,15 +419,32 @@ func (us *UserService) Update(u *model.User) error {
 		u.Username != currentUser.Username {
 		return errors.New("Emergency local administrator usernames are reserved and cannot be changed")
 	}
-	// 如果当前用户是管理员并且 IsAdmin 不为空，进行检查
-	if us.IsAdmin(currentUser) {
-		adminCount := us.getAdminUserCount()
-		// 如果这是唯一的管理员，确保不能禁用或取消管理员权限
-		if adminCount <= 1 && (!us.IsAdmin(u) || u.Status == model.COMMON_STATUS_DISABLED) {
-			return errors.New("The last admin user cannot be disabled or demoted")
-		}
+	if u.Status != 0 && !validAccountStatus(u.Status) {
+		return errors.New("Invalid account status")
 	}
-	return DB.Model(u).Updates(u).Error
+	// Issue #30 finding 11: the check and the modification run in one
+	// transaction against the committed database state, based on enabled
+	// administrators only. A nil IsAdmin means "no change" (GORM struct
+	// updates ignore zero values) and is not mistaken for a demotion.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		current := &model.User{}
+		if err := tx.First(current, u.Id).Error; err != nil {
+			return err
+		}
+		currentEnabledAdmin := current.IsAdmin != nil && *current.IsAdmin && current.Status == model.COMMON_STATUS_ENABLE
+		demoting := u.IsAdmin != nil && !*u.IsAdmin
+		disabling := u.Status == model.COMMON_STATUS_DISABLED
+		if currentEnabledAdmin && (demoting || disabling) {
+			adminIDs, err := lockedEnabledAdminIDs(tx)
+			if err != nil {
+				return err
+			}
+			if otherEnabledAdmins(adminIDs, current.Id) == 0 {
+				return errors.New("The last admin user cannot be disabled or demoted")
+			}
+		}
+		return tx.Model(u).Updates(u).Error
+	})
 }
 
 // FlushToken 清空token
@@ -402,6 +526,12 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 		email = strings.ToLower(email)
 		// update email to oauthUser, in case it contain upper case
 		oauthUser.Email = email
+	}
+	// Issue #30 finding 04: an unverified provider email cannot establish
+	// ownership of an existing account. Auto-linking is restricted to
+	// provider-verified emails; unverified identities fall through to fresh
+	// registration instead of inheriting a local account.
+	if email != "" && oauthUser.VerifiedEmail {
 		// call this, if find user by email, it will update the email to local database
 		user, ldapErr := AllService.LdapService.GetUserInfoByEmailLocal(email)
 		// If we enable ldap, and the error is not ErrLdapUserNotFound, return the error because we could not sure if the user is not found in ldap
@@ -416,32 +546,57 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 			if user.IsEmergencyAdmin || (AllService.LdapService != nil && AllService.LdapService.IsEmergencyLocalAdminAccount(user)) {
 				return ErrEmergencyAdminOAuthBinding, user
 			}
+			// Issue #30 finding 04: align with the LDAP authorization boundary —
+			// an OAuth identity must never silently inherit a directory-managed
+			// account, whose authorization is owned by the directory.
+			if user.AuthSource == model.AuthSourceLDAP {
+				return ErrOauthLDAPAutoLinkRestricted, user
+			}
+			// Issue #30 finding 04: administrator accounts require an explicit
+			// bind by an authenticated administrator; auto-linking would let any
+			// IdP account presenting a matching verified email gain admin access.
+			if us.IsAdmin(user) {
+				return ErrOauthAdminAutoLinkRestricted, user
+			}
 			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
-			DB.Create(ut)
+			// Issue #30 finding 14: a failed link write must fail the
+			// registration instead of reporting success without a binding.
+			if err := DB.Create(ut).Error; err != nil {
+				return err, user
+			}
 			return nil, user
 		}
 	}
 
-	tx := DB.Begin()
-	ut = &model.UserThird{}
-	ut.FromOauthUser(0, oauthUser, oauthType, op)
-	// The initial username should be formatted
+	// Compute the unique username before opening the transaction: the lookup
+	// queries the database and must not compete with the open transaction for
+	// pooled connections.
 	username := us.formatUsername(oauthUser.Username)
 	usernameUnique := us.GenerateUsernameByOauth(username)
+	ut = &model.UserThird{}
+	ut.FromOauthUser(0, oauthUser, oauthType, op)
 	user := &model.User{
 		Username:   usernameUnique,
 		GroupId:    1,
 		AuthSource: model.AuthSourceOAuth,
 	}
 	oauthUser.ToUser(user, false)
-	tx.Create(user)
-	if user.Id == 0 {
-		tx.Rollback()
-		return errors.New("OauthRegisterFailed"), user
+	// Issue #30 finding 14: the account and its OAuth binding are created in
+	// one transaction with error propagation; a partial registration (user
+	// without binding, or a swallowed commit failure) is never reported as
+	// success.
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		if user.Id == 0 {
+			return errors.New("OauthRegisterFailed")
+		}
+		ut.UserId = user.Id
+		return tx.Create(ut).Error
+	}); err != nil {
+		return err, user
 	}
-	ut.UserId = user.Id
-	tx.Create(ut)
-	tx.Commit()
 	return nil, user
 }
 
@@ -513,8 +668,13 @@ func (us *UserService) TokenList(page uint, size uint, f func(tx *gorm.DB)) *mod
 		f(tx)
 	}
 	tx.Count(&res.Total)
-	tx.Scopes(Paginate(page, size))
-	tx.Find(&res.UserTokens)
+	var tokens []model.UserToken
+	tx.Scopes(Paginate(page, size)).Find(&tokens)
+	// Issue #30 finding 06: management APIs never serialize the full session
+	// credential; project each row onto the masked DTO.
+	for i := range tokens {
+		res.UserTokens = append(res.UserTokens, model.NewUserTokenDTO(&tokens[i]))
+	}
 	return res
 }
 
@@ -542,30 +702,40 @@ func (us *UserService) getUserCount() int64 {
 	return count
 }
 
-// helper functions, getAdminUserCount
-func (us *UserService) getAdminUserCount() int64 {
-	var count int64
-	DB.Model(&model.User{}).Where("is_admin = ?", true).Count(&count)
-	return count
-}
-
 // UserTokenExpireTimestamp 生成用户token过期时间
 func (us *UserService) UserTokenExpireTimestamp() int64 {
-	exp := Config.App.TokenExpire
-	if exp == 0 {
-		//默认七天
-		exp = 7 * 24 * time.Hour
-	}
-	return time.Now().Add(exp).Unix()
+	// Issue #30 finding 16: the database session expiry and the JWT signature
+	// expiry share one source of truth (Config.SessionExpiry), so they can no
+	// longer diverge into "database says alive, signature says expired".
+	return time.Now().Add(Config.SessionExpiry()).Unix()
 }
 
 func (us *UserService) RefreshAccessToken(ut *model.UserToken) {
-	ut.ExpiredAt = us.UserTokenExpireTimestamp()
-	DB.Model(ut).Update("expired_at", ut.ExpiredAt)
+	newExp := time.Now().Add(Config.SessionExpiry()).Unix()
+	// Issue #30 finding 16: a JWT signature carries a fixed expiry set at
+	// signing time. Cap the refreshed database session at that upper bound so
+	// the database never reports a session alive while the signature rejects
+	// the same token. Opaque tokens (no JWT key configured) have no signature
+	// bound and keep the full sliding window.
+	if Jwt != nil && len(Jwt.Key) > 0 {
+		if exp, ok := Jwt.Expiry(ut.Token); ok && exp.Unix() < newExp {
+			newExp = exp.Unix()
+		}
+	}
+	ut.ExpiredAt = newExp
+	// Issue #30 finding 14: surface failed session-extension writes instead
+	// of silently leaving the token with its old expiry.
+	if err := DB.Model(ut).Update("expired_at", ut.ExpiredAt).Error; err != nil {
+		if Logger != nil {
+			Logger.WithError(err).Warn("failed to extend session expiration")
+		}
+	}
 }
 
 func (us *UserService) AutoRefreshAccessToken(ut *model.UserToken) {
-	if ut.ExpiredAt-time.Now().Unix() < Config.App.TokenExpire.Milliseconds()/3000 {
+	// Issue #30 finding 16: the refresh threshold uses the same unified
+	// session expiry as the refresh itself.
+	if ut.ExpiredAt-time.Now().Unix() < Config.SessionExpiry().Milliseconds()/3000 {
 		us.RefreshAccessToken(ut)
 	}
 }
