@@ -227,12 +227,13 @@ jobs:
           exit 0
 
       - name: Build and smoke-test the Full S6 Generator image
-        # Issue #30 re-review P1-6: the release gate must also cover the
-        # Full-S6-Generator image and its business health endpoint — not only
-        # the integration image. The generator image bundles the RDGEN build
-        # service + admin web client; its /api/health must answer once booted.
-        # It reuses the staged amd64/release (conf/resources staged by the
-        # build step above), mirroring the official packaging flow.
+        # Issue #30 re-review P1-6 / b3b7138e P1-B: the release gate must cover
+        # the Full-S6-Generator image end to end — not only the Go API's
+        # /api/health, but also the RDGEN build service and its artifact poller
+        # (rdgen-prepare fails closed without SECRET_KEY / RDGEN_INTERNAL_TOKEN
+        # / GHUSER / GHBEARER / ZIP_PASSWORD). It reuses the staged
+        # amd64/release (conf/resources staged by the build step above),
+        # mirroring the official packaging flow.
         shell: bash
         run: |
           set -euo pipefail
@@ -242,8 +243,14 @@ jobs:
             --tag rustdesk-api:full-s6-generator-integration .
           docker run --detach --name full-s6-generator-smoke \
             --publish 127.0.0.1:21114:21114 \
+            --publish 127.0.0.1:18000:8000 \
             --env RELAY=127.0.0.1:21117 \
             --env RUSTDESK_API_JWT_KEY=integration-test-jwt-key-0123456789abcdef \
+            --env SECRET_KEY=integration-test-secret-key-0123456789abcdef \
+            --env RDGEN_INTERNAL_TOKEN=integration-test-internal-token \
+            --env GHUSER=integration-test-user \
+            --env GHBEARER=integration-test-token \
+            --env ZIP_PASSWORD=integration-test-zip-password-0123456789 \
             rustdesk-api:full-s6-generator-integration
           trap 'docker logs full-s6-generator-smoke || true; docker rm --force full-s6-generator-smoke >/dev/null 2>&1 || true' EXIT
           ok=""
@@ -260,3 +267,33 @@ jobs:
           fi
           echo "GET /api/health answered (generator image):"
           cat /tmp/generator-health.json
+          # Issue #30 re-review b3b7138e P1-B: the Go API health alone does not
+          # confirm the generator booted. rdgen-prepare fails closed without the
+          # env vars above, so verify the RDGEN build service answers (migrate
+          # succeeded + Django app up) and the artifact poller service is up.
+          rdgen_ok=""
+          for _ in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:18000/ 2>/dev/null; then
+              rdgen_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$rdgen_ok" ]; then
+            echo "the RDGEN build service did not answer GET / on :8000" >&2
+            exit 1
+          fi
+          echo "RDGEN build service answered GET / (generator image)"
+          poller_ok=""
+          for _ in $(seq 1 30); do
+            if docker exec full-s6-generator-smoke /package/admin/s6/command/s6-svstat /run/s6-rc/servicedirs/rdgen-poller >/dev/null 2>&1; then
+              poller_ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$poller_ok" ]; then
+            echo "the RDGEN artifact poller service is not up" >&2
+            exit 1
+          fi
+          echo "RDGEN artifact poller service is up (generator image)"
