@@ -43,7 +43,9 @@ func getHealth(t *testing.T, engine *gin.Engine) (int, map[string]interface{}) {
 // 真实业务状态——数据库迁移版本与 LDAP 配置状态，而不仅是进程存在。
 func TestHealthEndpointReportsBusinessState(t *testing.T) {
 	setupHealthTestEnv(t, "file:health_ok?mode=memory&cache=shared")
-	if err := service.DB.Create(&model.Version{Version: 273}).Error; err != nil {
+	// Issue #30 re-review 1e6504d0 P1-1: track the migration target instead of
+	// a hard-coded version — the "up to date" fixture must equal DatabaseVersion.
+	if err := service.DB.Create(&model.Version{Version: model.DatabaseVersion}).Error; err != nil {
 		t.Fatal(err)
 	}
 	code, payload := getHealth(t, newHealthEngine())
@@ -53,8 +55,8 @@ func TestHealthEndpointReportsBusinessState(t *testing.T) {
 	if payload["status"] != "ok" {
 		t.Fatalf("status = %v, want ok", payload["status"])
 	}
-	if version, ok := payload["db_migration_version"].(float64); !ok || version != 273 {
-		t.Fatalf("db_migration_version = %v, want 273", payload["db_migration_version"])
+	if version, ok := payload["db_migration_version"].(float64); !ok || version != float64(model.DatabaseVersion) {
+		t.Fatalf("db_migration_version = %v, want %d", payload["db_migration_version"], model.DatabaseVersion)
 	}
 	if enabled, ok := payload["ldap_enabled"].(bool); !ok || enabled {
 		t.Fatalf("ldap_enabled = %v, want false (LDAP not configured)", payload["ldap_enabled"])

@@ -33,6 +33,7 @@ const DatabaseVersion = model.DatabaseVersion
 const ldapSessionSourceVersion = 270
 const emergencyAdminIsolationVersion = 272
 const ldapAdminSourceVersion = 273
+const initializationMarkerVersion = 274
 const deviceReleasePolicyVersion = 269
 const peersUniqueIndexVersion = 266
 
@@ -516,6 +517,42 @@ func Migrate(version uint) error {
 					Where("auth_source = ? AND is_admin = ?", model.AuthSourceLDAP, true).
 					Update("ldap_admin_managed", true).Error; err != nil {
 					return err
+				}
+			}
+		}
+		if version >= initializationMarkerVersion {
+			var previous int64
+			if err := tx.Model(&model.Version{}).Where("version >= ?", initializationMarkerVersion).Count(&previous).Error; err != nil {
+				return err
+			}
+			if previous == 0 {
+				// Issue #30 re-review 1e6504d0 P1-1: databases created before
+				// the marker existed (version 273) already completed their
+				// first-run initialization under the old code. Record the
+				// marker for them during the upgrade — otherwise
+				// ensureInitialAdmin sees the missing marker and, when the
+				// default admin account was later deleted or renamed,
+				// re-creates an enabled local admin and rewrites its
+				// credentials. A database with zero users is treated as
+				// uninitialized so first-run provisioning (and its retryable
+				// failure path) still runs.
+				var users int64
+				if err := tx.Model(&model.User{}).Count(&users).Error; err != nil {
+					return err
+				}
+				if users > 0 {
+					// Idempotent: a database that already carries the marker
+					// (e.g. its version row was rolled back) must not fail the
+					// upgrade on a primary-key conflict.
+					var markers int64
+					if err := tx.Model(&model.InitializationMarker{}).Count(&markers).Error; err != nil {
+						return err
+					}
+					if markers == 0 {
+						if err := tx.Create(&model.InitializationMarker{Id: 1}).Error; err != nil {
+							return err
+						}
+					}
 				}
 			}
 		}

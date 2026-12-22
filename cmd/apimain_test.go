@@ -730,3 +730,68 @@ func TestInitialAdminNotRecreatedAfterDeletion(t *testing.T) {
 		t.Fatal("restart must not regenerate the initial credentials file")
 	}
 }
+
+// TestLegacy273UpgradeBackfillsInitMarker 回归 Issue #30 复审 1e6504d0 P1-1：
+// 273 版存量库升级时，旧逻辑（273 → 273）整体跳过迁移，initialization_markers
+// 表不会创建，启动检查查询该表直接报错终止启动。目标版本升至 274 后：迁移
+// 重建该表并为已完成初始化的存量库回填标记——即使默认管理员已被删除或改名
+// （且另有管理员），升级与再次重启都不会重建账号、不再写出新凭证。
+func TestLegacy273UpgradeBackfillsInitMarker(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	scenarios := []struct {
+		name        string
+		removeAdmin bool // true：默认管理员已删除/改名，且另有管理员
+	}{
+		{name: "admin_kept"},
+		{name: "admin_removed_with_other_admin", removeAdmin: true},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			db := setupMigrateTestEnv(t, "file:legacy273_"+sc.name+"?mode=memory&cache=shared")
+			// 新代码首次启动：创建管理员、标记与 274 版本行。
+			must(DatabaseAutoUpdate())
+			// 构造成 273 存量库：删除标记表、版本回退到 273，并按场景
+			// 处理默认管理员账号。
+			must(db.Migrator().DropTable(&model.InitializationMarker{}))
+			must(db.Exec("UPDATE versions SET version = 273").Error)
+			if sc.removeAdmin {
+				must(db.Model(&model.User{}).Where("username = ?", "admin").
+					Update("username", "former-admin").Error)
+				isAdmin := true
+				must(db.Create(&model.User{
+					Username: "other-admin", AuthSource: model.AuthSourceLocal,
+					Status: model.COMMON_STATUS_ENABLE, IsAdmin: &isAdmin, GroupId: 1,
+				}).Error)
+			}
+			// 运维已取走凭证文件。
+			must(os.Remove(initialAdminCredentialsFileName))
+			// 升级 + 再次重启。
+			must(DatabaseAutoUpdate())
+			must(DatabaseAutoUpdate())
+			// 标记已在迁移中回填。
+			var markers int64
+			must(db.Model(&model.InitializationMarker{}).Count(&markers).Error)
+			if markers != 1 {
+				t.Fatalf("initialization markers = %d, want 1 (backfilled on upgrade)", markers)
+			}
+			// 不重建默认管理员账号、不写出新凭证。
+			var admins int64
+			must(db.Model(&model.User{}).Where("username = ?", "admin").Count(&admins).Error)
+			if sc.removeAdmin {
+				if admins != 0 {
+					t.Fatalf("removed default admin must not be re-created on legacy upgrade, got %d", admins)
+				}
+			} else if admins != 1 {
+				t.Fatalf("kept admin must remain after legacy upgrade, got %d", admins)
+			}
+			if _, err := os.Stat(initialAdminCredentialsFileName); !os.IsNotExist(err) {
+				t.Fatal("legacy upgrade must not write new initial credentials")
+			}
+		})
+	}
+}
