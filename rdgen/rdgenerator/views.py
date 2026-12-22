@@ -17,7 +17,7 @@ import shutil
 import uuid
 import pyzipper
 from django.conf import settings as _settings
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 from .custom_config import build_custom_config
@@ -378,13 +378,20 @@ def generator_view(request):
             # the winner's task state without touching any shared file,
             # uploading, or dispatching again. The existence guard above stays
             # as a fast path for known duplicates.
+            # Issue #30 re-review 1e6504d0 P2-4: the insert runs inside its own
+            # atomic block (savepoint). A unique violation rolls back to the
+            # savepoint and leaves the surrounding transaction usable, so the
+            # re-query below cannot raise TransactionManagementError when this
+            # view runs inside an outer transaction (Django TestCase, or any
+            # future atomic request path).
             try:
-                new_github_run = GithubRun.objects.create(
-                    uuid=myuuid,
-                    status="dispatching",
-                    platform=platform,
-                    filename=filename,
-                )
+                with transaction.atomic():
+                    new_github_run = GithubRun.objects.create(
+                        uuid=myuuid,
+                        status="dispatching",
+                        platform=platform,
+                        filename=filename,
+                    )
             except IntegrityError:
                 existing_run = GithubRun.objects.filter(uuid=myuuid).first()
                 if existing_run is None:

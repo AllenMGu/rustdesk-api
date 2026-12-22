@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+import threading
 import uuid
 from unittest.mock import Mock, call, patch
 
@@ -16,6 +17,7 @@ import pyzipper
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 
 from .artifact_crypto import (
@@ -597,6 +599,125 @@ class BuildTaskPersistenceTests(TestCase):
         self.assertEqual(400, result.status_code)
         post.assert_not_called()
         self.assertEqual(0, GithubRun.objects.count())
+
+
+class BuildTaskConcurrencyTests(TransactionTestCase):
+    """Issue #30 re-review 1e6504d0 P2-4: 用独立数据库连接验证并发幂等。
+
+    Django TestCase 把每个测试包在一个外层事务里：唯一键冲突后，败者的回查
+    可能处于待回滚状态（TransactionManagementError）。TransactionTestCase
+    真实提交，且每个线程获得自己的连接——与生产一致。两个携带相同
+    build_uuid 的请求：败者的插入撞上胜出者已提交的行，回滚到内层 savepoint
+    后回查成功。合计：上传一次、派发一次、一行任务。"""
+
+    BASE_PAYLOAD = {
+        "platform": "android",
+        "version": "1.4.9",
+        "exename": "ExampleRustDesk",
+        "appname": "ExampleRustDesk",
+        "direction": "both",
+        "installation": "installationY",
+        "settings": "settingsY",
+        "theme": "system",
+        "themeDorO": "default",
+        "passApproveMode": "password-click",
+        "permissionsType": "custom",
+        "image_quality": "balanced",
+    }
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBRANCH="master",
+        GHBEARER="test-token",
+        ZIP_PASSWORD="test-zip-password",
+        RDGEN_INTERNAL_TOKEN="",
+        GITHUB_DISPATCH_TIMEOUT=(1, 2),
+        GITHUB_DISPATCH_STALE_SECONDS=300,
+    )
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_same_uuid_two_connections_upload_and_dispatch_once(
+        self, upload_input_blob, post
+    ):
+        upload_input_blob.return_value = "a" * 40
+        race_uuid = "bcdef321-9876-4abc-def0-123456789abc"
+        guard_done = threading.Event()
+        commit_done = threading.Event()
+
+        # 派发发生在插入提交之后：派发 mock 释放败者时，胜出者的行已对其
+        # 独立连接可见，败者的回查是确定性的。
+        dispatch_response = Mock(status_code=200)
+        dispatch_response.json.return_value = {"workflow_run_id": 424242}
+
+        def dispatch_side_effect(*args, **kwargs):
+            commit_done.set()
+            return dispatch_response
+
+        post.side_effect = dispatch_side_effect
+
+        real_filter = GithubRun.objects.filter
+        state = {"loser_guard_done": False}
+        loser_thread = None
+        loser_result = None
+
+        def race_filter(*args, **kwargs):
+            queryset = real_filter(*args, **kwargs)
+            if (
+                loser_thread is not None
+                and threading.current_thread() is loser_thread
+                and not state["loser_guard_done"]
+            ):
+                state["loser_guard_done"] = True
+                guard_done.set()
+                # 压住败者的守卫查询直到胜出者提交：守卫观察到 miss，败者走
+                # 插入冲突路径（而非幂等快路径）。
+                commit_done.wait(30)
+                return queryset.none()
+            return queryset
+
+        def loser_request():
+            nonlocal loser_result
+            from django.test import Client
+
+            payload = dict(self.BASE_PAYLOAD)
+            payload["build_uuid"] = race_uuid
+            loser_result = Client().post(
+                "/generator",
+                data=json.dumps(payload),
+                content_type="application/json",
+            )
+
+        with patch.object(GithubRun.objects, "filter", race_filter):
+            loser_thread = threading.Thread(target=loser_request, name="loser")
+            loser_thread.start()
+            self.assertTrue(guard_done.wait(30), "loser guard never ran")
+            # 胜出者（主线程连接）：守卫 miss → 插入（提交）→ 上传 → 派发
+            # （释放败者）→ 状态更新。
+            payload = dict(self.BASE_PAYLOAD)
+            payload["build_uuid"] = race_uuid
+            winner_result = self.client.post(
+                "/generator",
+                data=json.dumps(payload),
+                content_type="application/json",
+            )
+            self.assertEqual(202, winner_result.status_code, winner_result.content)
+            loser_thread.join(60)
+            self.assertFalse(loser_thread.is_alive())
+
+        # 两请求合计：上传一次、派发一次、一行任务。
+        self.assertEqual(1, upload_input_blob.call_count)
+        self.assertEqual(1, post.call_count)
+        self.assertEqual(1, GithubRun.objects.count())
+        run = GithubRun.objects.get(uuid=race_uuid)
+        self.assertEqual("in_progress", run.status)
+        self.assertEqual(424242, run.github_run_id)
+        # 败者协调到胜出者状态——不是 500，也没有重复派发。
+        self.assertIsNotNone(loser_result)
+        self.assertEqual(202, loser_result.status_code, loser_result.content)
+        body = json.loads(loser_result.content)
+        self.assertEqual(race_uuid, body["uuid"])
+        self.assertIn(body["status"], ("dispatching", "in_progress"))
 
     @patch(
         "rdgenerator.management.commands.poll_github_artifacts.sync_github_run"
