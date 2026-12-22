@@ -583,7 +583,11 @@ async function pollBuild() {
       platform: form.platform,
     })
     Object.assign(currentBuild, response.data)
-    if (['success', 'failure', 'cancelled', 'timed_out', 'skipped', 'action_required', 'neutral', 'stale'].includes(currentBuild.status)) {
+    // Issue #30 re-review 1e6504d0 P2-5：终态集合与后端 BUILD_FAILURE_STATUSES
+    // 保持一致——prepare_failed / dispatch_failed / dispatch_lost 也必须停止
+    // 轮询并展示错误，而不是继续等待一个不会继续的构建。
+    const TERMINAL_STATUSES = ['success', 'failure', 'cancelled', 'timed_out', 'skipped', 'action_required', 'neutral', 'stale', 'prepare_failed', 'dispatch_failed', 'dispatch_lost']
+    if (TERMINAL_STATUSES.includes(currentBuild.status)) {
       clearInterval(pollTimer)
       if (currentBuild.status === 'success') {
         ElMessage.success('客户端编译完成')

@@ -609,6 +609,11 @@ BUILD_FAILURE_STATUSES = {
     # produced a trackable workflow run.
     "dispatch_failed",
     "dispatch_lost",
+    # Issue #30 re-review 1e6504d0 P2-5: preparation failures (invalid config,
+    # failed input packaging/upload) are terminal too — the poll command already
+    # treats prepare_failed as terminal, and the page must render the failure
+    # view instead of waiting on a build that will never proceed.
+    "prepare_failed",
 }
 
 

@@ -39,6 +39,7 @@ from .models import GithubRun
 from .views import (
     _apply_default_permanent_password,
     _generator_form,
+    _render_build_state,
     _safe_artifact_name,
     _server_public_key,
     _upload_input_blob,
@@ -599,6 +600,21 @@ class BuildTaskPersistenceTests(TestCase):
         self.assertEqual(400, result.status_code)
         post.assert_not_called()
         self.assertEqual(0, GithubRun.objects.count())
+
+    def test_prepare_failed_renders_failure_page(self):
+        # Issue #30 re-review 1e6504d0 P2-5：prepare_failed 是终态（轮询命令已
+        # 将其视为终态）。页面渲染必须展示失败视图——而非 waiting.html——否则
+        # 准备失败的构建会让页面一直等待一个不会继续的构建。
+        gh_run = GithubRun.objects.create(
+            uuid="cd123456-7890-4abc-def0-123456789abc",
+            status="prepare_failed",
+            platform="android",
+            filename="ExampleRustDesk",
+        )
+        request = RequestFactory().get("/check_for_file")
+        response = _render_build_state(request, gh_run, "ExampleRustDesk", "android")
+        self.assertEqual("failure.html", response.templates[0].name)
+        self.assertEqual("prepare_failed", response.context_data["status"])
 
 
 class BuildTaskConcurrencyTests(TransactionTestCase):
