@@ -770,6 +770,53 @@ class ArtifactCryptoTests(SimpleTestCase):
                     TEST_ZIP_PASSWORD,
                 )
 
+    # Issue #30 re-review P2-1: decrypt_archive 的解密输出容量限制。
+    def test_decrypt_enforces_per_file_capacity_limit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "client.exe"
+            source.write_bytes(b"x" * 4096)
+            encrypted = root / "client.aes.zip"
+            encrypt_files([source], encrypted, self.build_id, TEST_ZIP_PASSWORD)
+            with self.assertRaisesRegex(ValueError, "per-file capacity limit"):
+                decrypt_archive(
+                    encrypted,
+                    root / "out",
+                    self.build_id,
+                    TEST_ZIP_PASSWORD,
+                    max_bytes_per_file=1024,
+                )
+
+    def test_decrypt_enforces_total_capacity_limit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "a.exe"
+            second = root / "b.exe"
+            first.write_bytes(b"a" * 2048)
+            second.write_bytes(b"b" * 2048)
+            encrypted = root / "both.aes.zip"
+            encrypt_files([first, second], encrypted, self.build_id, TEST_ZIP_PASSWORD)
+            with self.assertRaisesRegex(ValueError, "total capacity limit"):
+                decrypt_archive(
+                    encrypted,
+                    root / "out",
+                    self.build_id,
+                    TEST_ZIP_PASSWORD,
+                    max_total_bytes=3000,
+                )
+
+    def test_decrypt_rejects_zip_bomb_compression_ratio(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "bomb.exe"
+            source.write_bytes(b"\x00" * (256 * 1024))  # 高度可压缩载荷
+            encrypted = root / "bomb.aes.zip"
+            encrypt_files([source], encrypted, self.build_id, TEST_ZIP_PASSWORD)
+            with self.assertRaisesRegex(ValueError, "compression-ratio limit"):
+                decrypt_archive(
+                    encrypted, root / "out", self.build_id, TEST_ZIP_PASSWORD
+                )
+
     def test_rejects_unencrypted_zip_wrapped_as_encrypted_artifact(self):
         inner = io.BytesIO()
         with zipfile.ZipFile(inner, "w") as archive:
