@@ -8,15 +8,12 @@ package model
 // 1e6504d0 P1-1）。273 → 273 会让迁移整体跳过，旧库将缺少新表，启动时
 // ensureInitialAdmin 查询该表直接报错终止。
 //
-// 275：新增 address_book_sync_snapshots 表（Issue #30 复审 fef88f63 P1）——
-// 旧版地址簿写回的删除范围以 GET 记录的快照为准，存量库升级后由 AutoMigrate
-// 建表；无快照的写回拒绝并提示重新同步。
-//
-// 276：快照表升级为"近期读取历史"（Issue #30 复审 576786b1 P1-1/P1-2）——
-// 单一快照被每次 GET 覆盖会让同账号另一客户端的读取改变在途写回的删除范围，
-// 且标签完全没有快照。改为保留近期多次读取（设备 row_ids + 标签 names），
-// 写回按历史校验删除范围，无法确认或冲突时拒绝并提示重新同步。
-const DatabaseVersion = 276
+// 说明：Issue #30 复审过程中曾以 275/276 临时增设 address_book_sync_snapshots
+// 表（旧版地址簿写回删除范围的读取快照），该方案最终被放弃——按"载荷缺项"
+// 推断删除无法在不绑定读取版本的前提下区分"客户端读到后删除"与"客户端从未
+// 读到"，而旧协议（AddressBookFormData 仅 tags/peers/tag_colors）无法携带版本。
+// 旧版写回遂改为仅 upsert（不推断删除），快照模型不再迁移，版本号回到 274。
+const DatabaseVersion = 274
 
 type Version struct {
 	IdModel

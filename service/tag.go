@@ -1,8 +1,6 @@
 package service
 
 import (
-	"errors"
-
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
@@ -46,64 +44,30 @@ func (s *TagService) UpdateTags(userId uint, tags map[string]uint) error {
 }
 
 func (s *TagService) updateTagsTx(tx *gorm.DB, userId uint, tags map[string]uint) error {
-	//先查询所有tag（仅限该用户的默认集合）
+	// Issue #30 re-review 81c086ca (option A): 旧版标签写回为"仅 upsert"——载荷中
+	// 存在的标签被新增/更新，载荷中**缺席**的标签一律保留、不删除。此前"删除
+	// 请求中缺少的标签"会误删 GET 截断之外的标签、GET 之后其他客户端新增的标签，
+	// 乃至同名但 ID 已变化的重建标签（P1-2）；旧协议无法携带读取版本，删除范围
+	// 无法确认。删除属于显式删除操作的职责，本端点不再承担。
+	//先查询已有标签（仅限该用户的默认集合），更新载荷中同名标签的颜色。
 	var allTags []*model.Tag
 	if err := tx.Where("user_id = ? AND collection_id = ?", userId, 0).Find(&allTags).Error; err != nil {
 		return err
 	}
-	// Issue #30 re-review 576786b1 P1-2: 标签删除范围对照读取历史确认，与设备
-	// 同一机制。仅删除"匹配读取确实返回过、且载荷未保留"的标签；GET 之后由其他
-	// 客户端新增、或编辑客户端从未读到的标签一律保留。匹配读取分歧或无匹配读取
-	// 时拒绝整笔同步（调用方事务回滚设备变更）。
-	var snapshot model.AddressBookSyncSnapshot
-	if err := tx.Where("user_id = ?", userId).First(&snapshot).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrLegacySyncSnapshotMissing
-		}
-		return err
-	}
-	existingTagNames := make(map[string]struct{}, len(allTags))
 	for _, t := range allTags {
-		existingTagNames[t.Name] = struct{}{}
-	}
-	keptTagNames := make(map[string]struct{}, len(tags))
-	for name := range tags {
-		if _, ok := existingTagNames[name]; ok {
-			keptTagNames[name] = struct{}{}
-		}
-	}
-	candidateLists := make([][]string, 0, len(snapshot.Reads))
-	for _, r := range snapshot.Reads {
-		candidateLists = append(candidateLists, r.TagNames)
-	}
-	deleteTagNames, err := confirmLegacySyncDeletions(candidateLists, keptTagNames, existingTagNames)
-	if err != nil {
-		return err
-	}
-	deleteTagNameSet := make(map[string]struct{}, len(deleteTagNames))
-	for _, n := range deleteTagNames {
-		deleteTagNameSet[n] = struct{}{}
-	}
-	for _, t := range allTags {
-		if _, del := deleteTagNameSet[t.Name]; del {
-			//删除（限定到目标用户的默认集合行）
-			if err := tx.Where("id = ? AND user_id = ? AND collection_id = ?", t.Id, userId, 0).
-				Delete(&model.Tag{}).Error; err != nil {
-				return err
-			}
-		} else if _, ok := tags[t.Name]; ok {
-			if tags[t.Name] != t.Color {
+		if color, ok := tags[t.Name]; ok {
+			if color != t.Color {
 				//更新
 				if err := tx.Model(&model.Tag{}).
 					Where("id = ? AND user_id = ? AND collection_id = ?", t.Id, userId, 0).
-					Update("color", tags[t.Name]).Error; err != nil {
+					Update("color", color).Error; err != nil {
 					return err
 				}
 			}
 			//移除（已处理，新增阶段跳过）
 			delete(tags, t.Name)
 		}
-		// 其余：载荷未保留且未经读取历史确认 → 保留（不删除）。
+		// 其余：载荷缺席 → 保留（不删除）。
 	}
 	//新增（默认集合）
 	for tag, color := range tags {

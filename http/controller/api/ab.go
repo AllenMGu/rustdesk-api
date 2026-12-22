@@ -32,8 +32,10 @@ type Ab struct {
 func (a *Ab) Ab(c *gin.Context) {
 	user := service.AllService.UserService.CurUser(c)
 
-	// Issue #30 re-review P1-4: share the cap constant with the write-back's
-	// misdeletion guard so GET truncation and write-back deletion stay in sync.
+	// Issue #30 re-review P1-4: share the cap constant with the write-back so
+	// GET truncation stays bounded. The write-back is upsert-only (Issue #30
+	// re-review 81c086ca option A) — it never deletes rows absent from the
+	// payload — so no read snapshot is recorded here.
 	al := service.AllService.AddressBookService.ListByUserIdAndCollectionId(user.Id, 0, 1, service.LegacyAddressBookSyncLimit)
 	tags := service.AllService.TagService.ListByUserIdAndCollectionId(user.Id, 0)
 
@@ -43,21 +45,6 @@ func (a *Ab) Ab(c *gin.Context) {
 	for _, tag := range tags.Tags {
 		tagNames = append(tagNames, tag.Name)
 		tagColors[tag.Name] = tag.Color
-	}
-	// Issue #30 re-review 576786b1 P1: record this read's devices AND tags as the
-	// newest entry of the user's legacy-sync read history. Write-backs confirm
-	// their deletion scope against these reads, so truncated reads never expose
-	// unseen rows, retries stay idempotent, and another client's interleaved read
-	// causes a refusal instead of a misdeletion. A recording failure aborts the
-	// read: serving a list without a read record would leave the next write-back
-	// unable to confirm its scope.
-	rowIds := make([]uint, 0, len(al.AddressBooks))
-	for _, ab := range al.AddressBooks {
-		rowIds = append(rowIds, ab.RowId)
-	}
-	if err := service.AllService.AddressBookService.RecordLegacySyncSnapshot(user.Id, rowIds, tagNames); err != nil {
-		response.Error(c, response.TranslateMsg(c, "OperationFailed")+err.Error())
-		return
 	}
 	tgc, _ := json.Marshal(tagColors)
 	res := &api.AbList{
