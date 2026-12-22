@@ -37,6 +37,13 @@ RUSTDESK_REF = os.environ.get("RUSTDESK_REF", '')
 RUSTDESK_PUBLIC_KEY_FILE = os.environ.get("RUSTDESK_PUBLIC_KEY_FILE", '')
 UPLOAD_TOKEN = os.environ.get("UPLOAD_TOKEN", '')
 ARTIFACT_ROOT = Path(os.environ.get("ARTIFACT_ROOT", BASE_DIR / 'exe'))
+# Issue #30 re-review 3d77c1f8 #28: when GitHub returns no artifact digest, the
+# default (dev) path logs a warning and applies a basic sanity check. Official
+# releases should set ARTIFACT_REQUIRE_DIGEST=true so a missing digest is
+# REJECTED instead of silently shipping an unverified artifact.
+ARTIFACT_REQUIRE_DIGEST = os.environ.get(
+    "ARTIFACT_REQUIRE_DIGEST", "False"
+).strip().lower() in ("1", "true", "yes", "on")
 GITHUB_POLL_INTERVAL = int(os.environ.get("GITHUB_POLL_INTERVAL", "60"))
 GITHUB_BUILD_TIMEOUT = max(
     600,

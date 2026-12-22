@@ -253,6 +253,39 @@ def _source_ref(version):
     return "master" if version == "master" else f"refs/tags/{version}"
 
 
+def _resolve_source_sha(repository, ref):
+    """Issue #30 re-review 3d77c1f8 #33: resolve a source ref (branch or tag)
+    to the concrete commit SHA so a release records the exact source used, not
+    just a mutable branch/tag name. Best-effort: on failure returns "" and logs
+    a warning so a transient API issue does not break the build (the ref itself
+    is still recorded alongside)."""
+    url = f"https://api.github.com/repos/{repository}/commits/{ref}"
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {_settings.GHBEARER}",
+            },
+            timeout=(
+                _settings.GITHUB_DISPATCH_CONNECT_TIMEOUT,
+                _settings.GITHUB_DISPATCH_READ_TIMEOUT,
+            ),
+        )
+        response.raise_for_status()
+        sha = (response.json() or {}).get("sha", "")
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning(
+            "RDGEN: could not resolve source SHA for %s@%s: %s", repository, ref, exc
+        )
+        return ""
+    if sha:
+        logger.info("RDGEN: source %s@%s resolved to commit %s", repository, ref, sha)
+    else:
+        logger.warning("RDGEN: GitHub returned no commit SHA for %s@%s", repository, ref)
+    return sha
+
+
 def _server_public_key():
     key_file = _settings.RUSTDESK_PUBLIC_KEY_FILE.strip()
     if not key_file:
@@ -446,6 +479,12 @@ def generator_view(request):
             encodedCustom = base64_bytes.decode("ascii")
 
             url = _workflow_url(platform, selfhosted)
+            # Issue #30 re-review 3d77c1f8 #33: record the concrete source
+            # commit SHA (not just the mutable branch/tag) for release
+            # traceability; passed to the workflow and logged.
+            source_sha = _resolve_source_sha(
+                _settings.RUSTDESK_REPOSITORY, _source_ref(version)
+            )
             inputs_raw = {
                 "server":server,
                 "key":key,
@@ -472,6 +511,7 @@ def generator_view(request):
                 "filename":filename,
                 "source_repository": _settings.RUSTDESK_REPOSITORY,
                 "source_ref": _source_ref(version),
+                "source_sha": source_sha,
             }
             for field in PASSTHROUGH_FIELDS:
                 value = cleaned_data.get(field)
@@ -531,6 +571,7 @@ def generator_view(request):
                     "build_uuid": myuuid,
                     "source_repository": _settings.RUSTDESK_REPOSITORY,
                     "source_ref": _source_ref(version),
+                    "source_sha": source_sha,
                 },
                 "return_run_details": True
             } 
