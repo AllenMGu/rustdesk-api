@@ -39,7 +39,6 @@ from .models import GithubRun
 from .views import (
     _apply_default_permanent_password,
     _generator_form,
-    _render_build_state,
     _safe_artifact_name,
     _server_public_key,
     _upload_input_blob,
@@ -601,20 +600,33 @@ class BuildTaskPersistenceTests(TestCase):
         post.assert_not_called()
         self.assertEqual(0, GithubRun.objects.count())
 
+    @override_settings(RDGEN_INTERNAL_TOKEN="test-internal-token")
     def test_prepare_failed_renders_failure_page(self):
         # Issue #30 re-review 1e6504d0 P2-5：prepare_failed 是终态（轮询命令已
-        # 将其视为终态）。页面渲染必须展示失败视图——而非 waiting.html——否则
-        # 准备失败的构建会让页面一直等待一个不会继续的构建。
+        # 将其视为终态）。页面必须展示失败视图——而非 waiting.html——否则准备
+        # 失败的构建会让页面一直等待一个不会继续的构建。
+        # Issue #30 re-review fef88f63 合并前修复：Django 6.0 的 render() 返回
+        # 普通 HttpResponse，templates/context 仅由测试客户端附加——改为经
+        # self.client.get 携带测试专用内部令牌请求 /check_for_file 的 HTML
+        # 响应，再用测试客户端断言。
         gh_run = GithubRun.objects.create(
             uuid="cd123456-7890-4abc-def0-123456789abc",
             status="prepare_failed",
             platform="android",
             filename="ExampleRustDesk",
         )
-        request = RequestFactory().get("/check_for_file")
-        response = _render_build_state(request, gh_run, "ExampleRustDesk", "android")
-        self.assertEqual("failure.html", response.templates[0].name)
-        self.assertEqual("prepare_failed", response.context_data["status"])
+        response = self.client.get(
+            "/check_for_file",
+            {
+                "uuid": str(gh_run.uuid),
+                "filename": "ExampleRustDesk",
+                "platform": "android",
+            },
+            headers={"X-RDGEN-Token": "test-internal-token"},
+        )
+        self.assertEqual(200, response.status_code, response.content)
+        self.assertTemplateUsed(response, "failure.html")
+        self.assertEqual("prepare_failed", response.context["status"])
 
 
 class BuildTaskConcurrencyTests(TransactionTestCase):
