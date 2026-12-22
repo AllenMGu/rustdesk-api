@@ -549,6 +549,49 @@ class BuildTaskPersistenceTests(TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_concurrent_requests_upload_and_dispatch_once_total(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review P1-1: 两个携带相同 build_uuid 的并发请求。第一个
+        # 创建任务并上传+派发一次；第二个的存在性检查在第一次插入提交前运行，
+        # 在唯一约束上落败——返回胜出者状态，不再触碰 uuid 作用域的共享文件、
+        # 不再上传、不再派发。两请求合计：上传一次、派发一次。
+        upload_input_blob.return_value = "a" * 40
+        response = Mock(status_code=200)
+        response.json.return_value = {"workflow_run_id": 424242}
+        post.return_value = response
+        race_uuid = "bcdef321-9876-4abc-def0-123456789abc"
+
+        # 请求 1：守卫未命中 → 赢得插入 → 上传 + 派发各一次。
+        r1 = self._post_generator(self.client, {"build_uuid": race_uuid})
+        self.assertEqual(202, r1.status_code, r1.content)
+
+        # 请求 2：相同 uuid；其守卫看不到行（竞态窗口），于是尝试插入并在
+        # 唯一约束上落败。
+        real_filter = GithubRun.objects.filter
+        state = {"guard_checked": False}
+
+        def race_filter(*args, **kwargs):
+            queryset = real_filter(*args, **kwargs)
+            if not state["guard_checked"]:
+                state["guard_checked"] = True
+                return queryset.none()
+            return queryset
+
+        with patch.object(GithubRun.objects, "filter", race_filter):
+            r2 = self._post_generator(self.client, {"build_uuid": race_uuid})
+        self.assertEqual(202, r2.status_code, r2.content)
+
+        # 两请求合计：上传一次、派发一次、一行任务。
+        self.assertEqual(1, upload_input_blob.call_count)
+        self.assertEqual(1, post.call_count)
+        self.assertEqual(1, GithubRun.objects.count())
+        github_run = GithubRun.objects.get(uuid=race_uuid)
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(424242, github_run.github_run_id)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_invalid_build_uuid_is_rejected(self, upload_input_blob, post):
         result = self._post_generator(self.client, {"build_uuid": "not-a-uuid"})
         self.assertEqual(400, result.status_code)

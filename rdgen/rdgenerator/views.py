@@ -286,6 +286,16 @@ def _mark_dispatch_failed(gh_run, message):
     gh_run.save(update_fields=["status", "last_error", "updated_at"])
 
 
+def _mark_prepare_failed(gh_run, message):
+    """Persist a terminal state for a preparation failure (Issue #30 re-review
+    P1-1). The task row is created before the uuid-scoped image/zip/upload
+    work, so a preparation failure is recorded on it instead of vanishing with
+    the HTTP response."""
+    gh_run.status = "prepare_failed"
+    gh_run.last_error = str(message)[:2000]
+    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+
+
 def generator_view(request):
     if request.method == 'POST':
         form, is_json = _generator_form(request)
@@ -359,6 +369,29 @@ def generator_view(request):
                         return JsonResponse(_build_state_json(existing_run), status=202)
                     return _render_build_state(request, existing_run, filename, platform)
             myuuid = requested_uuid or str(uuid.uuid4())
+            # Issue #30 finding 27: persist the task BEFORE any file work or
+            # dispatch. Issue #30 re-review P1-1: create the row atomically
+            # here — ahead of the image writes, packaging, and blob upload that
+            # all use uuid-scoped shared paths (png/<uuid>/,
+            # temp_zips/secrets_<uuid>.zip). Only the request that wins the
+            # insert may continue; a concurrent loser (unique violation) returns
+            # the winner's task state without touching any shared file,
+            # uploading, or dispatching again. The existence guard above stays
+            # as a fast path for known duplicates.
+            try:
+                new_github_run = GithubRun.objects.create(
+                    uuid=myuuid,
+                    status="dispatching",
+                    platform=platform,
+                    filename=filename,
+                )
+            except IntegrityError:
+                existing_run = GithubRun.objects.filter(uuid=myuuid).first()
+                if existing_run is None:
+                    raise
+                if is_json or _wants_json(request):
+                    return JsonResponse(_build_state_json(existing_run), status=202)
+                return _render_build_state(request, existing_run, filename, platform)
             full_url = _public_generator_url(request)
             try:
                 iconfile = cleaned_data.get('iconfile')
@@ -394,6 +427,7 @@ def generator_view(request):
             try:
                 decodedCustom = build_custom_config(cleaned_data)
             except ValueError as exc:
+                _mark_prepare_failed(new_github_run, f"invalid build configuration: {exc}")
                 if is_json:
                     return JsonResponse({"error": str(exc)}, status=400)
                 form.add_error(None, str(exc))
@@ -463,6 +497,7 @@ def generator_view(request):
                             zf.write(asset_path, arcname=f"assets/{asset_name}")
             except Exception:
                 logger.exception("Failed to prepare encrypted build inputs")
+                _mark_prepare_failed(new_github_run, "failed to prepare encrypted build inputs")
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse(
                     {"error": "Failed to prepare encrypted build inputs"},
@@ -474,6 +509,7 @@ def generator_view(request):
             try:
                 input_blob_sha = _upload_input_blob(zip_path)
             except (OSError, ValueError, requests.RequestException) as exc:
+                _mark_prepare_failed(new_github_run, f"failed to upload encrypted build inputs: {exc}")
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse(
                     {"error": f"Failed to upload encrypted build inputs: {exc}"},
@@ -498,32 +534,6 @@ def generator_view(request):
                 'Authorization': 'Bearer '+_settings.GHBEARER,
                 'X-GitHub-Api-Version': '2026-03-10'
             }
-            # Issue #30 finding 27: persist the task BEFORE triggering the
-            # remote workflow. The dispatch call is bounded by a timeout, and
-            # every failure path records a terminal state on the task row, so
-            # failed attempts leave a trace and crash windows are reconcilable.
-            # Issue #30 re-review P2-2: create the row atomically. The
-            # existence guard above is check-then-act: two concurrent posts
-            # carrying the same build_uuid can both pass it, and the unique
-            # constraint on GithubRun.uuid would then surface the loser as an
-            # unhandled IntegrityError (500). Insert first and reconcile on
-            # the unique violation so the loser returns the winner's task
-            # state instead of dispatching a duplicate workflow.
-            try:
-                new_github_run = GithubRun.objects.create(
-                    uuid=myuuid,
-                    status="dispatching",
-                    platform=platform,
-                    filename=filename,
-                )
-            except IntegrityError:
-                existing_run = GithubRun.objects.filter(uuid=myuuid).first()
-                if existing_run is None:
-                    raise
-                Path(zip_path).unlink(missing_ok=True)
-                if is_json or _wants_json(request):
-                    return JsonResponse(_build_state_json(existing_run), status=202)
-                return _render_build_state(request, existing_run, filename, platform)
             try:
                 response = requests.post(
                     url, json=data, headers=headers,

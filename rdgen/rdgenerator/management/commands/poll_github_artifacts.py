@@ -25,7 +25,13 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         interval = max(10, int(settings.GITHUB_POLL_INTERVAL))
-        terminal = TERMINAL_FAILURES | {"success", "dispatch_failed", "dispatch_lost"}
+        terminal = TERMINAL_FAILURES | {
+            "success",
+            "dispatch_failed",
+            "dispatch_lost",
+            # Issue #30 re-review P1-1: preparation failures are terminal too.
+            "prepare_failed",
+        }
         while True:
             active_runs = GithubRun.objects.exclude(status__in=terminal)
             for github_run in active_runs.iterator():
