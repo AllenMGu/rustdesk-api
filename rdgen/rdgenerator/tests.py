@@ -1773,11 +1773,11 @@ class ArtifactCapacityTests(TestCase):
 
     build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
 
-    def _windows_run(self, uuid_value=None):
+    def _windows_run(self, uuid_value=None, github_run_id=12345):
         return GithubRun.objects.create(
             uuid=uuid_value or self.build_id,
             status="in_progress",
-            github_run_id=12345,
+            github_run_id=github_run_id,
             platform="windows",
             filename="ExampleRustDesk",
         )
@@ -1948,7 +1948,7 @@ class ArtifactCapacityTests(TestCase):
                     {"status": "completed", "conclusion": "success"},
                     {"artifacts": [artifact]},
                 ]
-                github_run = self._windows_run(uuid_value=run_uuid)
+                github_run = self._windows_run(uuid_value=run_uuid, github_run_id=900000 + index)
                 with TemporaryDirectory() as artifact_root, override_settings(
                     ARTIFACT_ROOT=Path(artifact_root)
                 ):
