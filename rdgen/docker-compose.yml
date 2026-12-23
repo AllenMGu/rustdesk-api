@@ -18,7 +18,7 @@ services:
       UPLOAD_TOKEN: ${UPLOAD_TOKEN:-}
       # Issue #30 finding 29: internal endpoints fail closed — a valid token
       # is required; the Go API proxy must be configured with the same value.
-      RDGEN_INTERNAL_TOKEN: ${RDGEN_INTERNAL_TOKEN:?Set RDGEN_INTERNAL_TOKEN (required: internal endpoints fail closed without it)}
+      RDGEN_INTERNAL_TOKEN: "${RDGEN_INTERNAL_TOKEN:?Set RDGEN_INTERNAL_TOKEN (required: internal endpoints fail closed without it)}"
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,[::1]}
       DATABASE_PATH: /opt/rdgen/data/db.sqlite3
       ARTIFACT_ROOT: /opt/rdgen/exe

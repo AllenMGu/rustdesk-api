@@ -33,9 +33,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Issue #30 re-review d2d12332 #13/35: run the cross-database migration
-    # matrix (cmd/apimain_test.go) against real MySQL and PostgreSQL, not just
-    # SQLite, so the 265/266 peer-ID guard and the 244/245 historical OAuth
-    # migration are verified on all three databases the product supports.
+    # matrix (cmd/apimain_test.go — the 265/266 peer-ID guard) against real
+    # MySQL and PostgreSQL, not just SQLite. NOTE: the 244/245 historical OAuth
+    # migration is still verified on SQLite only (TestMigrate245*); extending it
+    # to MySQL/PostgreSQL needs a separate test database (the matrix owns
+    # rustdesk_test) and is tracked as a follow-up — do not read this comment as
+    # three-database coverage of 244/245.
     services:
       mysql:
         image: mysql:8.0
@@ -121,11 +124,22 @@ jobs:
           pip install --disable-pip-version-check pip-audit==2.10.1
           pip-audit -r rdgen/requirements.txt --strict
 
-      - name: Verify RDGEN patch context check
-        # Issue #30 re-review d2d12332 #34: record that allowCustom.py applies to
-        # the expected upstream src/common.rs (the supported-version normal build)
-        # and ABORTS on upstream context drift, instead of removing the wrong
-        # lines. Standalone (no Django/Go runtime needed).
+  rdgen-patch-check:
+    name: RDGEN patch context check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify allowCustom.py context check
+        # Issue #30 re-review 75bd7097: an INDEPENDENT gate task so this patch
+        # verification still runs and is recorded even when an earlier
+        # dependency-scan step (e.g. the Go module scan) fails. It checks that
+        # allowCustom.py applies cleanly to the expected upstream src/common.rs
+        # (the supported-version normal build) and ABORTS on upstream context
+        # drift instead of removing the wrong lines. Standalone: no Django/Go
+        # runtime needed (ubuntu-latest ships python3).
         run: python3 .github/patches/allowCustom_test.py
 
   rdgen-tests:
@@ -145,6 +159,7 @@ jobs:
     needs:
       - go-tests
       - dependency-scan
+      - rdgen-patch-check
       - rdgen-tests
       - webclient-v1
       - full-s6-integration
