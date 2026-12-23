@@ -975,3 +975,64 @@ func TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly(t *testing.T) {
 		t.Fatalf("legacy user existing email overwritten: %q, want existing@example.org", got)
 	}
 }
+
+// TestMigrate245MixedFieldsPreserveOpAndSkipHybridEmail covers the two mixed-data
+// risks from issue #30 review bc961bc6 P1-1: (1) an already-set op (custom IdP)
+// must NOT be overwritten by third_type, and (2) a hybrid row that kept
+// third_type='google' while already carrying oauth_type must NOT have its
+// non-email OpenId (subject) backfilled into an empty user email.
+func TestMigrate245MixedFieldsPreserveOpAndSkipHybridEmail(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_mixed?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	// (1) op preservation: new op already set + third_type set + oauth_type empty.
+	opUser := model.User{Username: "op-preserve", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := db.Create(&opUser).Error; err != nil {
+		t.Fatalf("seed op user: %v", err)
+	}
+	opRow := model.UserThird{UserId: opUser.Id, UnionId: "op-union", ThirdType: "oidc", OauthType: "", Op: "custom-idp"}
+	opRow.OauthUser = model.OauthUser{OpenId: "op-openid"}
+	if err := db.Create(&opRow).Error; err != nil {
+		t.Fatalf("seed op-preserve binding: %v", err)
+	}
+
+	// (2) hybrid email: new fields set (oauth_type='google') but third_type='google'
+	// retained, user email EMPTY, OpenId is a non-email subject.
+	hybUser := model.User{Username: "hybrid-email", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := db.Create(&hybUser).Error; err != nil {
+		t.Fatalf("seed hybrid user: %v", err)
+	}
+	hybRow := model.UserThird{UserId: hybUser.Id, UnionId: "hyb-union", ThirdType: "google", OauthType: "google", Op: "google"}
+	hybRow.OauthUser = model.OauthUser{OpenId: "hybrid-subject"}
+	if err := db.Create(&hybRow).Error; err != nil {
+		t.Fatalf("seed hybrid binding: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	var gotOp model.UserThird
+	if err := db.Where("user_id = ?", opUser.Id).First(&gotOp).Error; err != nil {
+		t.Fatalf("read op-preserve binding: %v", err)
+	}
+	if gotOp.Op != "custom-idp" {
+		t.Fatalf("op overwritten: %q, want custom-idp (third_type must not clobber an already-set op)", gotOp.Op)
+	}
+	if gotOp.OauthType != "oidc" {
+		t.Fatalf("oauth_type not backfilled: %q, want oidc", gotOp.OauthType)
+	}
+
+	var hybU model.User
+	if err := db.Where("id = ?", hybUser.Id).First(&hybU).Error; err != nil {
+		t.Fatalf("read hybrid user: %v", err)
+	}
+	if hybU.Email != "" {
+		t.Fatalf("hybrid record backfilled email with non-email source: %q, want empty", hybU.Email)
+	}
+}

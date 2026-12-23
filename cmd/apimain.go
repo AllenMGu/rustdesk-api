@@ -454,20 +454,17 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and (issuer is null or issuer = '')").Error; err != nil {
 		return err
 	}
-	if err := db.Exec("update user_thirds set oauth_type = third_type, op = third_type where (oauth_type = '' or oauth_type is null) and third_type != ''").Error; err != nil {
-		return err
-	}
-	//通过email迁移旧的google授权
-	// Issue #30 re-review 75bd7097 P1-1: backfill users.email for the LEGACY
-	// Google email-flow bindings ONLY — the rows still carrying the deprecated
-	// third_type='google'. Current OIDC bindings have an empty third_type, keep
-	// their real email in a dedicated field, and their OpenId is the OIDC `sub`
-	// (not an email); selecting by oauth_type='google' would overwrite current
-	// users' emails with the sub. Guard twice: select by third_type='google'
-	// (old format only) and fill the email only while it is still empty, so an
-	// existing email is preserved.
+	// Issue #30 re-review bc961bc6 P1-1 (mixed-data hardening): backfill
+	// users.email for the LEGACY Google email-flow bindings ONLY, and do it before
+	// the user_thirds oauth_type/op backfill below so a row is still identifiable
+	// as pre-245 (oauth_type empty while third_type='google'). Selecting by
+	// third_type='google' alone would also catch hybrid rows that already carry the
+	// new fields but kept the deprecated third_type: their OpenId is an OIDC sub
+	// (not an email) and would clobber the user's email. Require oauth_type empty
+	// (unambiguously old format), fill the email only while still empty, and skip
+	// + report hybrid rows instead of guessing.
 	uts := make([]model.UserThird, 0)
-	if err := db.Where("third_type = ?", "google").Find(&uts).Error; err != nil {
+	if err := db.Where("third_type = ? AND (oauth_type = '' OR oauth_type IS NULL)", "google").Find(&uts).Error; err != nil {
 		return err
 	}
 	for _, ut := range uts {
@@ -478,6 +475,22 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 				return err
 			}
 		}
+	}
+	var hybridUserThirds int64
+	if err := db.Raw("select count(*) from user_thirds where third_type = 'google' and oauth_type is not null and oauth_type != ''").Scan(&hybridUserThirds).Error; err != nil {
+		global.Logger.Warnf("legacy google hybrid-binding check skipped: %v", err)
+	} else if hybridUserThirds > 0 {
+		global.Logger.Warnf("skipped %d user_thirds row(s) keeping third_type='google' while already carrying oauth_type; their OpenId is not treated as an email source, review manually instead of backfilling the user email", hybridUserThirds)
+	}
+	// Issue #30 re-review bc961bc6 P1-1: fill oauth_type and op SEPARATELY, each
+	// only while empty. The previous combined update overwrote an already-set op
+	// (e.g. a custom IdP op) with third_type, breaking binding lookups that rely
+	// on the original op.
+	if err := db.Exec("update user_thirds set oauth_type = third_type where (oauth_type = '' or oauth_type is null) and third_type != ''").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("update user_thirds set op = third_type where (op = '' or op is null) and third_type != ''").Error; err != nil {
+		return err
 	}
 	return nil
 }
