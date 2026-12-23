@@ -1692,6 +1692,7 @@ class GitHubArtifactPollingTests(TestCase):
         delete_artifact.assert_not_called()
 
 
+@override_settings(ZIP_PASSWORD=TEST_ZIP_PASSWORD)
 class ArtifactCapacityTests(TestCase):
     """Issue #30 finding 28: download/extraction capacity limits, SHA-256
     verification, disk-space guarding, and the local retention policy."""
@@ -1707,10 +1708,10 @@ class ArtifactCapacityTests(TestCase):
             filename="ExampleRustDesk",
         )
 
-    def _artifact_response(self, data, digest=None):
+    def _artifact_response(self, data, digest=None, name=None):
         artifact = {
             "id": 1,
-            "name": f"rdgen-{self.build_id}",
+            "name": name or f"rdgen-{self.build_id}",
             "expired": False,
             "archive_download_url": "https://api.github.test/artifact.zip",
         }
@@ -1733,10 +1734,10 @@ class ArtifactCapacityTests(TestCase):
     def test_download_size_limit_rejects_oversized_archive(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1762,10 +1763,10 @@ class ArtifactCapacityTests(TestCase):
     def test_extraction_limit_rejects_oversized_output(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1791,10 +1792,10 @@ class ArtifactCapacityTests(TestCase):
     def test_compression_ratio_rejects_zip_bomb(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1820,11 +1821,10 @@ class ArtifactCapacityTests(TestCase):
     def test_digest_verification_accepts_matching_sha256(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
-            output.writestr("ExampleRustDesk.msi", b"msi")
-        data = archive.getvalue()
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe", "ExampleRustDesk.msi": b"msi"},
+            self.build_id,
+        )
         digest = "sha256:" + hashlib.sha256(data).hexdigest()
         response, artifact = self._artifact_response(data, digest=digest)
         get.return_value = response
@@ -1851,24 +1851,30 @@ class ArtifactCapacityTests(TestCase):
     def test_digest_verification_rejects_mismatch_and_malformed(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
-            output.writestr("ExampleRustDesk.msi", b"msi")
-        data = archive.getvalue()
         cases = [
             ("sha256:" + "0" * 64, "SHA-256 integrity verification"),
             ("not-a-digest", "invalid artifact digest"),
         ]
         for index, (digest, expected) in enumerate(cases):
+            # Issue #30 re-review bc961bc6: unify the UUID across the task, the
+            # artifact name, and the encrypted archive. A random run uuid made the
+            # artifact name (rdgen-<build_id>) mismatch rdgen-<run uuid>, so no
+            # artifact matched and digest verification was never reached.
+            run_uuid = str(uuid.uuid4())
+            data = _encrypted_github_artifact(
+                {"ExampleRustDesk.exe": b"exe", "ExampleRustDesk.msi": b"msi"},
+                run_uuid,
+            )
             with self.subTest(digest=digest):
-                response, artifact = self._artifact_response(data, digest=digest)
+                response, artifact = self._artifact_response(
+                    data, digest=digest, name=f"rdgen-{run_uuid}"
+                )
                 get.return_value = response
                 request_json.side_effect = [
                     {"status": "completed", "conclusion": "success"},
                     {"artifacts": [artifact]},
                 ]
-                github_run = self._windows_run(uuid_value=str(uuid.uuid4()))
+                github_run = self._windows_run(uuid_value=run_uuid)
                 with TemporaryDirectory() as artifact_root, override_settings(
                     ARTIFACT_ROOT=Path(artifact_root)
                 ):
