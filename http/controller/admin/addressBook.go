@@ -140,7 +140,7 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 	// transaction, existing entries skipped idempotently, and every database
 	// error propagated instead of ignored (the old loop discarded Create
 	// errors and reported success even on partial failure).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(ts); err != nil {
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(ts, false); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
@@ -343,6 +343,14 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 			return
 		}
+		// Issue #30 re-review bc961bc6 P2-5: the collection must belong to the
+		// target user, not merely exist (the admin imports into another user's
+		// address book). The in-transaction re-check in CreateAddressBooksInTx is
+		// authoritative; this pre-check fails fast.
+		if collection.UserId != f.UserId {
+			response.Fail(c, 101, response.TranslateMsg(c, "NoAccess"))
+			return
+		}
 	}
 
 	pl := int64(len(f.PeerIds))
@@ -385,7 +393,7 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 	// Issue #30 finding 22: all-or-nothing transactional creation with error
 	// propagation (the old loop discarded Create errors).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs); err != nil {
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs, false); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}

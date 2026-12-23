@@ -16,6 +16,8 @@ type AddressBookService struct {
 // requested address-book entries does not exist, so the controller can map it
 // to ItemNotFound. Issue #30 re-review 3d77c1f8 #22.
 var ErrAddressBookNotFound = errors.New("address book entry not found")
+var ErrAddressBookCollectionNotFound = errors.New("address book collection not found or not owned by the target user")
+var ErrPeerNotFound = errors.New("device not found or not owned by the target user")
 
 func (s *AddressBookService) Info(id string) *model.AddressBook {
 	p := &model.AddressBook{}
@@ -518,11 +520,42 @@ func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, 
 // user/id/collection are skipped (idempotent), any database error fails the
 // whole batch, and no partial state is ever committed. Callers must propagate
 // the error — the batch contract is all-or-nothing.
-func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook) error {
+func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, requirePeerOwnership bool) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		for _, ab := range abs {
 			if ab == nil || ab.UserId == 0 {
 				continue
+			}
+			// Issue #30 re-review bc961bc6 P2-5: re-verify INSIDE the transaction that
+			// the collection (when set) still belongs to the target user. The
+			// controller's pre-check goes stale if the collection is deleted or
+			// reassigned between the read and this write.
+			if ab.CollectionId != 0 {
+				var ccount int64
+				if err := tx.Model(&model.AddressBookCollection{}).
+					Where("id = ? AND user_id = ?", ab.CollectionId, ab.UserId).
+					Count(&ccount).Error; err != nil {
+					return err
+				}
+				if ccount == 0 {
+					return ErrAddressBookCollectionNotFound
+				}
+			}
+			// Issue #30 re-review bc961bc6 P2-5: for the personal import, re-verify
+			// INSIDE the transaction that each device (ab.Id) still belongs to the
+			// target user - a device transferred between the controller's read and
+			// this write is rejected, not imported from stale data. The admin import
+			// passes requirePeerOwnership=false (it may import other users' devices).
+			if requirePeerOwnership {
+				var pcount int64
+				if err := tx.Model(&model.Peer{}).
+					Where("id = ? AND user_id = ?", ab.Id, ab.UserId).
+					Count(&pcount).Error; err != nil {
+					return err
+				}
+				if pcount == 0 {
+					return ErrPeerNotFound
+				}
 			}
 			var count int64
 			if err := tx.Model(&model.AddressBook{}).

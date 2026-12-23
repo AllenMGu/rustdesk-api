@@ -27,7 +27,7 @@ func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
 		{Id: "ok-peer", UserId: user.Id, CollectionId: 0, Username: "u1", Hostname: "h1"},
 		{Id: "fail-peer", UserId: user.Id, CollectionId: 0, Username: "u2", Hostname: "h2"},
 	}
-	if err := peers.CreateAddressBooksInTx(batch); err == nil {
+	if err := peers.CreateAddressBooksInTx(batch, false); err == nil {
 		t.Fatal("batch creation succeeded despite the mid-batch failure")
 	}
 	var count int64
@@ -50,7 +50,7 @@ func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
 		{Id: "ok-peer", UserId: user.Id, CollectionId: 0, Username: "new", Hostname: "new-host"},
 		{Id: "other-peer", UserId: user.Id, CollectionId: 0, Username: "u3", Hostname: "h3"},
 	}
-	if err := peers.CreateAddressBooksInTx(batch2); err != nil {
+	if err := peers.CreateAddressBooksInTx(batch2, false); err != nil {
 		t.Fatal(err)
 	}
 	var stored model.AddressBook

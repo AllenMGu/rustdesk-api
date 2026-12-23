@@ -269,8 +269,15 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	// with error propagation (the old loop discarded Create errors, so a
 	// per-item failure could leave a partial import). Existing entries are
 	// skipped idempotently inside the transaction.
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs); err != nil {
-		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs, true); err != nil {
+		// Issue #30 re-review bc961bc6 P2-5: an in-transaction re-verification
+		// failure (device transferred away, or collection no longer owned) rejected
+		// the batch - report it as not-found rather than a generic failure.
+		if errors.Is(err, service.ErrPeerNotFound) || errors.Is(err, service.ErrAddressBookCollectionNotFound) {
+			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		} else {
+			response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		}
 		return
 	}
 	response.Success(c, nil)
