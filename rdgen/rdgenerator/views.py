@@ -256,9 +256,11 @@ def _source_ref(version):
 def _resolve_source_sha(repository, ref):
     """Issue #30 re-review 3d77c1f8 #33: resolve a source ref (branch or tag)
     to the concrete commit SHA so a release records the exact source used, not
-    just a mutable branch/tag name. Best-effort: on failure returns "" and logs
-    a warning so a transient API issue does not break the build (the ref itself
-    is still recorded alongside)."""
+    just a mutable branch/tag name. Issue #30 re-review d2d12332 P1-1: reuse the
+    existing GITHUB_DISPATCH_TIMEOUT (connect, read) tuple — the two env-var
+    names are NOT standalone settings — and handle request failures, malformed
+    responses, and invalid SHAs. Returns "" when the ref cannot be resolved; the
+    caller decides whether to abort the dispatch."""
     url = f"https://api.github.com/repos/{repository}/commits/{ref}"
     try:
         response = requests.get(
@@ -267,22 +269,27 @@ def _resolve_source_sha(repository, ref):
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {_settings.GHBEARER}",
             },
-            timeout=(
-                _settings.GITHUB_DISPATCH_CONNECT_TIMEOUT,
-                _settings.GITHUB_DISPATCH_READ_TIMEOUT,
-            ),
+            timeout=_settings.GITHUB_DISPATCH_TIMEOUT,
         )
         response.raise_for_status()
-        sha = (response.json() or {}).get("sha", "")
+        payload = response.json()
     except (requests.RequestException, ValueError) as exc:
         logger.warning(
             "RDGEN: could not resolve source SHA for %s@%s: %s", repository, ref, exc
         )
         return ""
-    if sha:
-        logger.info("RDGEN: source %s@%s resolved to commit %s", repository, ref, sha)
-    else:
-        logger.warning("RDGEN: GitHub returned no commit SHA for %s@%s", repository, ref)
+    if not isinstance(payload, dict):
+        logger.warning(
+            "RDGEN: GitHub returned a non-object response resolving %s@%s",
+            repository, ref,
+        )
+        return ""
+    sha = str(payload.get("sha") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        logger.warning(
+            "RDGEN: GitHub returned an invalid commit SHA for %s@%s", repository, ref
+        )
+        return ""
     return sha
 
 
@@ -479,11 +486,34 @@ def generator_view(request):
             encodedCustom = base64_bytes.decode("ascii")
 
             url = _workflow_url(platform, selfhosted)
-            # Issue #30 re-review 3d77c1f8 #33: record the concrete source
-            # commit SHA (not just the mutable branch/tag) for release
-            # traceability; passed to the workflow and logged.
+            # Issue #30 re-review 3d77c1f8 #33 + d2d12332 P1-2: resolve the
+            # source ref to a concrete commit SHA and pin the build to it. The
+            # workflow checks out `source_ref`, so the resolved SHA is passed
+            # there (not as a separate, undeclared input). A build that cannot
+            # be resolved to a SHA is NOT dispatched — it would build a mutable,
+            # unpinned source — and the task lands in a terminal failed state.
+            source_ref = _source_ref(version)
             source_sha = _resolve_source_sha(
-                _settings.RUSTDESK_REPOSITORY, _source_ref(version)
+                _settings.RUSTDESK_REPOSITORY, source_ref
+            )
+            if not source_sha:
+                _mark_dispatch_failed(
+                    new_github_run,
+                    f"could not resolve source ref {source_ref!r} to a commit "
+                    "SHA; refusing to dispatch an unpinned source build",
+                )
+                return JsonResponse(
+                    {
+                        "error": (
+                            f"Could not resolve the rustdesk source ref to a "
+                            f"commit SHA: {source_ref}"
+                        )
+                    },
+                    status=502,
+                )
+            logger.info(
+                "RDGEN: source %s@%s pinned to commit %s for dispatch",
+                _settings.RUSTDESK_REPOSITORY, source_ref, source_sha,
             )
             inputs_raw = {
                 "server":server,
@@ -510,7 +540,8 @@ def generator_view(request):
                 "androidappid":androidappid,
                 "filename":filename,
                 "source_repository": _settings.RUSTDESK_REPOSITORY,
-                "source_ref": _source_ref(version),
+                # Build record: keep the original ref AND the resolved SHA.
+                "source_ref": source_ref,
                 "source_sha": source_sha,
             }
             for field in PASSTHROUGH_FIELDS:
@@ -570,8 +601,10 @@ def generator_view(request):
                     "input_blob_sha": input_blob_sha,
                     "build_uuid": myuuid,
                     "source_repository": _settings.RUSTDESK_REPOSITORY,
-                    "source_ref": _source_ref(version),
-                    "source_sha": source_sha,
+                    # Issue #30 re-review d2d12332 P1-2: pin the workflow checkout
+                    # to the resolved commit SHA via the existing `source_ref`
+                    # input (the undeclared `source_sha` input was removed).
+                    "source_ref": source_sha,
                 },
                 "return_run_details": True
             } 

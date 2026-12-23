@@ -330,7 +330,22 @@ class CustomConfigTests(SimpleTestCase):
         self.assertNotIn("custom-fps", config["default-settings"])
 
 
-class GeneratorPlatformDispatchTests(TestCase):
+class _ResolveSourceShaMockMixin:
+    """Issue #30 re-review d2d12332 P1-1: the generator dispatch resolves the
+    source ref to a commit SHA via a GitHub GET. Mix into any test class that
+    drives the dispatch path so the GET is mocked and no test depends on the
+    external network; the resolved SHA is a fixed placeholder."""
+
+    def setUp(self):
+        super().setUp()
+        get_patcher = patch("rdgenerator.views.requests.get")
+        self.addCleanup(get_patcher.stop)
+        sha_response = Mock(status_code=200)
+        sha_response.json.return_value = {"sha": "b" * 40}
+        get_patcher.start().return_value = sha_response
+
+
+class GeneratorPlatformDispatchTests(_ResolveSourceShaMockMixin, TestCase):
     @override_settings(
         GHUSER="AllenMGu",
         REPONAME="rustdesk-api",
@@ -381,9 +396,15 @@ class GeneratorPlatformDispatchTests(TestCase):
         self.assertIn("generator-android.yml/dispatches", request.args[0])
         self.assertEqual("a" * 40, request.kwargs["json"]["inputs"]["input_blob_sha"])
         self.assertTrue(request.kwargs["json"]["inputs"]["build_uuid"])
+        # Issue #30 re-review d2d12332 P1-2: the workflow checkout is pinned to
+        # the resolved commit SHA via source_ref; the undeclared source_sha
+        # input is gone.
+        inputs = request.kwargs["json"]["inputs"]
+        self.assertEqual("b" * 40, inputs["source_ref"])
+        self.assertNotIn("source_sha", inputs)
 
 
-class BuildTaskPersistenceTests(TestCase):
+class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
     """Issue #30 finding 27: build tasks are recorded before the workflow is
     triggered, dispatch failures leave a trace, requests are idempotent, and
     orphaned dispatches are reconciled by the poll command."""
@@ -629,7 +650,7 @@ class BuildTaskPersistenceTests(TestCase):
         self.assertEqual("prepare_failed", response.context["status"])
 
 
-class BuildTaskConcurrencyTests(TransactionTestCase):
+class BuildTaskConcurrencyTests(_ResolveSourceShaMockMixin, TransactionTestCase):
     """Issue #30 re-review 1e6504d0 P2-4: 用独立数据库连接验证并发幂等。
 
     Django TestCase 把每个测试包在一个外层事务里：唯一键冲突后，败者的回查
