@@ -114,12 +114,22 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$(go env GOPATH)/bin/govulncheck" ./...
 
+  python-dependency-scan:
+    name: RDGEN Python dependency scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
 
       - name: Scan RDGEN Python dependencies
+        # Issue #30 re-review bc961bc6: an INDEPENDENT job so the Python scan
+        # still runs (and is gated) even when the Go module scan fails.
         run: |
           pip install --disable-pip-version-check pip-audit==2.10.1
           pip-audit -r rdgen/requirements.txt --strict
@@ -159,6 +169,7 @@ jobs:
     needs:
       - go-tests
       - dependency-scan
+      - python-dependency-scan
       - rdgen-patch-check
       - rdgen-tests
       - webclient-v1
