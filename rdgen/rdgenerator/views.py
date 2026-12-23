@@ -333,6 +333,17 @@ def _mark_dispatch_failed(gh_run, message):
     gh_run.save(update_fields=["status", "last_error", "updated_at"])
 
 
+def _mark_dispatch_lost(gh_run, message):
+    """Issue #30 re-review bc961bc6 P2-4: a dispatch whose outcome is UNKNOWN
+    (e.g. a connection error / timeout - GitHub may or may not have received the
+    request) is recorded as dispatch_lost, which recover_dispatch_lost can
+    reconcile against the real workflow run. This is distinct from an explicit
+    GitHub rejection, which stays the terminal dispatch_failed."""
+    gh_run.status = "dispatch_lost"
+    gh_run.last_error = str(message)[:2000]
+    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+
+
 def _mark_prepare_failed(gh_run, message):
     """Persist a terminal state for a preparation failure (Issue #30 re-review
     P1-1). The task row is created before the uuid-scoped image/zip/upload
@@ -628,7 +639,7 @@ def generator_view(request):
                     timeout=_settings.GITHUB_DISPATCH_TIMEOUT,
                 )
             except Exception as e:
-                _mark_dispatch_failed(new_github_run, f"Connection error: {e}")
+                _mark_dispatch_lost(new_github_run, f"Connection error: {e}")
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse({"error": f"Connection error: {str(e)}"}, status=500)
             if response.status_code != 200:

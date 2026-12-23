@@ -475,15 +475,19 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
-    def test_connection_error_is_persisted_as_dispatch_failed(
+    def test_connection_error_is_persisted_as_recoverable_dispatch_lost(
         self, upload_input_blob, post
     ):
+        # Issue #30 re-review bc961bc6 P2-4: a connection error means the
+        # dispatch outcome is UNKNOWN (GitHub may have received the request),
+        # so the task is recorded as dispatch_lost - recoverable via
+        # recover_dispatch_lost - instead of the terminal dispatch_failed.
         upload_input_blob.return_value = "a" * 40
         post.side_effect = requests.ConnectionError("boom")
         result = self._post_generator(self.client)
         self.assertEqual(500, result.status_code)
         github_run = GithubRun.objects.get()
-        self.assertEqual("dispatch_failed", github_run.status)
+        self.assertEqual("dispatch_lost", github_run.status)
         self.assertIn("Connection error", github_run.last_error)
 
     @patch("rdgenerator.views.requests.post")
