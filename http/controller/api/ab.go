@@ -444,7 +444,12 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 
 	for _, collection := range collections {
 		_u, ok := allUserIds[collection.UserId]
-		if !ok {
+		// Issue #30 re-review bc961bc6 P2-7: allUserIds is pre-filled with nil and
+		// only replaced when ListByIds returns the user, so a missing or failed
+		// owner lookup leaves a nil value under an existing key. Check the value,
+		// not just the key, or ComposeGuid below dereferences nil. Orphan rules and
+		// owners that could not be loaded are skipped.
+		if !ok || _u == nil {
 			continue
 		}
 		res = append(res, &api.SharedProfilesPayload{
@@ -456,7 +461,9 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"total": 0, //len(res),
+		// Issue #30 re-review bc961bc6 P2-7: total must reflect the returned
+		// payload, not a hardcoded 0 (this endpoint returns the full list).
+		"total": len(res),
 		"data":  res,
 	})
 }
