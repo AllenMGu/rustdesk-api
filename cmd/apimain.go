@@ -548,6 +548,11 @@ func Migrate(version uint) error {
 	if version >= peersUniqueIndexVersion && !ensurePeersIdUniqueIndex() {
 		return fmt.Errorf("peers.id unique index verification failed; repair the data and restart to retry migration")
 	}
+	// Issue #30 re-review d2d12332 #13/35: the schema DDL above (AutoMigrate)
+	// and the index verification run OUTSIDE the data transaction below. If a
+	// data migration fails, this transaction rolls back the data changes and the
+	// version row (so the next startup retries), but the already-applied DDL is
+	// NOT rolled back — do not claim every DDL statement is transactional.
 	if err := global.DB.Transaction(func(tx *gorm.DB) error {
 		if version >= deviceReleasePolicyVersion {
 			if err := migrateDeviceReleasePolicy(tx); err != nil {

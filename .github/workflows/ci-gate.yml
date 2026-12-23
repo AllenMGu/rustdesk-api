@@ -32,6 +32,35 @@ jobs:
     name: Go tests, vet, and race detection
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Issue #30 re-review d2d12332 #13/35: run the cross-database migration
+    # matrix (cmd/apimain_test.go) against real MySQL and PostgreSQL, not just
+    # SQLite, so the 265/266 peer-ID guard and the 244/245 historical OAuth
+    # migration are verified on all three databases the product supports.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rustdesk_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rustdesk_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,6 +78,15 @@ jobs:
 
       - name: Test
         # 不用 ./... ：lib/cache 的 Redis 测试依赖外部服务器。
+        # Issue #30 re-review d2d12332 #13/35: scope the cross-database DSNs to
+        # THIS step only. The migration matrix (TestMigrationAcrossDatabases)
+        # requires an EMPTY MySQL/PostgreSQL database, and the Race step below
+        # re-runs the same packages; sharing one database across both steps
+        # would fail the matrix's empty-DB precondition on the second run. Race
+        # detection still exercises the Go code on SQLite.
+        env:
+          RUSTDESK_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_test?parseTime=true"
+          RUSTDESK_TEST_POSTGRES_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_test port=5432 sslmode=disable"
         run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/...
 
       - name: Race detection
