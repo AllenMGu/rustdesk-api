@@ -906,3 +906,72 @@ func TestMigrate245DoesNotClobberCurrentFormatBindings(t *testing.T) {
 		t.Fatalf("current-format oauth clobbered: oauth_type=%q, want oidc", oa.OauthType)
 	}
 }
+
+// TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly covers issue #30
+// re-review 75bd7097 P1-1: the 245 email backfill must NOT overwrite a current
+// OIDC user's real email with the OpenId (the OIDC sub, not an email), and must
+// fill a legacy user's email only when it is still empty. It creates real user
+// rows and mixes current/legacy bindings — the previous test only checked the
+// binding fields and never created/checked the user rows.
+func TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_email?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	mkUser := func(username, email string) uint {
+		u := model.User{Username: username, AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE, Email: email}
+		if err := db.Create(&u).Error; err != nil {
+			t.Fatalf("seed user %s: %v", username, err)
+		}
+		return u.Id
+	}
+	currentUID := mkUser("oidc-current", "current@example.org")
+	legacyEmptyUID := mkUser("legacy-empty", "")
+	legacyHasEmailUID := mkUser("legacy-hasemail", "existing@example.org")
+
+	// Current OIDC binding: deprecated ThirdType empty; OpenId is the OIDC sub
+	// (NOT an email). The user already has a real email that must survive.
+	cur := model.UserThird{UserId: currentUID, UnionId: "cur-union", ThirdType: "", OauthType: "google", Op: "google"}
+	cur.OauthUser = model.OauthUser{OpenId: "current-subject"}
+	if err := db.Create(&cur).Error; err != nil {
+		t.Fatalf("seed current binding: %v", err)
+	}
+	// Legacy Google email-flow binding: ThirdType='google', new columns empty;
+	// OpenId holds the old email. User email empty -> backfilled.
+	leg := model.UserThird{UserId: legacyEmptyUID, UnionId: "leg-union", ThirdType: "google", OauthType: "", Op: ""}
+	leg.OauthUser = model.OauthUser{OpenId: "legacy@example.org"}
+	if err := db.Create(&leg).Error; err != nil {
+		t.Fatalf("seed legacy binding: %v", err)
+	}
+	// Legacy binding whose user ALREADY has an email -> preserved.
+	leg2 := model.UserThird{UserId: legacyHasEmailUID, UnionId: "leg2-union", ThirdType: "google", OauthType: "", Op: ""}
+	leg2.OauthUser = model.OauthUser{OpenId: "other@example.org"}
+	if err := db.Create(&leg2).Error; err != nil {
+		t.Fatalf("seed legacy binding with existing email: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	emailOf := func(id uint) string {
+		var u model.User
+		if err := db.Where("id = ?", id).First(&u).Error; err != nil {
+			t.Fatalf("read user %d: %v", id, err)
+		}
+		return u.Email
+	}
+	if got := emailOf(currentUID); got != "current@example.org" {
+		t.Fatalf("current OIDC user email clobbered: %q, want current@example.org (OpenId is the OIDC sub, not an email)", got)
+	}
+	if got := emailOf(legacyEmptyUID); got != "legacy@example.org" {
+		t.Fatalf("legacy user email not backfilled: %q, want legacy@example.org", got)
+	}
+	if got := emailOf(legacyHasEmailUID); got != "existing@example.org" {
+		t.Fatalf("legacy user existing email overwritten: %q, want existing@example.org", got)
+	}
+}

@@ -451,20 +451,30 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 	if err := db.Exec("update oauths set oauth_type = op where (oauth_type = '' or oauth_type is null) and op != ''").Error; err != nil {
 		return err
 	}
-	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null").Error; err != nil {
+	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and (issuer is null or issuer = '')").Error; err != nil {
 		return err
 	}
 	if err := db.Exec("update user_thirds set oauth_type = third_type, op = third_type where (oauth_type = '' or oauth_type is null) and third_type != ''").Error; err != nil {
 		return err
 	}
 	//通过email迁移旧的google授权
+	// Issue #30 re-review 75bd7097 P1-1: backfill users.email for the LEGACY
+	// Google email-flow bindings ONLY — the rows still carrying the deprecated
+	// third_type='google'. Current OIDC bindings have an empty third_type, keep
+	// their real email in a dedicated field, and their OpenId is the OIDC `sub`
+	// (not an email); selecting by oauth_type='google' would overwrite current
+	// users' emails with the sub. Guard twice: select by third_type='google'
+	// (old format only) and fill the email only while it is still empty, so an
+	// existing email is preserved.
 	uts := make([]model.UserThird, 0)
-	if err := db.Where("oauth_type = ?", "google").Find(&uts).Error; err != nil {
+	if err := db.Where("third_type = ?", "google").Find(&uts).Error; err != nil {
 		return err
 	}
 	for _, ut := range uts {
-		if ut.UserId > 0 {
-			if err := db.Model(&model.User{}).Where("id = ?", ut.UserId).Update("email", ut.OpenId).Error; err != nil {
+		if ut.UserId > 0 && ut.OpenId != "" {
+			if err := db.Model(&model.User{}).
+				Where("id = ? AND (email = '' or email is null)", ut.UserId).
+				Update("email", ut.OpenId).Error; err != nil {
 				return err
 			}
 		}
@@ -476,7 +486,7 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 // google OAuth issuer for rows that still have a null issuer. Issue #30
 // re-review 3d77c1f8 #13: error propagated so a failure aborts the migration.
 func legacyGoogleIssuerMigration(db *gorm.DB) error {
-	return db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null").Error
+	return db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and (issuer is null or issuer = '')").Error
 }
 
 // logLegacyFormatResidueWarning performs a READ-ONLY check for databases that
