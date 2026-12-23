@@ -23,6 +23,11 @@ services:
       DATABASE_PATH: /opt/rdgen/data/db.sqlite3
       ARTIFACT_ROOT: /opt/rdgen/exe
       GITHUB_POLL_INTERVAL: ${GITHUB_POLL_INTERVAL:-60}
+      # Issue #30 re-review d2d12332 P2-9: pass the artifact digest strict-mode
+      # flag through to the service — editing the host .env alone does NOT reach
+      # the container. Official releases should set ARTIFACT_REQUIRE_DIGEST=true
+      # so a missing digest is REJECTED instead of shipped unverified.
+      ARTIFACT_REQUIRE_DIGEST: ${ARTIFACT_REQUIRE_DIGEST:-false}
       SH_SECRET: ${SH_SECRET:-}
     ports:
       - "127.0.0.1:8000:8000"

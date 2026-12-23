@@ -399,9 +399,15 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 	var res []*api.SharedProfilesPayload
 
 	user := service.AllService.UserService.CurUser(c)
-	// Issue #30 re-review 3d77c1f8 #19: enumerate ALL owned collections via
-	// stable keyset pagination (the old single 100-item page omitted the rest).
-	for _, ab := range service.AllService.AddressBookService.ListAllCollectionsByUserId(user.Id) {
+	// Issue #30 re-review 3d77c1f8 #19 + d2d12332 P2-8: enumerate ALL owned
+	// collections via stable keyset pagination, and propagate a read failure
+	// instead of returning a partial list as a successful response.
+	ownedCollections, err := service.AllService.AddressBookService.ListAllCollectionsByUserId(user.Id)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, ab := range ownedCollections {
 		res = append(res, &api.SharedProfilesPayload{
 			Guid:  a.ComposeGuid(user.GroupId, user.Id, ab.Id),
 			Name:  ab.Name,

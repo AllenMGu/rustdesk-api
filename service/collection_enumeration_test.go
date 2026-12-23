@@ -36,7 +36,10 @@ func TestListAllCollectionsByUserIdEnumeratesBeyondFirstPage(t *testing.T) {
 	if err := DB.CreateInBatches(collections, 50).Error; err != nil {
 		t.Fatal(err)
 	}
-	got := (&AddressBookService{}).ListAllCollectionsByUserId(user.Id)
+	got, enumErr := (&AddressBookService{}).ListAllCollectionsByUserId(user.Id)
+	if enumErr != nil {
+		t.Fatalf("ListAllCollectionsByUserId: %v", enumErr)
+	}
 	if len(got) != total {
 		t.Fatalf("enumerated %d collections, want %d (no omission beyond the first page)", len(got), total)
 	}

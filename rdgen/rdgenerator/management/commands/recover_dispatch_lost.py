@@ -136,6 +136,10 @@ class Command(BaseCommand):
             github_run_id=run_id,
             status=RECOVERED_STATUS,
             last_error="",
+            # Issue #30 re-review d2d12332 P2-5: record the recovery time so the
+            # poller gives this task a bounded window from now instead of timing
+            # it out immediately on its (old) created_at.
+            recovered_at=timezone.now(),
             updated_at=timezone.now(),
         )
         if updated == 0:

@@ -231,18 +231,33 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	peers := service.AllService.PeerService.List(1, uint(pl), func(tx *gorm.DB) {
-		tx.Where("row_id in ?", f.PeerIds)
-		tx.Where("user_id = ?", u.Id)
-	})
-	if peers.Total == 0 || pl != peers.Total {
+	// Issue #30 re-review d2d12332 P2-6: load the peers in ONE consistent query
+	// and verify the actual ID set before writing. The old PeerService.List ran
+	// Count and Find as separate queries without propagating the Find error, so
+	// a device moving between the two reads (or a failed Find) could import
+	// fewer peers than requested while still reporting success. Requested IDs
+	// are de-duplicated; every unique ID must resolve to a peer owned by the user.
+	uniquePeerIds := make([]uint, 0, len(f.PeerIds))
+	seenPeerIds := make(map[uint]bool, len(f.PeerIds))
+	for _, id := range f.PeerIds {
+		if !seenPeerIds[id] {
+			seenPeerIds[id] = true
+			uniquePeerIds = append(uniquePeerIds, id)
+		}
+	}
+	peers, listErr := service.AllService.PeerService.ListByRowIdsForUser(uniquePeerIds, u.Id)
+	if listErr != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+listErr.Error())
+		return
+	}
+	if len(peers) != len(uniquePeerIds) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
 
 	tags, _ := json.Marshal(f.Tags)
-	abs := make([]*model.AddressBook, 0, len(peers.Peers))
-	for _, peer := range peers.Peers {
+	abs := make([]*model.AddressBook, 0, len(peers))
+	for _, peer := range peers {
 		ab := service.AllService.AddressBookService.FromPeer(peer)
 		ab.Tags = tags
 		ab.CollectionId = f.CollectionId

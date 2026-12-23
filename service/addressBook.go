@@ -213,15 +213,18 @@ func (s *AddressBookService) Delete(u *model.AddressBook) error {
 func (s *AddressBookService) DeleteByIdsInTx(userid uint, cid uint, ids []string) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		for _, id := range ids {
-			var ab model.AddressBook
-			if err := tx.Where("user_id = ? and id = ? and collection_id = ?", userid, id, cid).First(&ab).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrAddressBookNotFound
-				}
-				return err
+			// Issue #30 re-review d2d12332 P2-7: delete with the user/collection/
+			// primary-key predicate and require exactly one affected row. A
+			// conditional DELETE closes the find-then-delete race (a concurrent
+			// delete cannot slip in between), and RowsAffected==0 means the row
+			// was not there to delete — roll the whole batch back instead of
+			// silently committing the remaining items.
+			res := tx.Where("user_id = ? and id = ? and collection_id = ?", userid, id, cid).Delete(&model.AddressBook{})
+			if res.Error != nil {
+				return res.Error
 			}
-			if err := tx.Delete(&ab).Error; err != nil {
-				return err
+			if res.RowsAffected != 1 {
+				return ErrAddressBookNotFound
 			}
 		}
 		return nil
@@ -310,7 +313,7 @@ func (s *AddressBookService) ListCollectionByUserId(userId uint) (res *model.Add
 // profiles (Issue #30 re-review 3d77c1f8 #19). Keyset pagination
 // (id > lastId ORDER BY id ASC) is stable against concurrent inserts/deletes
 // during iteration and never skips or repeats a row, unlike offset paging.
-func (s *AddressBookService) ListAllCollectionsByUserId(userId uint) []*model.AddressBookCollection {
+func (s *AddressBookService) ListAllCollectionsByUserId(userId uint) ([]*model.AddressBookCollection, error) {
 	const batchSize = 500
 	collections := make([]*model.AddressBookCollection, 0)
 	lastId := uint(0)
@@ -320,10 +323,10 @@ func (s *AddressBookService) ListAllCollectionsByUserId(userId uint) []*model.Ad
 			Order("id ASC").
 			Limit(batchSize).
 			Find(&batch).Error; err != nil {
-			// Enumeration degrades gracefully on a transient error: return what
-			// was collected rather than panicking, matching the codebase's
-			// non-erroring read helpers.
-			break
+			// Issue #30 re-review d2d12332 P2-8: propagate the error instead of
+			// returning a partial list as if it were complete — a transient read
+			// failure must not surface as a successful (but incomplete) response.
+			return nil, err
 		}
 		if len(batch) == 0 {
 			break
@@ -334,7 +337,7 @@ func (s *AddressBookService) ListAllCollectionsByUserId(userId uint) []*model.Ad
 			break
 		}
 	}
-	return collections
+	return collections, nil
 }
 func (s *AddressBookService) CollectionInfoById(id uint) *model.AddressBookCollection {
 	p := &model.AddressBookCollection{}

@@ -57,7 +57,13 @@ class Command(BaseCommand):
                             updated_at=timezone.now(),
                         )
                     continue
-                age = timezone.now() - github_run.created_at
+                # Issue #30 re-review d2d12332 P2-5: measure the build timeout
+                # from the recovery time when the task was re-linked. A recovered
+                # task keeps its original created_at for records, but gets a
+                # bounded window from the recovery instead of timing out
+                # immediately on its age (which previously left 0 remote syncs).
+                timeout_baseline = github_run.recovered_at or github_run.created_at
+                age = timezone.now() - timeout_baseline
                 if age.total_seconds() > settings.GITHUB_BUILD_TIMEOUT:
                     github_run.status = "timed_out"
                     github_run.last_error = (

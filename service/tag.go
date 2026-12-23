@@ -127,15 +127,16 @@ func (s *TagService) Delete(u *model.Tag) error {
 func (s *TagService) DeleteTagsByNameInTx(userid uint, cid uint, names []string) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		for _, name := range names {
-			var tag model.Tag
-			if err := tx.Where("user_id = ? and name = ? and collection_id = ?", userid, name, cid).First(&tag).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrTagNotFound
-				}
-				return err
+			// Issue #30 re-review d2d12332 P2-7: conditional delete scoped to the
+			// user/collection/name predicate, requiring exactly one affected row.
+			// RowsAffected==0 (missing or concurrently deleted) rolls the whole
+			// batch back instead of silently committing the rest.
+			res := tx.Where("user_id = ? and name = ? and collection_id = ?", userid, name, cid).Delete(&model.Tag{})
+			if res.Error != nil {
+				return res.Error
 			}
-			if err := tx.Delete(&tag).Error; err != nil {
-				return err
+			if res.RowsAffected != 1 {
+				return ErrTagNotFound
 			}
 		}
 		return nil

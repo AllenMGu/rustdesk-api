@@ -118,10 +118,15 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 	}
 
 	addAddressBook(u, 0, u.Username, model.ShareAddressBookRuleRuleFullControl)
-	// Issue #30 re-review 3d77c1f8 #19: enumerate ALL owned collections via
-	// stable keyset pagination — the old single 100-item page silently omitted
-	// the rest, and entry pagination cannot recover un-enumerated collections.
-	for _, collection := range service.AllService.AddressBookService.ListAllCollectionsByUserId(u.Id) {
+	// Issue #30 re-review 3d77c1f8 #19 + d2d12332 P2-8: enumerate ALL owned
+	// collections, and propagate a read failure instead of returning a partial
+	// config as a successful response.
+	collections, err := service.AllService.AddressBookService.ListAllCollectionsByUserId(u.Id)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, collection := range collections {
 		addAddressBook(u, collection.Id, collection.Name, model.ShareAddressBookRuleRuleFullControl)
 	}
 
