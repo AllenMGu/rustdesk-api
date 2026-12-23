@@ -844,3 +844,65 @@ func TestMigrate245HistoricalFailureKeepsOldVersion(t *testing.T) {
 		t.Fatalf("oauth_type = %q, want google (245 migration synced it from op)", oa.OauthType)
 	}
 }
+
+// TestMigrate245DoesNotClobberCurrentFormatBindings verifies the Issue #30
+// re-review d2d12332 P1-4 fix: the 245/246 historical migrations only touch rows
+// that are provably in the pre-245 format. A database whose version row is
+// missing (prevVersion=0 — the "business data present but version unknown"
+// scenario the re-review flagged) must NOT have current-format bindings' valid
+// oauth_type/op fields blanked out, while genuinely old-format rows are still
+// migrated.
+func TestMigrate245DoesNotClobberCurrentFormatBindings(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_clobber?mode=memory&cache=shared")
+	// Baseline schema at 244, then empty the version table so the next Migrate
+	// sees prevVersion=0 (unknown version with business data present).
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	// Current-format user_third: OauthType/Op set, deprecated ThirdType empty.
+	current := model.UserThird{UserId: 1, UnionId: "cur-union", ThirdType: "", OauthType: "google", Op: "google"}
+	current.OauthUser = model.OauthUser{OpenId: "cur-openid", Email: "cur@example.com"}
+	if err := db.Create(&current).Error; err != nil {
+		t.Fatalf("seed current-format user_third: %v", err)
+	}
+	// Old-format user_third: ThirdType set, OauthType/Op empty (pre-245).
+	legacy := model.UserThird{UserId: 2, UnionId: "legacy-union", ThirdType: "github", OauthType: "", Op: ""}
+	legacy.OauthUser = model.OauthUser{OpenId: "legacy-openid"}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("seed legacy-format user_third: %v", err)
+	}
+	// Current-format oauth: OauthType set (must not be overwritten).
+	if err := db.Create(&model.Oauth{Op: "oidc", OauthType: "oidc", ClientId: "cid", ClientSecret: "sec"}).Error; err != nil {
+		t.Fatalf("seed current-format oauth: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	var cur model.UserThird
+	if err := db.Where("user_id = ?", 1).First(&cur).Error; err != nil {
+		t.Fatalf("read current user_third: %v", err)
+	}
+	if cur.OauthType != "google" || cur.Op != "google" {
+		t.Fatalf("current-format user_third clobbered: oauth_type=%q op=%q, want google/google", cur.OauthType, cur.Op)
+	}
+	var leg model.UserThird
+	if err := db.Where("user_id = ?", 2).First(&leg).Error; err != nil {
+		t.Fatalf("read legacy user_third: %v", err)
+	}
+	if leg.OauthType != "github" || leg.Op != "github" {
+		t.Fatalf("legacy user_third not migrated: oauth_type=%q op=%q, want github/github", leg.OauthType, leg.Op)
+	}
+	var oa model.Oauth
+	if err := db.Where("client_id = ?", "cid").First(&oa).Error; err != nil {
+		t.Fatalf("read oauth: %v", err)
+	}
+	if oa.OauthType != "oidc" {
+		t.Fatalf("current-format oauth clobbered: oauth_type=%q, want oidc", oa.OauthType)
+	}
+}

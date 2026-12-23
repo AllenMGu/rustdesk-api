@@ -386,6 +386,11 @@ func DatabaseAutoUpdate() error {
 			}
 		}
 	}
+	// Issue #30 re-review d2d12332 P1-4: read-only residue check — runs on every
+	// startup (including databases that skip Migrate because they are already at
+	// the migrated version), so a database mislabeled by the old bug is flagged
+	// for controlled repair instead of silently keeping pre-245 format rows.
+	logLegacyFormatResidueWarning(db)
 	// Issue #30 re-review P1-8: initial admin creation runs on EVERY startup
 	// (idempotent, keyed on the absence of the "admin" account), so a restart
 	// after a failed first-run credential/admin write re-creates the admin
@@ -435,13 +440,21 @@ func deliverInitialAdminCredentials(path, username, password string) error {
 // the whole version transaction — the schema version is not recorded, the
 // database stays on its old version, and the next startup retries.
 func legacyOAuthTypeMigration(db *gorm.DB) error {
-	if err := db.Exec("update oauths set oauth_type = op").Error; err != nil {
+	// Issue #30 re-review d2d12332 P1-4: only backfill rows that are provably
+	// in the pre-245 format — the new column empty/NULL while the legacy column
+	// is set. Current-format rows already carry oauth_type/op (and the废弃的
+	// third_type is empty), so an unconditional `set oauth_type = third_type`
+	// would blank out their valid fields on a database whose version row is
+	// missing or was mislabeled. Scoping the UPDATE makes the migration safe for
+	// blank new databases, explicit historical databases, and databases with
+	// business data but an unknown version alike.
+	if err := db.Exec("update oauths set oauth_type = op where (oauth_type = '' or oauth_type is null) and op != ''").Error; err != nil {
 		return err
 	}
-	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google'").Error; err != nil {
+	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null").Error; err != nil {
 		return err
 	}
-	if err := db.Exec("update user_thirds set oauth_type = third_type, op = third_type").Error; err != nil {
+	if err := db.Exec("update user_thirds set oauth_type = third_type, op = third_type where (oauth_type = '' or oauth_type is null) and third_type != ''").Error; err != nil {
 		return err
 	}
 	//通过email迁移旧的google授权
@@ -464,6 +477,38 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 // re-review 3d77c1f8 #13: error propagated so a failure aborts the migration.
 func legacyGoogleIssuerMigration(db *gorm.DB) error {
 	return db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null").Error
+}
+
+// logLegacyFormatResidueWarning performs a READ-ONLY check for databases that
+// are at (or above) the migrated version yet still hold pre-245 format rows —
+// the signature of a database mislabeled by the old bug (the version was
+// recorded before the 245/246 data migrations completed, so startup now skips
+// them). It never mutates data; it logs guidance so an operator reviews those
+// rows and runs a controlled repair instead of a blind full-table re-run.
+// Issue #30 re-review d2d12332 P1-4.
+func logLegacyFormatResidueWarning(db *gorm.DB) {
+	var staleUserThirds, staleOauths int64
+	if err := db.Raw(
+		"select count(*) from user_thirds where (oauth_type = '' or oauth_type is null) and third_type != ''",
+	).Scan(&staleUserThirds).Error; err != nil {
+		global.Logger.Warnf("legacy-format residue check (user_thirds) skipped: %v", err)
+		return
+	}
+	if err := db.Raw(
+		"select count(*) from oauths where (oauth_type = '' or oauth_type is null) and op != ''",
+	).Scan(&staleOauths).Error; err != nil {
+		global.Logger.Warnf("legacy-format residue check (oauths) skipped: %v", err)
+		return
+	}
+	if staleUserThirds > 0 || staleOauths > 0 {
+		global.Logger.Warnf(
+			"database is at a migrated version but still holds pre-245 format rows "+
+				"(user_thirds=%d, oauths=%d); it may have been mislabeled by an older "+
+				"bug. Review those rows and run a controlled repair rather than a "+
+				"blind full-table migration.",
+			staleUserThirds, staleOauths,
+		)
+	}
 }
 
 func Migrate(version uint) error {
