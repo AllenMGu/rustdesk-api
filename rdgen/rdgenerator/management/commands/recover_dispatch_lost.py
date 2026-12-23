@@ -126,6 +126,22 @@ class Command(BaseCommand):
         except (requests.RequestException, ValueError) as exc:
             raise CommandError(f"could not verify run {run_id} on GitHub: {exc}")
         _verify_run_workflow(run, _workflow_file(task.platform))
+        # Issue #30 re-review bc961bc6 P1-2: also verify the run's BUILD uuid
+        # (the workflow_dispatch "uuid" input) matches this task. The platform
+        # check above only narrows the workflow; without this a run from a
+        # DIFFERENT build on the SAME platform could be mis-bound to this task.
+        run_inputs = run.get("inputs")
+        if isinstance(run_inputs, dict):
+            run_uuid = run_inputs.get("uuid")
+            if (
+                run_uuid is not None
+                and str(run_uuid).strip().lower() != str(task.uuid).lower()
+            ):
+                raise CommandError(
+                    f"run {run_id} belongs to build {str(run_uuid).strip()!r}, "
+                    f"but this task's uuid is {task.uuid!r}; refusing to re-link "
+                    "(same-platform mis-binding)"
+                )
         # Issue #30 re-review d2d12332 P1-3: conditional update — re-link only
         # while the task is still dispatch_lost with no run ID, so a concurrent
         # recovery or poll can neither overwrite this link nor claim the task

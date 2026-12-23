@@ -17,6 +17,7 @@ import pyzipper
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import IntegrityError, transaction
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -1240,6 +1241,79 @@ class RecoverDispatchLostCommandTests(TestCase):
             call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "1000")
         task = GithubRun.objects.get(uuid="lost-4")
         self.assertEqual(999, task.github_run_id)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_from_a_different_build_on_the_same_platform(self, request_json):
+        # Issue #30 re-review bc961bc6 P1-2: the run's platform workflow matches
+        # (android), but its build uuid (the workflow_dispatch "uuid" input)
+        # belongs to a DIFFERENT build - recovery must refuse rather than
+        # mis-bind a same-platform run from another build to this task.
+        GithubRun.objects.create(uuid="lost-5", status="dispatch_lost", platform="android")
+
+        def run_with_other_build_uuid(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "inputs": {"uuid": "some-other-build-uuid"},
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_other_build_uuid
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-5", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-5")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_when_run_build_uuid_matches(self, request_json):
+        # Issue #30 re-review bc961bc6 P1-2: a run whose dispatch "uuid" input
+        # matches the task passes the build-uuid check and is re-linked.
+        GithubRun.objects.create(uuid="lost-6", status="dispatch_lost", platform="android")
+
+        def run_with_matching_uuid(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "inputs": {"uuid": "lost-6"},
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_matching_uuid
+        call_command("recover_dispatch_lost", "--uuid", "lost-6", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-6")
+        self.assertEqual(999, task.github_run_id)
+
+    def test_unique_nonempty_github_run_id_is_enforced(self):
+        # Issue #30 re-review bc961bc6 P1-2: run attribution - two tasks may not
+        # claim the same non-empty github_run_id (concurrent claiming), while
+        # many tasks may keep NULL (undispatched / dispatch lost).
+        GithubRun.objects.create(uuid="claim-1", status="dispatching", github_run_id=555)
+        GithubRun.objects.create(uuid="claim-2", status="dispatch_lost")
+        GithubRun.objects.create(uuid="claim-3", status="dispatch_lost")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                GithubRun.objects.create(
+                    uuid="claim-4", status="dispatching", github_run_id=555
+                )
 
     @override_settings(
         GHUSER="AllenMGu",
