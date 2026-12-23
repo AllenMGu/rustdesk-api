@@ -384,6 +384,21 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 re-review d2d12332 #14: delete the PERSONAL sharing rules
+		// where the deleted user is the RECIPIENT (ToId). Type=personal (1)
+		// scopes to user recipients only, so a GROUP with the same numeric ID
+		// (Type=group, equal ToId) is NOT touched. These grants dangle once the
+		// recipient is gone; the owner-side rules (user_id, above) are already
+		// removed.
+		if err := tx.Where("to_id = ? AND type = ?", current.Id, model.ShareAddressBookRuleTypePersonal).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
+			return err
+		}
+		// Issue #30 re-review d2d12332 #14: delete the user's tags in the SAME
+		// transaction (user-scoped metadata; leaving them would orphan rows that
+		// point at a deleted user / deleted collections).
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.Tag{}).Error; err != nil {
+			return err
+		}
 		// Issue #30 finding 15: revoke the account's sessions in the same
 		// transaction so a deleted user can never keep a live session and no
 		// orphaned token rows are left behind.

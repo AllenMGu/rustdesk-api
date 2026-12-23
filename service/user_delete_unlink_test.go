@@ -13,7 +13,7 @@ import (
 func TestDeleteUserUnlinksPeersAtomically(t *testing.T) {
 	setupLoginTestEnv(t, "file:delete_user_unlink?mode=memory&cache=shared")
 	// Delete 的事务会级联清理地址簿相关表。
-	if err := DB.AutoMigrate(&model.AddressBook{}, &model.AddressBookCollection{}, &model.AddressBookCollectionRule{}); err != nil {
+	if err := DB.AutoMigrate(&model.Tag{}, &model.AddressBook{}, &model.AddressBookCollection{}, &model.AddressBookCollectionRule{}); err != nil {
 		t.Fatal(err)
 	}
 	us := &UserService{}
@@ -81,5 +81,97 @@ func TestDeleteUserUnlinksPeersAtomically(t *testing.T) {
 	}
 	if tokensAfter != 0 {
 		t.Fatal("sessions must be revoked after a successful delete")
+	}
+}
+
+// TestDeleteUserCleansTagsAndRecipientSharesAtomically 回归 Issue #30 复审
+// d2d12332 #14：删除用户时，必须在**同一事务**内一并删除该用户的标签、以及
+// 以该用户为**接收者**的个人共享规则（ToId），同时**保留** ToId 编号相同但
+// 类型为群组的授权（区分个人与同编号群组）。新清理项失败时整笔删除回滚。
+func TestDeleteUserCleansTagsAndRecipientSharesAtomically(t *testing.T) {
+	setupLoginTestEnv(t, "file:delete_user_shares?mode=memory&cache=shared")
+	if err := DB.AutoMigrate(&model.Tag{}, &model.AddressBook{}, &model.AddressBookCollection{}, &model.AddressBookCollectionRule{}); err != nil {
+		t.Fatal(err)
+	}
+	us := &UserService{}
+	owner := model.User{Username: "share-owner", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(&owner).Error; err != nil {
+		t.Fatal(err)
+	}
+	user := model.User{Username: "recipient-user", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 该用户自己的标签。
+	if err := DB.Create(&model.Tag{Name: "t1", UserId: user.Id, CollectionId: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 以 user 为接收者的**个人**共享规则（拥有者是他人）。
+	if err := DB.Create(&model.AddressBookCollectionRule{UserId: owner.Id, CollectionId: 1, Rule: 1, Type: model.ShareAddressBookRuleTypePersonal, ToId: user.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// ToId 编号相同、类型为**群组**的授权——删除 user 后必须保留。
+	if err := DB.Create(&model.AddressBookCollectionRule{UserId: owner.Id, CollectionId: 1, Rule: 1, Type: model.ShareAddressBookRuleTypeGroup, ToId: user.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 注入 tags DELETE 失败 → 整笔删除必须回滚。
+	if err := DB.Exec("CREATE TRIGGER fail_tag_delete BEFORE DELETE ON tags BEGIN SELECT RAISE(ABORT, 'tag delete blocked'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := us.Delete(&user); err == nil {
+		t.Fatal("Delete must fail when the tag cleanup errors")
+	}
+	// 回滚：用户、标签、接收者个人规则均仍在。
+	var u model.User
+	if err := DB.First(&u, user.Id).Error; err != nil {
+		t.Fatalf("user must NOT be deleted after rollback: %v", err)
+	}
+	var tags int64
+	if err := DB.Model(&model.Tag{}).Where("user_id = ?", user.Id).Count(&tags).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tags == 0 {
+		t.Fatal("the user's tag must survive the rollback")
+	}
+	var personalRules int64
+	if err := DB.Model(&model.AddressBookCollectionRule{}).Where("to_id = ? AND type = ?", user.Id, model.ShareAddressBookRuleTypePersonal).Count(&personalRules).Error; err != nil {
+		t.Fatal(err)
+	}
+	if personalRules == 0 {
+		t.Fatal("the recipient personal rule must survive the rollback")
+	}
+	// 修复 + 重试。
+	if err := DB.Exec("DROP TRIGGER fail_tag_delete").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := us.Delete(&user); err != nil {
+		t.Fatalf("Delete after repair: %v", err)
+	}
+	var userCount int64
+	if err := DB.Model(&model.User{}).Where("id = ?", user.Id).Count(&userCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if userCount != 0 {
+		t.Fatal("user was not deleted after repair")
+	}
+	if err := DB.Model(&model.Tag{}).Where("user_id = ?", user.Id).Count(&tags).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tags != 0 {
+		t.Fatal("the user's tag must be deleted with the user")
+	}
+	if err := DB.Model(&model.AddressBookCollectionRule{}).Where("to_id = ? AND type = ?", user.Id, model.ShareAddressBookRuleTypePersonal).Count(&personalRules).Error; err != nil {
+		t.Fatal(err)
+	}
+	if personalRules != 0 {
+		t.Fatal("the recipient personal rule must be deleted with the user")
+	}
+	// 同编号的群组授权必须保留（不被误删）。
+	var groupRules int64
+	if err := DB.Model(&model.AddressBookCollectionRule{}).Where("to_id = ? AND type = ?", user.Id, model.ShareAddressBookRuleTypeGroup).Count(&groupRules).Error; err != nil {
+		t.Fatal(err)
+	}
+	if groupRules != 1 {
+		t.Fatalf("group rule with the same ToId must survive, got %d", groupRules)
 	}
 }
