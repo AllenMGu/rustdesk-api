@@ -209,14 +209,21 @@ def _generator_form(request):
     return GenerateForm(payload), True
 
 
-def _workflow_url(platform, selfhosted):
-    workflow = {
+def _workflow_file(platform):
+    """Issue #30 re-review d2d12332 P1-3: the platform → generator workflow
+    filename mapping, shared by dispatch (_workflow_url) and the dispatch_lost
+    recovery command (run-ownership verification), so the two cannot drift."""
+    return {
         "windows": "generator-windows.yml",
         "windows-x86": "generator-windows-x86.yml",
         "linux": "generator-linux.yml",
         "android": "generator-android.yml",
         "macos": "generator-macos.yml",
     }.get(platform, "generator-windows.yml")
+
+
+def _workflow_url(platform, selfhosted):
+    workflow = _workflow_file(platform)
     return (
         f"https://api.github.com/repos/{_settings.GHUSER}/{_settings.REPONAME}"
         f"/actions/workflows/{workflow}/dispatches"

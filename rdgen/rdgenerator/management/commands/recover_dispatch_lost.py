@@ -7,19 +7,58 @@ reconcile those tasks: list the ones eligible for recovery, verify a candidate
 run against GitHub, and re-link a task to its run ID so polling resumes (and a
 completed run's artifacts are downloaded on the next poll cycle).
 
+Issue #30 re-review d2d12332 P1-3: eligibility is narrowed to tasks the poller
+actually marked ``dispatch_lost`` — never to still-dispatching or prepare_failed
+tasks — the candidate run must belong to the task's platform workflow (not just
+exist in the repo), and the re-link is a conditional update so a concurrent
+recovery or poll can neither be overwritten nor double-claim the task.
+
 Usage:
     python manage.py recover_dispatch_lost --list
     python manage.py recover_dispatch_lost --uuid <task-uuid> --run-id <github-run-id>
 """
 import requests
 from django.core.management.base import BaseCommand, CommandError
+from django.utils import timezone
 
 from rdgenerator.github_artifacts import _request_json
 from rdgenerator.models import GithubRun
+from rdgenerator.views import _workflow_file
 
 # A re-linked task is set to this non-terminal status so the poller picks it up
 # again and sync_github_run advances it to the run's real status.
 RECOVERED_STATUS = "dispatching"
+
+
+def _verify_run_workflow(run, expected_workflow):
+    """Issue #30 re-review d2d12332 P1-3: confirm the candidate run belongs to
+    the task's platform workflow, not another workflow in the same repo. Raises
+    CommandError when the run's workflow cannot be resolved or does not match,
+    so an operator typo or a cross-workflow run ID is never attached."""
+    run_workflow_id = run.get("workflow_id")
+    if not isinstance(run_workflow_id, int):
+        raise CommandError(
+            f"run {run.get('id')!r} has no usable workflow_id; refusing to re-link"
+        )
+    try:
+        workflows = _request_json("/actions/workflows?per_page=100")
+    except (requests.RequestException, ValueError) as exc:
+        raise CommandError(f"could not list repo workflows: {exc}")
+    for workflow in workflows.get("workflows", []):
+        if workflow.get("id") != run_workflow_id:
+            continue
+        path = str(workflow.get("path", ""))
+        actual = path.rsplit("/", 1)[-1] if "/" in path else path
+        if actual != expected_workflow:
+            raise CommandError(
+                f"run {run.get('id')} belongs to workflow {actual!r}, but the task "
+                f"platform expects {expected_workflow!r}; refusing to re-link"
+            )
+        return
+    raise CommandError(
+        f"run {run.get('id')} workflow_id {run_workflow_id} is not a workflow of "
+        "this repository; refusing to re-link"
+    )
 
 
 class Command(BaseCommand):
@@ -29,7 +68,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--list",
             action="store_true",
-            help="List tasks eligible for recovery (no run ID recorded) and exit.",
+            help="List tasks eligible for recovery (marked dispatch_lost) and exit.",
         )
         parser.add_argument("--uuid", help="Task UUID to re-link.")
         parser.add_argument(
@@ -38,11 +77,13 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         if options.get("list"):
-            # Every task without a recorded run ID is a recovery candidate (this
-            # includes the poller's `dispatch_lost` tasks and any still inside
-            # the dispatch window whose ID was never persisted).
+            # Issue #30 re-review d2d12332 P1-3: only tasks the poller has moved
+            # to the terminal `dispatch_lost` state are recovery candidates. A
+            # task still `dispatching` (inside the dispatch window) or
+            # `prepare_failed` (a different terminal state) is NOT lost, and
+            # re-linking it could attach a run to a task that is not lost.
             eligible = GithubRun.objects.filter(
-                github_run_id__isnull=True
+                status="dispatch_lost"
             ).order_by("created_at")
             if not eligible.exists():
                 self.stdout.write("no tasks eligible for recovery")
@@ -71,19 +112,37 @@ class Command(BaseCommand):
                 f"task {uuid} already has a run ID ({task.github_run_id}); "
                 "refusing to re-link"
             )
-        # Verify the candidate run exists in the build repo before linking, so an
-        # operator typo does not attach the task to an unrelated or nonexistent
-        # run. The poller will advance the status from here.
+        # Issue #30 re-review d2d12332 P1-3: only genuinely lost tasks.
+        if task.status != "dispatch_lost":
+            raise CommandError(
+                f"task {uuid} has status {task.status!r}, not 'dispatch_lost'; "
+                "only tasks the poller marked lost are eligible for recovery"
+            )
+        # Verify the candidate run exists in the build repo AND belongs to the
+        # task's platform workflow, so neither an operator typo nor a run from
+        # another workflow in the same repo is attached to the task.
         try:
             run = _request_json(f"/actions/runs/{run_id}")
         except (requests.RequestException, ValueError) as exc:
             raise CommandError(f"could not verify run {run_id} on GitHub: {exc}")
-        task.github_run_id = run_id
-        task.status = RECOVERED_STATUS
-        task.last_error = ""
-        task.save(
-            update_fields=["github_run_id", "status", "last_error", "updated_at"]
+        _verify_run_workflow(run, _workflow_file(task.platform))
+        # Issue #30 re-review d2d12332 P1-3: conditional update — re-link only
+        # while the task is still dispatch_lost with no run ID, so a concurrent
+        # recovery or poll can neither overwrite this link nor claim the task
+        # twice.
+        updated = GithubRun.objects.filter(
+            uuid=uuid, status="dispatch_lost", github_run_id__isnull=True
+        ).update(
+            github_run_id=run_id,
+            status=RECOVERED_STATUS,
+            last_error="",
+            updated_at=timezone.now(),
         )
+        if updated == 0:
+            raise CommandError(
+                f"task {uuid} was claimed or changed concurrently; reload it and "
+                "retry only if it is still lost"
+            )
         self.stdout.write(
             self.style.SUCCESS(
                 f"re-linked {uuid} to run {run_id} "

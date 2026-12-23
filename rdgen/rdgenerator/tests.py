@@ -16,6 +16,7 @@ import pyzipper
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -1154,6 +1155,116 @@ class GitHubInputBlobTests(SimpleTestCase):
         self.assertTrue(request.kwargs["json"]["content"])
         self.assertEqual("base64", request.kwargs["json"]["encoding"])
         self.assertNotIn(b"encrypted", str(request.kwargs).encode())
+
+
+class RecoverDispatchLostCommandTests(TestCase):
+    """Issue #30 re-review d2d12332 P1-3: eligibility (only dispatch_lost), run
+    ownership (the candidate run must belong to the task's platform workflow),
+    and duplicate-claim safety for the dispatch_lost recovery command."""
+
+    @staticmethod
+    def _run_and_workflows(workflow_filename):
+        def request_json(path):
+            if path.startswith("/actions/runs/"):
+                return {"id": 999, "workflow_id": 42, "status": "completed"}
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": f".github/workflows/{workflow_filename}"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        return request_json
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    def test_list_only_shows_dispatch_lost_tasks(self):
+        GithubRun.objects.create(uuid="lost-1", status="dispatch_lost", platform="android")
+        GithubRun.objects.create(uuid="dispatching-1", status="dispatching", platform="android")
+        GithubRun.objects.create(
+            uuid="prepare-failed-1", status="prepare_failed", platform="android"
+        )
+        out = io.StringIO()
+        call_command("recover_dispatch_lost", "--list", stdout=out)
+        output = out.getvalue()
+        self.assertIn("lost-1", output)
+        self.assertNotIn("dispatching-1", output)
+        self.assertNotIn("prepare-failed-1", output)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_dispatch_lost_task_with_matching_workflow(self, request_json):
+        GithubRun.objects.create(uuid="lost-2", status="dispatch_lost", platform="android")
+        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        call_command("recover_dispatch_lost", "--uuid", "lost-2", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-2")
+        self.assertEqual(999, task.github_run_id)
+        self.assertEqual("dispatching", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_task_that_is_not_lost(self, request_json):
+        # A task still dispatching (or prepare_failed) is not lost; recovery must
+        # refuse it rather than attach a run to an in-flight/failed task.
+        GithubRun.objects.create(
+            uuid="dispatching-2", status="dispatching", platform="android"
+        )
+        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        with self.assertRaises(CommandError):
+            call_command(
+                "recover_dispatch_lost", "--uuid", "dispatching-2", "--run-id", "999"
+            )
+        request_json.assert_not_called()
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_from_a_different_platform_workflow(self, request_json):
+        GithubRun.objects.create(uuid="lost-3", status="dispatch_lost", platform="android")
+        # The run belongs to the linux workflow, but the task platform is android.
+        request_json.side_effect = self._run_and_workflows("generator-linux.yml")
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-3", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-3")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_duplicate_claim_is_refused(self, request_json):
+        GithubRun.objects.create(uuid="lost-4", status="dispatch_lost", platform="android")
+        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "999")
+        # A second claim must be refused: the task now carries a run ID and is no
+        # longer dispatch_lost.
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "1000")
+        task = GithubRun.objects.get(uuid="lost-4")
+        self.assertEqual(999, task.github_run_id)
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+        GITHUB_BUILD_TIMEOUT=21600,
+        GITHUB_POLL_INTERVAL=10,
+    )
+    @patch("rdgenerator.management.commands.poll_github_artifacts.sync_github_run")
+    def test_poller_does_not_clobber_a_relinked_task(self, sync):
+        # A recovered task (run ID recorded, status dispatching) must keep its run
+        # ID and not be marked dispatch_lost by a subsequent poll cycle.
+        task = GithubRun.objects.create(
+            uuid="lost-5",
+            status="dispatching",
+            platform="android",
+            github_run_id=999,
+        )
+        GithubRun.objects.filter(pk=task.pk).update(
+            created_at=timezone.now() - timedelta(minutes=10)
+        )
+        call_command("poll_github_artifacts", once=True)
+        task.refresh_from_db()
+        self.assertEqual(999, task.github_run_id)
+        self.assertNotEqual("dispatch_lost", task.status)
 
 
 class GitHubPollingCommandTests(TestCase):

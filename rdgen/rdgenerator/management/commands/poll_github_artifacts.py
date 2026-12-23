@@ -42,12 +42,19 @@ class Command(BaseCommand):
                 if not github_run.github_run_id:
                     age = timezone.now() - github_run.created_at
                     if age.total_seconds() > settings.GITHUB_DISPATCH_STALE_SECONDS:
-                        github_run.status = "dispatch_lost"
-                        github_run.last_error = (
-                            "Dispatch attempt lost: no workflow run ID was recorded"
-                        )
-                        github_run.save(
-                            update_fields=["status", "last_error", "updated_at"]
+                        # Issue #30 re-review d2d12332 P1-3: mark lost with a
+                        # conditional update — only if the run ID is STILL empty.
+                        # A concurrent recovery that just re-linked a run must
+                        # not be overwritten back to dispatch_lost.
+                        GithubRun.objects.filter(
+                            pk=github_run.pk, github_run_id__isnull=True
+                        ).update(
+                            status="dispatch_lost",
+                            last_error=(
+                                "Dispatch attempt lost: no workflow run ID was "
+                                "recorded"
+                            ),
+                            updated_at=timezone.now(),
                         )
                     continue
                 age = timezone.now() - github_run.created_at
