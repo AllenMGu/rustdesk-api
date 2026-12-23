@@ -2,6 +2,7 @@ package my
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
@@ -290,17 +291,18 @@ func (ct *AddressBook) BatchUpdateTags(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	abs := service.AllService.AddressBookService.List(1, service.MaxPageSize, func(tx *gorm.DB) {
-		tx.Where("row_id in ?", f.RowIds)
-		tx.Where("user_id = ?", u.Id)
-	})
-	if abs.Total == 0 || int64(len(f.RowIds)) != abs.Total {
-		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
-		return
-	}
-	err := service.AllService.AddressBookService.BatchUpdateTagsForUser(u.Id, abs.AddressBooks, f.Tags)
+	// Issue #30 re-review bc961bc6 P2-6: pass the ORIGINAL requested ids to a
+	// transactional update that verifies the complete set per user inside the
+	// transaction. The previous flow trusted a List whose Find error was ignored:
+	// a Count that succeeded while the row load failed would pass the Total check
+	// and then update only part of the batch (or nothing) while reporting success.
+	err := service.AllService.AddressBookService.BatchUpdateTagsForUser(u.Id, f.RowIds, f.Tags)
 	if err != nil {
-		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		if errors.Is(err, service.ErrAddressBookNotFound) {
+			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		} else {
+			response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		}
 		return
 	}
 	response.Success(c, nil)

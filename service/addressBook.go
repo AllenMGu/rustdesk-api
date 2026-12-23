@@ -468,25 +468,49 @@ func (s *AddressBookService) CheckCollectionOwner(uid uint, cid uint) bool {
 	return p.UserId == uid
 }
 
-// BatchUpdateTagsForUser updates the tags of the given address books in one
-// statement, scoped to the target user (Issue #30 finding 22): the update is
-// atomic and can never touch rows belonging to another user even if the
-// caller passes foreign row ids.
-func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, abs []*model.AddressBook, tags []string) error {
-	ids := make([]uint, 0, len(abs))
-	for _, ab := range abs {
-		if ab == nil {
-			continue
-		}
-		ids = append(ids, ab.RowId)
-	}
-	if len(ids) == 0 {
+// BatchUpdateTagsForUser updates the tags of the requested rows in one
+// transaction, scoped to the target user (Issue #30 finding 22 + re-review
+// bc961bc6 P2-6). It takes the ORIGINAL requested row ids and verifies, inside
+// the transaction, that the COMPLETE set exists for the user before updating:
+// a Count that succeeds while the row load fails - or a truncated load - can no
+// longer report success while writing only part of the batch, and foreign row
+// ids are rejected (the count is scoped to the user). Completeness is checked
+// by the pre-update count, NOT by RowsAffected, so unchanged tag values are
+// fine across databases (their no-change update counts differ).
+func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, tags []string) error {
+	if len(rowIds) == 0 {
+		// A genuinely empty request is a no-op (the controller rejects an empty
+		// batch with ParamsError before reaching here). A NON-empty request that
+		// yields no valid ids falls through to ErrAddressBookNotFound below.
 		return nil
 	}
+	seen := make(map[uint]bool, len(rowIds))
+	ids := make([]uint, 0, len(rowIds))
+	for _, id := range rowIds {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return ErrAddressBookNotFound
+	}
 	tagsv, _ := json.Marshal(tags)
-	return DB.Model(&model.AddressBook{}).
-		Where("row_id in ? AND user_id = ?", ids, userId).
-		Update("tags", tagsv).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var found int64
+		if err := tx.Model(&model.AddressBook{}).
+			Where("row_id in ? AND user_id = ?", ids, userId).
+			Count(&found).Error; err != nil {
+			return err
+		}
+		if found != int64(len(ids)) {
+			return ErrAddressBookNotFound
+		}
+		return tx.Model(&model.AddressBook{}).
+			Where("row_id in ? AND user_id = ?", ids, userId).
+			Update("tags", tagsv).Error
+	})
 }
 
 // CreateAddressBooksInTx creates the given address books in one transaction

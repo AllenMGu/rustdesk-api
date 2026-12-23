@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -89,9 +90,11 @@ func TestBatchUpdateTagsForUserIsScoped(t *testing.T) {
 	}
 	peers := &AddressBookService{}
 
-	// 混合批次（含 bob 的行）：只有 alice 的行被更新。
-	if err := peers.BatchUpdateTagsForUser(alice.Id, []*model.AddressBook{&aliceRow, &bobRow}, []string{"t1"}); err != nil {
-		t.Fatal(err)
+	// 混合批次（含 bob 的行）：事务内完整集合核对失败，返回 ErrAddressBookNotFound，
+	// 整批不写任何行（alice 的行也不更新）；bob 的行自然不受影响。控制器本就拒绝
+	// 含外部或缺失 ID 的批次，故对客户端仍是一致报错，但服务层不再做部分成功。
+	if err := peers.BatchUpdateTagsForUser(alice.Id, []uint{aliceRow.RowId, bobRow.RowId}, []string{"t1"}); !errors.Is(err, ErrAddressBookNotFound) {
+		t.Fatalf("mixed batch err = %v, want ErrAddressBookNotFound", err)
 	}
 	var storedAlice, storedBob model.AddressBook
 	if err := DB.First(&storedAlice, "id = ?", "alice-peer").Error; err != nil {
@@ -100,8 +103,8 @@ func TestBatchUpdateTagsForUserIsScoped(t *testing.T) {
 	if err := DB.First(&storedBob, "id = ?", "bob-peer").Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(storedAlice.Tags) == 0 || string(storedAlice.Tags) != `["t1"]` {
-		t.Fatalf("alice's row was not updated: %+v", storedAlice)
+	if strings.Contains(string(storedAlice.Tags), "t1") {
+		t.Fatalf("alice's row was written despite the failed mixed batch: %+v", storedAlice)
 	}
 	if strings.Contains(string(storedBob.Tags), "t1") {
 		t.Fatalf("bob's row was modified by alice's batch: %+v", storedBob)
