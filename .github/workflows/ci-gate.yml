@@ -132,7 +132,12 @@ jobs:
         # still runs (and is gated) even when the Go module scan fails.
         run: |
           pip install --disable-pip-version-check pip-audit==2.10.1
-          pip-audit -r rdgen/requirements.txt --strict
+          # Time-boxed exemption for CVE-2026-137940 (pillow ImageMath overflow):
+          # the fix is merged upstream (python-pillow/Pillow@f1d7ae17) but not yet
+          # released; pillow 13.1.0 is planned for 2027-01-02. EXPIRES 2027-01-02
+          # (tracked by a scheduled task): remove this --ignore-vuln and bump
+          # pillow to 13.1.0 as soon as it ships. Every other advisory stays gated.
+          pip-audit -r rdgen/requirements.txt --strict --ignore-vuln CVE-2026-137940
 
   rdgen-patch-check:
     name: RDGEN patch context check
