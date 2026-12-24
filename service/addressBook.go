@@ -18,6 +18,7 @@ type AddressBookService struct {
 var ErrAddressBookNotFound = errors.New("address book entry not found")
 var ErrAddressBookCollectionNotFound = errors.New("address book collection not found or not owned by the target user")
 var ErrPeerNotFound = errors.New("device not found or not owned by the target user")
+var ErrUserNotFound = errors.New("target user not found")
 
 func (s *AddressBookService) Info(id string) *model.AddressBook {
 	p := &model.AddressBook{}
@@ -538,6 +539,31 @@ func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, 
 // the error — the batch contract is all-or-nothing.
 func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, requirePeerOwnership bool) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
+		// Issue #30 re-review 564f41f3 P2-4: verify INSIDE the transaction that
+		// every target user actually exists. The controllers only checked the user
+		// ID was non-zero, so a nonexistent target user - especially with the
+		// default collection (CollectionId=0), which skips the collection and
+		// device re-checks below - would otherwise create orphan address-book rows.
+		userIds := make([]uint, 0, len(abs))
+		seenUser := make(map[uint]bool, len(abs))
+		for _, ab := range abs {
+			if ab == nil || ab.UserId == 0 || seenUser[ab.UserId] {
+				continue
+			}
+			seenUser[ab.UserId] = true
+			userIds = append(userIds, ab.UserId)
+		}
+		if len(userIds) > 0 {
+			var ucount int64
+			if err := tx.Model(&model.User{}).
+				Where("id in ?", userIds).
+				Count(&ucount).Error; err != nil {
+				return err
+			}
+			if ucount != int64(len(userIds)) {
+				return ErrUserNotFound
+			}
+		}
 		for _, ab := range abs {
 			if ab == nil || ab.UserId == 0 {
 				continue

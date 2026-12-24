@@ -94,3 +94,32 @@ func TestCreateAddressBooksInTxReverifiesOwnership(t *testing.T) {
 		t.Fatalf("personal entry not created: count = %d", cnt)
 	}
 }
+
+// TestCreateAddressBooksInTxRequiresExistingTargetUser is a regression for
+// Issue #30 re-review 564f41f3 P2-4: the batch import must verify, INSIDE the
+// write transaction, that the target user actually exists. The controllers only
+// checked the user ID was non-zero, so a nonexistent target user - especially
+// with the default collection (CollectionId=0), which skips the collection and
+// device re-checks - would otherwise create orphan address-book rows.
+func TestCreateAddressBooksInTxRequiresExistingTargetUser(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_create_target_user?mode=memory&cache=shared")
+	if err := DB.AutoMigrate(&model.AddressBookCollection{}); err != nil {
+		t.Fatal(err)
+	}
+	as := &AddressBookService{}
+
+	// A non-zero but nonexistent target user with the DEFAULT collection
+	// (CollectionId=0) must be rejected - no orphan address-book row is written.
+	ghostUserId := uint(99999)
+	ab := &model.AddressBook{Id: "dev-ghost", UserId: ghostUserId, CollectionId: 0}
+	if err := as.CreateAddressBooksInTx([]*model.AddressBook{ab}, false); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("nonexistent target user: err = %v, want ErrUserNotFound", err)
+	}
+	var cnt int64
+	if err := DB.Model(&model.AddressBook{}).Where("id = ?", "dev-ghost").Count(&cnt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("orphan address-book row written for nonexistent user: count = %d", cnt)
+	}
+}

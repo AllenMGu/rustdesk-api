@@ -336,6 +336,13 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	// Issue #30 re-review 564f41f3 P2-4: the target user must actually exist, not
+	// merely have a non-zero ID. The in-transaction check in CreateAddressBooksInTx
+	// is authoritative; this pre-check fails fast.
+	if targetUser := service.AllService.UserService.InfoById(f.UserId); targetUser == nil || targetUser.Id == 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		return
+	}
 
 	if f.CollectionId != 0 {
 		collection := service.AllService.AddressBookService.CollectionInfoById(f.CollectionId)
