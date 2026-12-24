@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 )
 
@@ -517,13 +518,24 @@ func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, 
 	}
 	tagsv, _ := json.Marshal(tags)
 	return DB.Transaction(func(tx *gorm.DB) error {
-		var found int64
-		if err := tx.Model(&model.AddressBook{}).
+		// Issue #30 re-review 74288a16 P2-4: lock the target rows in a FIXED order
+		// (row_id ASC) before reading or updating them, so a concurrent
+		// delete/transfer cannot slip in between the existence check and the update
+		// on MySQL/PostgreSQL. SQLite serializes writers, so it skips the row lock
+		// and relies on the transaction. The locked set is verified complete; the
+		// update does not gate on RowsAffected, preserving the success semantics
+		// when the tag values are unchanged.
+		var rows []model.AddressBook
+		q := tx.Model(&model.AddressBook{}).
 			Where("row_id in ? AND user_id = ?", ids, userId).
-			Count(&found).Error; err != nil {
+			Order("row_id ASC")
+		if tx.Dialector.Name() != "sqlite" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Find(&rows).Error; err != nil {
 			return err
 		}
-		if found != int64(len(ids)) {
+		if len(rows) != len(ids) {
 			return ErrAddressBookNotFound
 		}
 		return tx.Model(&model.AddressBook{}).

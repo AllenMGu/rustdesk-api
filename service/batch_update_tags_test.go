@@ -91,7 +91,10 @@ func TestBatchUpdateTagsForUserVerifiesCompleteSet(t *testing.T) {
 	// (5) Mixed illegal id: 0 is illegal -> the WHOLE batch is rejected (even
 	// though 101 exists) and nothing is written. Issue #30 re-review 564f41f3
 	// P2-5: [101, 0] must not update only 101 while reporting success.
-	if err := as.BatchUpdateTagsForUser(user.Id, []uint{101, 0}, []string{"new"}); !errors.Is(err, ErrAddressBookNotFound) {
+	// Issue #30 re-review 74288a16 P2-4: use a tag value DIFFERENT from row 101's
+	// current value, so a write-then-error would actually change the stored tags
+	// and be caught below (re-using ["new"] would mask it).
+	if err := as.BatchUpdateTagsForUser(user.Id, []uint{101, 0}, []string{"reject-check"}); !errors.Is(err, ErrAddressBookNotFound) {
 		t.Fatalf("mixed illegal id: err = %v, want ErrAddressBookNotFound", err)
 	}
 	if got := tagsOf(101); got != `["new"]` {
