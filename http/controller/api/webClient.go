@@ -146,8 +146,28 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 		response.Error(c, err.Error())
 		return
 	}
+	// Issue #30 re-review 564f41f3 P2-6: load the shared-collection owners with
+	// the batch query that returns an error, instead of InfoById (which swallows
+	// a DB failure and would silently drop a shared collection whose owner could
+	// not be loaded). Only an owner confirmed absent is skipped; a read failure
+	// is propagated so a partial config is never returned as success.
+	ownerById := make(map[uint]*model.User)
+	if len(sharedCollections) > 0 {
+		ownerIds := make([]uint, 0, len(sharedCollections))
+		for _, collection := range sharedCollections {
+			ownerIds = append(ownerIds, collection.UserId)
+		}
+		owners, listErr := service.AllService.UserService.ListByIds(ownerIds)
+		if listErr != nil {
+			response.Error(c, listErr.Error())
+			return
+		}
+		for _, owner := range owners {
+			ownerById[owner.Id] = owner
+		}
+	}
 	for _, collection := range sharedCollections {
-		owner := service.AllService.UserService.InfoById(collection.UserId)
+		owner := ownerById[collection.UserId]
 		if owner == nil || owner.Id == 0 || owner.Id == u.Id {
 			continue
 		}
