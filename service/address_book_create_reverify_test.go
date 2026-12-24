@@ -123,3 +123,40 @@ func TestCreateAddressBooksInTxRequiresExistingTargetUser(t *testing.T) {
 		t.Fatalf("orphan address-book row written for nonexistent user: count = %d", cnt)
 	}
 }
+
+// TestCreateAddressBooksInTxUsesCurrentDeviceAttributes is a regression for
+// Issue #30 re-review 74288a16 P2-3: when a device is deleted and recreated
+// under the SAME id with different host info between the controller's read and
+// the write transaction, the in-transaction re-fetch must store the device's
+// CURRENT attributes, not the controller's stale snapshot.
+func TestCreateAddressBooksInTxUsesCurrentDeviceAttributes(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_create_current_attrs?mode=memory&cache=shared")
+	if err := DB.AutoMigrate(&model.AddressBookCollection{}); err != nil {
+		t.Fatal(err)
+	}
+	alice := model.User{Username: "alice-attrs", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&alice).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.Peer{Id: "dev-recreate", UserId: alice.Id, Hostname: "old-host"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The device is recreated under the same id with a NEW host before the write.
+	if err := DB.Model(&model.Peer{}).Where("id = ?", "dev-recreate").Update("hostname", "new-host").Error; err != nil {
+		t.Fatal(err)
+	}
+	as := &AddressBookService{}
+	// The controller's stale snapshot carries old-host; the transaction must
+	// re-fetch and store the device's current host.
+	stale := &model.AddressBook{Id: "dev-recreate", UserId: alice.Id, CollectionId: 0, Hostname: "old-host"}
+	if err := as.CreateAddressBooksInTx([]*model.AddressBook{stale}, true); err != nil {
+		t.Fatal(err)
+	}
+	var stored model.AddressBook
+	if err := DB.First(&stored, "id = ? AND user_id = ?", "dev-recreate", alice.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Hostname != "new-host" {
+		t.Fatalf("imported stale host %q; want the device's current host %q", stored.Hostname, "new-host")
+	}
+}

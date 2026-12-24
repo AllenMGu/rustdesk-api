@@ -17,6 +17,14 @@ func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
 	if err := DB.Create(&user).Error; err != nil {
 		t.Fatal(err)
 	}
+	// Issue #30 re-review 74288a16 P2-3: CreateAddressBooksInTx re-fetches the
+	// source device inside the transaction, so the batch's device IDs must resolve
+	// to real peer rows.
+	for _, pid := range []string{"ok-peer", "fail-peer", "other-peer"} {
+		if err := DB.Create(&model.Peer{Id: pid, UserId: user.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	peers := &AddressBookService{}
 
 	// 批次中途失败：fail-peer 的插入被触发器拒绝 → 整批回滚。

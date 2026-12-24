@@ -583,22 +583,27 @@ func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, re
 					return ErrAddressBookCollectionNotFound
 				}
 			}
-			// Issue #30 re-review bc961bc6 P2-5: for the personal import, re-verify
-			// INSIDE the transaction that each device (ab.Id) still belongs to the
-			// target user - a device transferred between the controller's read and
-			// this write is rejected, not imported from stale data. The admin import
-			// passes requirePeerOwnership=false (it may import other users' devices).
-			if requirePeerOwnership {
-				var pcount int64
-				if err := tx.Model(&model.Peer{}).
-					Where("id = ? AND user_id = ?", ab.Id, ab.UserId).
-					Count(&pcount).Error; err != nil {
-					return err
-				}
-				if pcount == 0 {
+			// Issue #30 re-review 74288a16 P2-3: re-fetch the source device INSIDE
+			// the transaction (by business id) so a device deleted / recreated /
+			// transferred between the controller's read and this write is rejected or
+			// imported with its CURRENT attributes instead of a stale host snapshot.
+			// Admin import (devices may belong to other users) only requires the
+			// device to exist; personal import additionally requires it to belong to
+			// the target user.
+			var peer model.Peer
+			if err := tx.Where("id = ?", ab.Id).First(&peer).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
 					return ErrPeerNotFound
 				}
+				return err
 			}
+			if requirePeerOwnership && peer.UserId != ab.UserId {
+				return ErrPeerNotFound
+			}
+			// Use the device's current attributes, not the controller's snapshot.
+			ab.Username = peer.Username
+			ab.Hostname = peer.Hostname
+			ab.Platform = s.PlatformFromOs(peer.Os)
 			var count int64
 			if err := tx.Model(&model.AddressBook{}).
 				Where("user_id = ? AND id = ? AND collection_id = ?", ab.UserId, ab.Id, ab.CollectionId).
