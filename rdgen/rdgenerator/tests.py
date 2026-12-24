@@ -1261,7 +1261,7 @@ class RecoverDispatchLostCommandTests(TestCase):
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"uuid": "some-other-build-uuid"},
+                    "inputs": {"build_uuid": "some-other-build-uuid"},
                 }
             if path.startswith("/actions/workflows"):
                 return {
@@ -1291,7 +1291,7 @@ class RecoverDispatchLostCommandTests(TestCase):
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"uuid": "lost-6"},
+                    "inputs": {"build_uuid": "lost-6"},
                 }
             if path.startswith("/actions/workflows"):
                 return {
@@ -1305,6 +1305,67 @@ class RecoverDispatchLostCommandTests(TestCase):
         call_command("recover_dispatch_lost", "--uuid", "lost-6", "--run-id", "999")
         task = GithubRun.objects.get(uuid="lost-6")
         self.assertEqual(999, task.github_run_id)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_without_build_uuid(self, request_json):
+        # Issue #30 re-review 564f41f3 P1-1: a run with no build_uuid input is
+        # NO evidence it belongs to this task - recovery must refuse rather than
+        # pass through. The old code read the wrong "uuid" field, so a missing
+        # identifier slipped through and could mis-bind a same-platform run.
+        GithubRun.objects.create(uuid="lost-7", status="dispatch_lost", platform="android")
+
+        def run_without_build_uuid(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "inputs": {"version": "1.0"},
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_without_build_uuid
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-7", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-7")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovery_surfaces_clear_hint_when_run_already_claimed(self, request_json):
+        # Issue #30 re-review 564f41f3 P1-1: run IDs are unique. When another
+        # task already claimed the candidate run, the re-link must surface a
+        # clear operational hint (CommandError) instead of a raw traceback.
+        GithubRun.objects.create(uuid="other-task", status="dispatching", github_run_id=999)
+        GithubRun.objects.create(uuid="lost-8", status="dispatch_lost", platform="android")
+
+        def run_inputs(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "inputs": {"build_uuid": "lost-8"},
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_inputs
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-8", "--run-id", "999")
 
     def test_unique_nonempty_github_run_id_is_enforced(self):
         # Issue #30 re-review bc961bc6 P1-2: run attribution - two tasks may not

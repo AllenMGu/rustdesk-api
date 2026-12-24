@@ -19,6 +19,7 @@ Usage:
 """
 import requests
 from django.core.management.base import BaseCommand, CommandError
+from django.db import IntegrityError
 from django.utils import timezone
 
 from rdgenerator.github_artifacts import _request_json
@@ -126,38 +127,56 @@ class Command(BaseCommand):
         except (requests.RequestException, ValueError) as exc:
             raise CommandError(f"could not verify run {run_id} on GitHub: {exc}")
         _verify_run_workflow(run, _workflow_file(task.platform))
-        # Issue #30 re-review bc961bc6 P1-2: also verify the run's BUILD uuid
-        # (the workflow_dispatch "uuid" input) matches this task. The platform
-        # check above only narrows the workflow; without this a run from a
-        # DIFFERENT build on the SAME platform could be mis-bound to this task.
+        # Issue #30 re-review bc961bc6 P1-2 + 564f41f3 P1-1: verify the run's
+        # BUILD uuid. The workflow_dispatch input is named "build_uuid" (see the
+        # views.py dispatch inputs + the generator-*.yml workflows), NOT "uuid";
+        # reading the wrong field let a missing identifier pass through and could
+        # mis-bind a same-platform run from another build. A missing/empty
+        # identifier is now treated as NO EVIDENCE and the re-link is refused.
         run_inputs = run.get("inputs")
-        if isinstance(run_inputs, dict):
-            run_uuid = run_inputs.get("uuid")
-            if (
-                run_uuid is not None
-                and str(run_uuid).strip().lower() != str(task.uuid).lower()
-            ):
-                raise CommandError(
-                    f"run {run_id} belongs to build {str(run_uuid).strip()!r}, "
-                    f"but this task's uuid is {task.uuid!r}; refusing to re-link "
-                    "(same-platform mis-binding)"
-                )
+        if not isinstance(run_inputs, dict):
+            raise CommandError(
+                f"run {run_id} returned no workflow inputs; cannot verify it "
+                "belongs to this task; refusing to re-link (no build_uuid evidence)"
+            )
+        run_uuid = run_inputs.get("build_uuid")
+        if run_uuid is None or not str(run_uuid).strip():
+            raise CommandError(
+                f"run {run_id} has no build_uuid input; cannot verify it belongs "
+                "to this task; refusing to re-link (no build_uuid evidence)"
+            )
+        if str(run_uuid).strip().lower() != str(task.uuid).lower():
+            raise CommandError(
+                f"run {run_id} belongs to build {str(run_uuid).strip()!r}, "
+                f"but this task's uuid is {task.uuid!r}; refusing to re-link "
+                "(same-platform mis-binding)"
+            )
         # Issue #30 re-review d2d12332 P1-3: conditional update — re-link only
         # while the task is still dispatch_lost with no run ID, so a concurrent
         # recovery or poll can neither overwrite this link nor claim the task
         # twice.
-        updated = GithubRun.objects.filter(
-            uuid=uuid, status="dispatch_lost", github_run_id__isnull=True
-        ).update(
-            github_run_id=run_id,
-            status=RECOVERED_STATUS,
-            last_error="",
-            # Issue #30 re-review d2d12332 P2-5: record the recovery time so the
-            # poller gives this task a bounded window from now instead of timing
-            # it out immediately on its (old) created_at.
-            recovered_at=timezone.now(),
-            updated_at=timezone.now(),
-        )
+        try:
+            updated = GithubRun.objects.filter(
+                uuid=uuid, status="dispatch_lost", github_run_id__isnull=True
+            ).update(
+                github_run_id=run_id,
+                status=RECOVERED_STATUS,
+                last_error="",
+                # Issue #30 re-review d2d12332 P2-5: record the recovery time so
+                # the poller gives this task a bounded window from now instead of
+                # timing it out immediately on its (old) created_at.
+                recovered_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+        except IntegrityError:
+            # Issue #30 re-review 564f41f3 P1-1: run IDs are unique, so this
+            # means another task already claimed it. Turn the constraint
+            # violation into an actionable hint instead of a raw traceback.
+            raise CommandError(
+                f"run {run_id} is already linked to another task (run IDs must "
+                "be unique); reload both tasks and verify by hand before "
+                "re-linking"
+            )
         if updated == 0:
             raise CommandError(
                 f"task {uuid} was claimed or changed concurrently; reload it and "
