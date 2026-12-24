@@ -418,7 +418,11 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 
 	allAbIds := make(map[uint]int) //用map去重，并保留最大Rule
 	allUserIds := make(map[uint]*model.User)
-	rules := service.AllService.AddressBookService.CollectionReadRules(user)
+	rules, err := service.AllService.AddressBookService.CollectionReadRules(user)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
 	for _, rule := range rules {
 		//先判断是否存在
 		r, ok := allAbIds[rule.CollectionId]
@@ -434,7 +438,11 @@ func (a *Ab) SharedProfiles(c *gin.Context) {
 
 	}
 	abids := utils.Keys(allAbIds)
-	collections := service.AllService.AddressBookService.ListCollectionByIds(abids)
+	collections, err := service.AllService.AddressBookService.ListCollectionByIds(abids)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
 
 	ids := utils.Keys(allUserIds)
 	allUsers := service.AllService.UserService.ListByIds(ids)

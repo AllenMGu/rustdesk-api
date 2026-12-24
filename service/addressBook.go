@@ -296,9 +296,13 @@ func (s *AddressBookService) ListCollection(page, pageSize uint, where func(tx *
 	tx.Find(&res.AddressBookCollection)
 	return
 }
-func (s *AddressBookService) ListCollectionByIds(ids []uint) (res []*model.AddressBookCollection) {
-	DB.Where("id in ?", ids).Find(&res)
-	return res
+func (s *AddressBookService) ListCollectionByIds(ids []uint) (res []*model.AddressBookCollection, err error) {
+	// Issue #30 re-review bc961bc6 P2-7: propagate a read failure instead of an
+	// empty collection set that would silently drop shared profiles.
+	if err = DB.Where("id in ?", ids).Find(&res).Error; err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func (s *AddressBookService) ListCollectionByUserId(userId uint) (res *model.AddressBookCollectionList) {
@@ -347,19 +351,25 @@ func (s *AddressBookService) CollectionInfoById(id uint) *model.AddressBookColle
 	return p
 }
 
-func (s *AddressBookService) CollectionReadRules(user *model.User) (res []*model.AddressBookCollectionRule) {
-	// personalRules
+func (s *AddressBookService) CollectionReadRules(user *model.User) (res []*model.AddressBookCollectionRule, err error) {
+	// Issue #30 re-review bc961bc6 P2-7: propagate a read failure instead of an
+	// empty rule set that would silently drop the user's shared collections.
 	var personalRules []*model.AddressBookCollectionRule
-	tx2 := DB.Model(&model.AddressBookCollectionRule{})
-	tx2.Where("type = ? and to_id = ? and rule > 0", model.ShareAddressBookRuleTypePersonal, user.Id).Find(&personalRules)
+	if err = DB.Model(&model.AddressBookCollectionRule{}).
+		Where("type = ? and to_id = ? and rule > 0", model.ShareAddressBookRuleTypePersonal, user.Id).
+		Find(&personalRules).Error; err != nil {
+		return nil, err
+	}
 	res = append(res, personalRules...)
 
-	//group
 	var groupRules []*model.AddressBookCollectionRule
-	tx3 := DB.Model(&model.AddressBookCollectionRule{})
-	tx3.Where("type = ? and to_id = ? and rule > 0", model.ShareAddressBookRuleTypeGroup, user.GroupId).Find(&groupRules)
+	if err = DB.Model(&model.AddressBookCollectionRule{}).
+		Where("type = ? and to_id = ? and rule > 0", model.ShareAddressBookRuleTypeGroup, user.GroupId).
+		Find(&groupRules).Error; err != nil {
+		return nil, err
+	}
 	res = append(res, groupRules...)
-	return
+	return res, nil
 }
 
 func (s *AddressBookService) UserMaxRule(user *model.User, uid, cid uint) int {

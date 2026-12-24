@@ -131,12 +131,22 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 	}
 
 	maxRules := map[uint]int{}
-	for _, rule := range service.AllService.AddressBookService.CollectionReadRules(u) {
+	readRules, err := service.AllService.AddressBookService.CollectionReadRules(u)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, rule := range readRules {
 		if rule.Rule > maxRules[rule.CollectionId] {
 			maxRules[rule.CollectionId] = rule.Rule
 		}
 	}
-	for _, collection := range service.AllService.AddressBookService.ListCollectionByIds(utils.Keys(maxRules)) {
+	sharedCollections, err := service.AllService.AddressBookService.ListCollectionByIds(utils.Keys(maxRules))
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, collection := range sharedCollections {
 		owner := service.AllService.UserService.InfoById(collection.UserId)
 		if owner == nil || owner.Id == 0 || owner.Id == u.Id {
 			continue
