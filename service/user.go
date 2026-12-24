@@ -226,9 +226,14 @@ func (us *UserService) ListDTO(page, pageSize uint, where func(tx *gorm.DB)) (re
 	return
 }
 
-func (us *UserService) ListByIds(ids []uint) (res []*model.User) {
-	DB.Where("id in ?", ids).Find(&res)
-	return res
+func (us *UserService) ListByIds(ids []uint) (res []*model.User, err error) {
+	// Issue #30 re-review bc961bc6 P2-7: propagate a read failure instead of an
+	// empty user set that would silently drop the shared collections whose owners
+	// could not be loaded.
+	if err = DB.Where("id in ?", ids).Find(&res).Error; err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // ListByGroupId 根据组id取用户列表
