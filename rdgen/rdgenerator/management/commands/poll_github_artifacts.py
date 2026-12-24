@@ -46,8 +46,15 @@ class Command(BaseCommand):
                         # conditional update — only if the run ID is STILL empty.
                         # A concurrent recovery that just re-linked a run must
                         # not be overwritten back to dispatch_lost.
-                        GithubRun.objects.filter(
-                            pk=github_run.pk, github_run_id__isnull=True
+                        # Issue #30 re-review 564f41f3 P2-3: also restrict the write-back to the
+                        # state this snapshot read (github_run.status), so a stale poll cannot
+                        # revert a state a concurrent dispatch just wrote (dispatching ->
+                        # dispatch_failed must not become dispatch_lost). The updated-row count is
+                        # checked: 0 means the row changed concurrently, so this snapshot is stale.
+                        updated = GithubRun.objects.filter(
+                            pk=github_run.pk,
+                            github_run_id__isnull=True,
+                            status=github_run.status,
                         ).update(
                             status="dispatch_lost",
                             last_error=(
@@ -56,6 +63,15 @@ class Command(BaseCommand):
                             ),
                             updated_at=timezone.now(),
                         )
+                        if updated == 0:
+                            # State changed concurrently (a dispatch wrote a newer status or a
+                            # recovery re-linked it); this stale snapshot must not overwrite it.
+                            self.stdout.write(
+                                self.style.WARNING(
+                                    "poll: stale dispatch-lost write skipped "
+                                    "(task state changed concurrently)"
+                                )
+                            )
                     continue
                 # Issue #30 re-review d2d12332 P2-5: measure the build timeout
                 # from the recovery time when the task was re-linked. A recovered

@@ -643,10 +643,20 @@ def generator_view(request):
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse({"error": f"Connection error: {str(e)}"}, status=500)
             if response.status_code != 200:
-                _mark_dispatch_failed(
-                    new_github_run,
-                    f"GitHub rejected the dispatch request (HTTP {response.status_code})",
-                )
+                # Issue #30 re-review 564f41f3 P2-3: a 5xx server/gateway error leaves the
+                # dispatch outcome UNKNOWN (GitHub may or may not have created the run), so
+                # record dispatch_lost (recoverable via recover_dispatch_lost) instead of the
+                # terminal dispatch_failed. An explicit client rejection (4xx) stays failed.
+                if response.status_code >= 500:
+                    _mark_dispatch_lost(
+                        new_github_run,
+                        f"GitHub server/gateway error (HTTP {response.status_code}); dispatch outcome unknown",
+                    )
+                else:
+                    _mark_dispatch_failed(
+                        new_github_run,
+                        f"GitHub rejected the dispatch request (HTTP {response.status_code})",
+                    )
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse(
                     {
@@ -659,9 +669,15 @@ def generator_view(request):
                 github_data = response.json()
             except ValueError:
                 github_data = {}
+            # Issue #30 re-review 564f41f3 P2-3: a 200 whose body is not a JSON object
+            # leaves the outcome UNKNOWN; treat it as a missing run ID below.
+            if not isinstance(github_data, dict):
+                github_data = {}
             new_github_run.github_run_id = github_data.get('workflow_run_id')
             if not new_github_run.github_run_id:
-                _mark_dispatch_failed(new_github_run, "GitHub did not return a workflow run ID")
+                # Issue #30 re-review 564f41f3 P2-3: the run may still exist, so record
+                # dispatch_lost (recoverable) instead of the terminal dispatch_failed.
+                _mark_dispatch_lost(new_github_run, "GitHub returned 200 without a workflow run ID; dispatch outcome unknown")
                 Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse(
                     {"error": "GitHub did not return a workflow run ID"},
