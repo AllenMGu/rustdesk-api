@@ -499,8 +499,14 @@ func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, 
 	seen := make(map[uint]bool, len(rowIds))
 	ids := make([]uint, 0, len(rowIds))
 	for _, id := range rowIds {
-		if id == 0 || seen[id] {
-			continue
+		if id == 0 {
+			// Issue #30 re-review 564f41f3 P2-5: an illegal id (0) rejects the whole
+			// batch instead of being silently dropped, so a request like [101, 0] can
+			// no longer update only 101 while reporting success.
+			return ErrAddressBookNotFound
+		}
+		if seen[id] {
+			continue // duplicate ids are collapsed, not illegal
 		}
 		seen[id] = true
 		ids = append(ids, id)
