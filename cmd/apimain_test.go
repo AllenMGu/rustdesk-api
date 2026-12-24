@@ -976,6 +976,92 @@ func TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly(t *testing.T) {
 	}
 }
 
+// TestMigrate245BackfillRequiresLegacyFlowAndValidEmail covers issue #30
+// re-review 564f41f3 P1-2: the 245 email backfill must ONLY fill a user's empty
+// email from a binding CONFIRMED to be the legacy Google email flow (op empty or
+// 'google') AND whose OpenId is a valid email. A custom-IdP op, a non-email
+// OpenId (OIDC sub), or a user with more than one candidate must be left
+// untouched (email stays empty) for manual review. Re-running the migration is
+// safe.
+func TestMigrate245BackfillRequiresLegacyFlowAndValidEmail(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_p12?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	mkUser := func(username string) uint {
+		u := model.User{Username: username, AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE, Email: ""}
+		if err := db.Create(&u).Error; err != nil {
+			t.Fatalf("seed user %s: %v", username, err)
+		}
+		return u.Id
+	}
+	// Case 1: custom-IdP op (NOT the legacy email flow) + non-email OpenId.
+	customUID := mkUser("custom-idp-user")
+	c1 := model.UserThird{UserId: customUID, UnionId: "c1-union", ThirdType: "google", OauthType: "", Op: "custom-idp"}
+	c1.OauthUser = model.OauthUser{OpenId: "subject-3"}
+	if err := db.Create(&c1).Error; err != nil {
+		t.Fatalf("seed custom-idp binding: %v", err)
+	}
+	// Case 2: legacy-flow op (empty) but a NON-EMAIL OpenId (OIDC sub).
+	nonEmailUID := mkUser("non-email-user")
+	c2 := model.UserThird{UserId: nonEmailUID, UnionId: "c2-union", ThirdType: "google", OauthType: "", Op: ""}
+	c2.OauthUser = model.OauthUser{OpenId: "subject-9"}
+	if err := db.Create(&c2).Error; err != nil {
+		t.Fatalf("seed non-email binding: %v", err)
+	}
+	// Case 3: a user with TWO legacy-flow candidates (ambiguous) -> untouched.
+	ambigUID := mkUser("ambiguous-user")
+	c3a := model.UserThird{UserId: ambigUID, UnionId: "c3a-union", ThirdType: "google", OauthType: "", Op: ""}
+	c3a.OauthUser = model.OauthUser{OpenId: "a@example.org"}
+	if err := db.Create(&c3a).Error; err != nil {
+		t.Fatalf("seed ambiguous binding a: %v", err)
+	}
+	c3b := model.UserThird{UserId: ambigUID, UnionId: "c3b-union", ThirdType: "google", OauthType: "", Op: ""}
+	c3b.OauthUser = model.OauthUser{OpenId: "b@example.org"}
+	if err := db.Create(&c3b).Error; err != nil {
+		t.Fatalf("seed ambiguous binding b: %v", err)
+	}
+	// Case 4: a genuine legacy-flow binding with a valid email -> backfilled.
+	legitUID := mkUser("legit-user")
+	c4 := model.UserThird{UserId: legitUID, UnionId: "c4-union", ThirdType: "google", OauthType: "", Op: ""}
+	c4.OauthUser = model.OauthUser{OpenId: "real@example.org"}
+	if err := db.Create(&c4).Error; err != nil {
+		t.Fatalf("seed legit binding: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+	// Duplicate run: re-running the migration must not fail or change results.
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274) rerun: %v", err)
+	}
+
+	emailOf := func(id uint) string {
+		var u model.User
+		if err := db.Where("id = ?", id).First(&u).Error; err != nil {
+			t.Fatalf("read user %d: %v", id, err)
+		}
+		return u.Email
+	}
+	if got := emailOf(customUID); got != "" {
+		t.Fatalf("custom-IdP binding must not backfill email: got %q, want empty", got)
+	}
+	if got := emailOf(nonEmailUID); got != "" {
+		t.Fatalf("non-email OpenId must not backfill email: got %q, want empty", got)
+	}
+	if got := emailOf(ambigUID); got != "" {
+		t.Fatalf("ambiguous user (multiple candidates) must not be backfilled: got %q, want empty", got)
+	}
+	if got := emailOf(legitUID); got != "real@example.org" {
+		t.Fatalf("legacy-flow valid email not backfilled: got %q, want real@example.org", got)
+	}
+}
+
 // TestMigrate245MixedFieldsPreserveOpAndSkipHybridEmail covers the two mixed-data
 // risks from issue #30 review bc961bc6 P1-1: (1) an already-set op (custom IdP)
 // must NOT be overwritten by third_type, and (2) a hybrid row that kept

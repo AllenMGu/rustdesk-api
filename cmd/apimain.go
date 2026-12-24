@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -467,15 +468,38 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 	if err := db.Where("third_type = ? AND (oauth_type = '' OR oauth_type IS NULL)", "google").Find(&uts).Error; err != nil {
 		return err
 	}
+	// Issue #30 re-review 564f41f3 P1-2: only backfill records CONFIRMED to be the
+	// legacy Google email flow AND whose OpenId is a valid email. A custom-IdP op
+	// is not the legacy flow; an OIDC sub (e.g. "subject-3") is not an email and
+	// must never land in users.email. Such rows, and users with more than one
+	// candidate, are left untouched + reported for manual review instead of guessed.
+	candidatesByUser := make(map[uint][]string)
 	for _, ut := range uts {
-		if ut.UserId > 0 && ut.OpenId != "" {
-			if err := db.Model(&model.User{}).
-				Where("id = ? AND (email = '' or email is null)", ut.UserId).
-				Update("email", ut.OpenId).Error; err != nil {
-				return err
-			}
+		if ut.UserId <= 0 || ut.OpenId == "" {
+			continue
+		}
+		if ut.Op != "" && ut.Op != "google" {
+			global.Logger.Warnf("user_thirds row for user %d has op=%q (not the legacy google email flow); email left untouched, review manually", ut.UserId, ut.Op)
+			continue
+		}
+		if _, err := mail.ParseAddress(ut.OpenId); err != nil {
+			global.Logger.Warnf("user_thirds row for user %d has a non-email OpenId; email left untouched, review manually", ut.UserId)
+			continue
+		}
+		candidatesByUser[ut.UserId] = append(candidatesByUser[ut.UserId], ut.OpenId)
+	}
+	for userId, emails := range candidatesByUser {
+		if len(emails) > 1 {
+			global.Logger.Warnf("user %d has %d candidate legacy-google emails; email left untouched, review manually", userId, len(emails))
+			continue
+		}
+		if err := db.Model(&model.User{}).
+			Where("id = ? AND (email = '' or email is null)", userId).
+			Update("email", emails[0]).Error; err != nil {
+			return err
 		}
 	}
+
 	var hybridUserThirds int64
 	if err := db.Raw("select count(*) from user_thirds where third_type = 'google' and oauth_type is not null and oauth_type != ''").Scan(&hybridUserThirds).Error; err != nil {
 		global.Logger.Warnf("legacy google hybrid-binding check skipped: %v", err)
