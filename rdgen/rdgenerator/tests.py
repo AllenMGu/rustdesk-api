@@ -513,7 +513,10 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
         result = self._post_generator(self.client)
         self.assertEqual(502, result.status_code)
         github_run = GithubRun.objects.get()
-        self.assertEqual("dispatch_failed", github_run.status)
+        # Issue #30 re-review 564f41f3 P2-3: a 200 without a workflow run ID is an
+        # UNKNOWN outcome (the run may still exist), so it is persisted as
+        # dispatch_lost (recoverable via recover_dispatch_lost), not dispatch_failed.
+        self.assertEqual("dispatch_lost", github_run.status)
         self.assertIn("workflow run ID", github_run.last_error)
 
     @patch("rdgenerator.views.requests.post")
