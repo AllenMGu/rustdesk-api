@@ -1168,10 +1168,16 @@ class RecoverDispatchLostCommandTests(TestCase):
     and duplicate-claim safety for the dispatch_lost recovery command."""
 
     @staticmethod
-    def _run_and_workflows(workflow_filename):
+    def _run_and_workflows(workflow_filename, build_uuid=None):
         def request_json(path):
             if path.startswith("/actions/runs/"):
-                return {"id": 999, "workflow_id": 42, "status": "completed"}
+                run = {"id": 999, "workflow_id": 42, "status": "completed"}
+                if build_uuid is not None:
+                    # Issue #30 re-review 564f41f3 P1-1: the recovery verifies the
+                    # run's build_uuid input; provide it so matching-build recovery
+                    # tests reach (and pass) that check.
+                    run["inputs"] = {"build_uuid": build_uuid}
+                return run
             if path.startswith("/actions/workflows"):
                 return {
                     "workflows": [
@@ -1200,7 +1206,9 @@ class RecoverDispatchLostCommandTests(TestCase):
     @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
     def test_recovers_dispatch_lost_task_with_matching_workflow(self, request_json):
         GithubRun.objects.create(uuid="lost-2", status="dispatch_lost", platform="android")
-        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        request_json.side_effect = self._run_and_workflows(
+            "generator-android.yml", build_uuid="lost-2"
+        )
         call_command("recover_dispatch_lost", "--uuid", "lost-2", "--run-id", "999")
         task = GithubRun.objects.get(uuid="lost-2")
         self.assertEqual(999, task.github_run_id)
@@ -1237,7 +1245,9 @@ class RecoverDispatchLostCommandTests(TestCase):
     @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
     def test_duplicate_claim_is_refused(self, request_json):
         GithubRun.objects.create(uuid="lost-4", status="dispatch_lost", platform="android")
-        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        request_json.side_effect = self._run_and_workflows(
+            "generator-android.yml", build_uuid="lost-4"
+        )
         call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "999")
         # A second claim must be refused: the task now carries a run ID and is no
         # longer dispatch_lost.
