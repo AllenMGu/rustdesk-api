@@ -76,6 +76,27 @@ class Command(BaseCommand):
             "--run-id", type=int, help="GitHub workflow run ID to link to the task."
         )
 
+    def _run_has_build_artifact(self, run_id, uuid):
+        # Issue #30 re-review 74288a16 P1: historical runs (dispatched before
+        # the run-name carried the build uuid) are verified via their artifacts,
+        # named with the exact build uuid. A missing/unreadable artifact list
+        # is no evidence.
+        try:
+            data = _request_json(f"/actions/runs/{run_id}/artifacts")
+        except (requests.RequestException, ValueError):
+            return False
+        artifacts = data.get("artifacts") if isinstance(data, dict) else None
+        if not isinstance(artifacts, list):
+            return False
+        needle = str(uuid).strip().lower()
+        if not needle:
+            return False
+        for art in artifacts:
+            name = str((art or {}).get("name") or "").lower()
+            if needle in name:
+                return True
+        return False
+
     def handle(self, *args, **options):
         if options.get("list"):
             # Issue #30 re-review d2d12332 P1-3: only tasks the poller has moved
@@ -127,29 +148,39 @@ class Command(BaseCommand):
         except (requests.RequestException, ValueError) as exc:
             raise CommandError(f"could not verify run {run_id} on GitHub: {exc}")
         _verify_run_workflow(run, _workflow_file(task.platform))
-        # Issue #30 re-review bc961bc6 P1-2 + 564f41f3 P1-1: verify the run's
-        # BUILD uuid. The workflow_dispatch input is named "build_uuid" (see the
-        # views.py dispatch inputs + the generator-*.yml workflows), NOT "uuid";
-        # reading the wrong field let a missing identifier pass through and could
-        # mis-bind a same-platform run from another build. A missing/empty
-        # identifier is now treated as NO EVIDENCE and the re-link is refused.
-        run_inputs = run.get("inputs")
-        if not isinstance(run_inputs, dict):
+        # Issue #30 re-review 74288a16 P1: the GitHub API workflow-run object does
+        # NOT expose the workflow_dispatch inputs (verified against real runs), so
+        # inputs.build_uuid is unavailable and the old check refused every real run.
+        # Verify build attribution from evidence the API DOES return: the run's
+        # display_title (the generator workflows now carry the build uuid in their
+        # run-name in a fixed '<name> - <uuid>' format) and, for historical runs
+        # dispatched before that change, the run's artifacts (named with the build
+        # uuid). Reject when neither carries this task's uuid, so a same-platform
+        # run from another build is still refused.
+        if str(run.get("event") or "") != "workflow_dispatch":
             raise CommandError(
-                f"run {run_id} returned no workflow inputs; cannot verify it "
-                "belongs to this task; refusing to re-link (no build_uuid evidence)"
+                f"run {run_id} is not a workflow_dispatch run; refusing to re-link"
             )
-        run_uuid = run_inputs.get("build_uuid")
-        if run_uuid is None or not str(run_uuid).strip():
+        task_uuid = str(task.uuid).strip().lower()
+        display_title = str(run.get("display_title") or "")
+        title_parts = display_title.rsplit(" - ", 1)
+        title_uuid = title_parts[-1].strip().lower() if len(title_parts) == 2 else ""
+        if title_uuid and title_uuid != task_uuid:
             raise CommandError(
-                f"run {run_id} has no build_uuid input; cannot verify it belongs "
-                "to this task; refusing to re-link (no build_uuid evidence)"
+                f"run {run_id} belongs to build {title_parts[-1].strip()!r} (its "
+                f"run-name display_title), but this task's uuid is {task.uuid!r}; "
+                "refusing to re-link (same-platform mis-binding)"
             )
-        if str(run_uuid).strip().lower() != str(task.uuid).lower():
+        build_verified = bool(title_uuid) and title_uuid == task_uuid
+        if not build_verified:
+            # No build uuid in the run-name (a historical run): fall back to the
+            # run's artifacts, which are named with the exact build uuid.
+            build_verified = self._run_has_build_artifact(run_id, task.uuid)
+        if not build_verified:
             raise CommandError(
-                f"run {run_id} belongs to build {str(run_uuid).strip()!r}, "
-                f"but this task's uuid is {task.uuid!r}; refusing to re-link "
-                "(same-platform mis-binding)"
+                f"run {run_id} carries no evidence of build {task.uuid!r} (no "
+                "matching run-name display_title or build artifact); refusing to "
+                "re-link (possible same-platform mis-binding)"
             )
         # Issue #30 re-review d2d12332 P1-3: conditional update — re-link only
         # while the task is still dispatch_lost with no run ID, so a concurrent

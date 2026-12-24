@@ -1174,12 +1174,17 @@ class RecoverDispatchLostCommandTests(TestCase):
     def _run_and_workflows(workflow_filename, build_uuid=None):
         def request_json(path):
             if path.startswith("/actions/runs/"):
-                run = {"id": 999, "workflow_id": 42, "status": "completed"}
+                run = {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
+                }
                 if build_uuid is not None:
-                    # Issue #30 re-review 564f41f3 P1-1: the recovery verifies the
-                    # run's build_uuid input; provide it so matching-build recovery
-                    # tests reach (and pass) that check.
-                    run["inputs"] = {"build_uuid": build_uuid}
+                    # Issue #30 re-review 74288a16 P1: the API run object has no
+                    # inputs; the build uuid rides in the run-name (display_title).
+                    run["display_title"] = f"Custom Client Generator - {build_uuid}"
                 return run
             if path.startswith("/actions/workflows"):
                 return {
@@ -1274,7 +1279,8 @@ class RecoverDispatchLostCommandTests(TestCase):
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"build_uuid": "some-other-build-uuid"},
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - some-other-build-uuid",
                 }
             if path.startswith("/actions/workflows"):
                 return {
@@ -1304,7 +1310,8 @@ class RecoverDispatchLostCommandTests(TestCase):
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"build_uuid": "lost-6"},
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - lost-6",
                 }
             if path.startswith("/actions/workflows"):
                 return {
@@ -1329,12 +1336,17 @@ class RecoverDispatchLostCommandTests(TestCase):
         GithubRun.objects.create(uuid="lost-7", status="dispatch_lost", platform="android")
 
         def run_without_build_uuid(path):
+            if path.endswith("/artifacts"):
+                # Issue #30 re-review 74288a16 P1: no build uuid in the run-name
+                # and no matching artifact -> no evidence -> refuse.
+                return {"artifacts": []}
             if path.startswith("/actions/runs/"):
                 return {
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"version": "1.0"},
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
                 }
             if path.startswith("/actions/workflows"):
                 return {
@@ -1353,6 +1365,40 @@ class RecoverDispatchLostCommandTests(TestCase):
 
     @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
     @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_historical_run_via_matching_artifact(self, request_json):
+        # Issue #30 re-review 74288a16 P1: a historical run (dispatched before the
+        # run-name carried the build uuid) has no build uuid in its display_title,
+        # but its completed artifacts are named with the exact build uuid. Recovery
+        # uses the artifact match as supplementary evidence and re-links.
+        GithubRun.objects.create(uuid="lost-9", status="dispatch_lost", platform="android")
+
+        def run_with_matching_artifact(path):
+            if path.endswith("/artifacts"):
+                return {"artifacts": [{"name": "rdgen-lost-9-android-x86_64"}]}
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_matching_artifact
+        call_command("recover_dispatch_lost", "--uuid", "lost-9", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-9")
+        self.assertEqual(999, task.github_run_id)
+        self.assertEqual("dispatching", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
     def test_recovery_surfaces_clear_hint_when_run_already_claimed(self, request_json):
         # Issue #30 re-review 564f41f3 P1-1: run IDs are unique. When another
         # task already claimed the candidate run, the re-link must surface a
@@ -1366,7 +1412,8 @@ class RecoverDispatchLostCommandTests(TestCase):
                     "id": 999,
                     "workflow_id": 42,
                     "status": "completed",
-                    "inputs": {"build_uuid": "lost-8"},
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - lost-8",
                 }
             if path.startswith("/actions/workflows"):
                 return {

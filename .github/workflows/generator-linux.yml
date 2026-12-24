@@ -1,5 +1,5 @@
 name: Custom Linux Client Generator
-run-name: Custom Linux Client Generator
+run-name: Custom Linux Client Generator - ${{ inputs.build_uuid }}
 on: 
   workflow_dispatch:
     inputs:
