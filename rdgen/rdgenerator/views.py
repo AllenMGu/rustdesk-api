@@ -327,10 +327,21 @@ def _mark_dispatch_failed(gh_run, message):
     Failed dispatches must leave a trace: the task row already exists before
     the workflow is triggered, so the failure is recorded on it instead of
     vanishing with the HTTP response.
+
+    Issue #30 re-review 74288a16 P2-2: conditional update - only write while the
+    task is still dispatching with NO run ID, so a late write-back cannot clobber
+    a task that was already recovered/claimed (re-linked to a run). On a miss,
+    re-read so the in-memory object reflects the authoritative claimed result.
     """
-    gh_run.status = "dispatch_failed"
-    gh_run.last_error = str(message)[:2000]
-    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+    updated = GithubRun.objects.filter(
+        pk=gh_run.pk, status="dispatching", github_run_id__isnull=True
+    ).update(
+        status="dispatch_failed",
+        last_error=str(message)[:2000],
+        updated_at=timezone.now(),
+    )
+    if not updated:
+        gh_run.refresh_from_db()
 
 
 def _mark_dispatch_lost(gh_run, message):
@@ -338,10 +349,24 @@ def _mark_dispatch_lost(gh_run, message):
     (e.g. a connection error / timeout - GitHub may or may not have received the
     request) is recorded as dispatch_lost, which recover_dispatch_lost can
     reconcile against the real workflow run. This is distinct from an explicit
-    GitHub rejection, which stays the terminal dispatch_failed."""
-    gh_run.status = "dispatch_lost"
-    gh_run.last_error = str(message)[:2000]
-    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+    GitHub rejection, which stays the terminal dispatch_failed.
+
+    Issue #30 re-review 74288a16 P2-2: conditional update - only write while the
+    task is still dispatching with NO run ID, so a late write-back cannot clobber
+    a task that was already recovered/claimed (re-linked to a run); such a task
+    would otherwise be stranded as dispatch_lost-with-run-id (excluded from
+    polling and rejected by recovery). On a miss, re-read to keep the claimed
+    result.
+    """
+    updated = GithubRun.objects.filter(
+        pk=gh_run.pk, status="dispatching", github_run_id__isnull=True
+    ).update(
+        status="dispatch_lost",
+        last_error=str(message)[:2000],
+        updated_at=timezone.now(),
+    )
+    if not updated:
+        gh_run.refresh_from_db()
 
 
 def _mark_prepare_failed(gh_run, message):
@@ -647,17 +672,29 @@ def generator_view(request):
                 # dispatch outcome UNKNOWN (GitHub may or may not have created the run), so
                 # record dispatch_lost (recoverable via recover_dispatch_lost) instead of the
                 # terminal dispatch_failed. An explicit client rejection (4xx) stays failed.
+                Path(zip_path).unlink(missing_ok=True)
                 if response.status_code >= 500:
                     _mark_dispatch_lost(
                         new_github_run,
                         f"GitHub server/gateway error (HTTP {response.status_code}); dispatch outcome unknown",
                     )
-                else:
-                    _mark_dispatch_failed(
-                        new_github_run,
-                        f"GitHub rejected the dispatch request (HTTP {response.status_code})",
+                    # Issue #30 re-review 74288a16 P2-2: the outcome is UNKNOWN (not an
+                    # explicit rejection); say so + return the task uuid and recorded status
+                    # so the caller does not blindly re-dispatch a task that may already
+                    # exist on GitHub.
+                    return JsonResponse(
+                        {
+                            "error": "GitHub dispatch outcome unknown (server/gateway error); recorded as dispatch_lost and recoverable - do not re-dispatch blindly",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                            "github_status": response.status_code,
+                        },
+                        status=502,
                     )
-                Path(zip_path).unlink(missing_ok=True)
+                _mark_dispatch_failed(
+                    new_github_run,
+                    f"GitHub rejected the dispatch request (HTTP {response.status_code})",
+                )
                 return JsonResponse(
                     {
                         "error": "GitHub rejected the start request",
@@ -673,8 +710,8 @@ def generator_view(request):
             # leaves the outcome UNKNOWN; treat it as a missing run ID below.
             if not isinstance(github_data, dict):
                 github_data = {}
-            new_github_run.github_run_id = github_data.get('workflow_run_id')
-            if not new_github_run.github_run_id:
+            run_id = github_data.get('workflow_run_id')
+            if not run_id:
                 # Issue #30 re-review 564f41f3 P2-3: the run may still exist, so record
                 # dispatch_lost (recoverable) instead of the terminal dispatch_failed.
                 _mark_dispatch_lost(new_github_run, "GitHub returned 200 without a workflow run ID; dispatch outcome unknown")
@@ -683,8 +720,22 @@ def generator_view(request):
                     {"error": "GitHub did not return a workflow run ID"},
                     status=502,
                 )
-            new_github_run.status = "in_progress"
-            new_github_run.save(update_fields=["github_run_id", "status", "updated_at"])
+            # Issue #30 re-review 74288a16 P2-2: conditional claim - only attach the run
+            # while the task is still dispatching with no run ID, so a late success
+            # write-back cannot clobber a concurrently recovered/claimed task.
+            claimed = GithubRun.objects.filter(
+                pk=new_github_run.pk, status="dispatching", github_run_id__isnull=True
+            ).update(
+                github_run_id=run_id,
+                status="in_progress",
+                updated_at=timezone.now(),
+            )
+            if claimed:
+                new_github_run.github_run_id = run_id
+                new_github_run.status = "in_progress"
+            else:
+                new_github_run.refresh_from_db()
+            Path(zip_path).unlink(missing_ok=True)
             Path(zip_path).unlink(missing_ok=True)
 
             if is_json:
