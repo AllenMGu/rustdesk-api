@@ -670,6 +670,19 @@ def generator_view(request):
             except Exception as e:
                 _mark_dispatch_lost(new_github_run, f"Connection error: {e}")
                 Path(zip_path).unlink(missing_ok=True)
+                # Issue #30 re-review 9ce416e7 P3: prefer the ALREADY-BOUND result
+                # when this task already has a run (the conditional dispatch_lost
+                # update missed); a connection error does not unbind it.
+                if new_github_run.github_run_id is not None:
+                    return JsonResponse(
+                        {
+                            "error": f"Connection error: {str(e)}; the task is already bound to workflow run {new_github_run.github_run_id}, which this error does not change",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                            "workflow_run_id": new_github_run.github_run_id,
+                        },
+                        status=200,
+                    )
                 # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
                 # persisted status so the caller does not blindly re-dispatch a
                 # task whose outcome is unknown.
@@ -692,6 +705,22 @@ def generator_view(request):
                         new_github_run,
                         f"GitHub server/gateway error (HTTP {response.status_code}); dispatch outcome unknown",
                     )
+                    # Issue #30 re-review 9ce416e7 P3: after the re-read, prefer the
+                    # ALREADY-BOUND result when this task already has a run (the
+                    # conditional dispatch_lost update missed because the task was
+                    # bound/claimed concurrently) — a bound task is NOT "recorded as
+                    # dispatch_lost", so report the bound run instead.
+                    if new_github_run.github_run_id is not None:
+                        return JsonResponse(
+                            {
+                                "error": f"GitHub server/gateway error (HTTP {response.status_code}); the task is already bound to workflow run {new_github_run.github_run_id}, which this 5xx response does not change",
+                                "uuid": new_github_run.uuid,
+                                "status": new_github_run.status,
+                                "workflow_run_id": new_github_run.github_run_id,
+                                "github_status": response.status_code,
+                            },
+                            status=200,
+                        )
                     # Issue #30 re-review 74288a16 P2-2: the outcome is UNKNOWN (not an
                     # explicit rejection); say so + return the task uuid and recorded status
                     # so the caller does not blindly re-dispatch a task that may already
@@ -758,6 +787,10 @@ def generator_view(request):
                     ).update(
                         github_run_id=run_id,
                         status="in_progress",
+                        # Issue #30 re-review 9ce416e7 P3: a late success taking over
+                        # an unbound dispatch_lost task clears the stale "outcome
+                        # unknown" error — the run is now bound, the outcome known.
+                        last_error="",
                         updated_at=timezone.now(),
                     )
             except IntegrityError:
@@ -822,7 +855,11 @@ def generator_view(request):
                     },
                     status=202,
                 )
-            return render(request, 'waiting.html', {'filename':filename, 'uuid':myuuid, 'status':"dispatching", 'platform':platform, 'log_url': github_data.get('html_url')})
+            # Issue #30 re-review 9ce416e7 P3: render the FINALLY persisted state
+            # (via the shared state renderer) instead of a hardcoded "dispatching"
+            # + the (possibly late/mismatched) github payload's log link — an
+            # already-bound task must show its bound run, not a stale waiting page.
+            return _render_build_state(request, new_github_run, filename, platform)
         elif is_json:
             return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
     else:

@@ -685,6 +685,63 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_late_5xx_after_binding_reports_bound_result(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P3: the task is already bound to run 82
+        # (claimed/recovered concurrently) when a LATE 503 arrives. The response
+        # must report the bound result — NOT "recorded as dispatch_lost" — because
+        # the conditional dispatch_lost update missed (the task was already bound).
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the task being bound to run 82 while the dispatch is in flight.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(github_run_id=82, status="in_progress")
+            return Mock(status_code=503)
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(200, result.status_code, result.content)
+        body = json.loads(result.content)
+        self.assertEqual(82, body["workflow_run_id"])
+        self.assertEqual("in_progress", body["status"])
+        self.assertNotIn("dispatch_lost", body["error"])
+        # The DB keeps run 82 (the 5xx neither unbound nor marked it lost).
+        github_run = GithubRun.objects.get()
+        self.assertEqual(82, github_run.github_run_id)
+        self.assertEqual("in_progress", github_run.status)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_taking_over_lost_task_clears_last_error(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P3: a late success taking over an unbound
+        # dispatch_lost task clears the stale "outcome unknown" last_error — the
+        # run is now bound and the outcome is known.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the poller having marked the task lost WITH a stale error.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(status="dispatch_lost", last_error="dispatch outcome unknown")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 555,
+                "html_url": "https://github.com/x/y/actions/runs/555",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(555, github_run.github_run_id)
+        # The stale last_error is cleared.
+        self.assertEqual("", github_run.last_error)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_idempotent_replay_returns_existing_task_without_redispatch(
         self, upload_input_blob, post
     ):
