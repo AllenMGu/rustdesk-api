@@ -482,11 +482,15 @@ func legacyOAuthTypeMigration(db *gorm.DB) error {
 			global.Logger.Warnf("user_thirds row for user %d has op=%q (not the legacy google email flow); email left untouched, review manually", ut.UserId, ut.Op)
 			continue
 		}
-		if _, err := mail.ParseAddress(ut.OpenId); err != nil {
+		addr, err := mail.ParseAddress(ut.OpenId)
+		if err != nil {
 			global.Logger.Warnf("user_thirds row for user %d has a non-email OpenId; email left untouched, review manually", ut.UserId)
 			continue
 		}
-		candidatesByUser[ut.UserId] = append(candidatesByUser[ut.UserId], ut.OpenId)
+		// Issue #30 re-review 74288a16: store the PARSED bare email, not the raw
+		// OpenId. ParseAddress accepts display-name forms ("Name <a@b.c>"); only a
+		// bare address is ever written to users.email, so any display name is stripped.
+		candidatesByUser[ut.UserId] = append(candidatesByUser[ut.UserId], addr.Address)
 	}
 	for userId, emails := range candidatesByUser {
 		if len(emails) > 1 {
