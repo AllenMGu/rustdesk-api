@@ -544,18 +544,124 @@ func (s *AddressBookService) BatchUpdateTagsForUser(userId uint, rowIds []uint, 
 	})
 }
 
-// CreateAddressBooksInTx creates the given address books in one transaction
-// (Issue #30 finding 22): entries that already exist for the same
-// user/id/collection are skipped (idempotent), any database error fails the
-// whole batch, and no partial state is ever committed. Callers must propagate
-// the error — the batch contract is all-or-nothing.
-func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, requirePeerOwnership bool) error {
+// PeerImportRequest describes a batch of devices imported into the target
+// user's address book. PeerRowIds are the peers' PRIMARY keys exactly as
+// selected by the controller. Issue #30 re-review 04dcf086 P2-2: the service
+// re-locks THOSE rows inside the write transaction (fixed row_id order), so a
+// device deleted / recreated / transferred between the controller's read and
+// this write is rejected instead of silently importing a different record that
+// happens to share a business id.
+type PeerImportRequest struct {
+	PeerRowIds   []uint
+	UserId       uint // target address-book owner
+	CollectionId uint
+	Tags         []byte
+}
+
+// CreatePeerImportedAddressBooksInTx imports devices selected by their peer
+// PRIMARY keys, all-or-nothing (Issue #30 finding 22). requirePeerOwnership:
+// a personal import requires every device to belong to the target user; an
+// admin import allows any owner. Inside the transaction the selected peer rows
+// are locked in fixed (row_id ASC) order, the locked set is verified complete,
+// ownership is checked, and the entries are built from the locked rows' CURRENT
+// attributes. An invalid selection (deleted row, transferred device, foreign
+// collection, missing target user) rejects the WHOLE batch with zero writes;
+// entries that already exist are skipped idempotently.
+func (s *AddressBookService) CreatePeerImportedAddressBooksInTx(req PeerImportRequest, requirePeerOwnership bool) error {
+	ids := make([]uint, 0, len(req.PeerRowIds))
+	seen := make(map[uint]bool, len(req.PeerRowIds))
+	for _, id := range req.PeerRowIds {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return ErrPeerNotFound
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		// Issue #30 re-review 564f41f3 P2-4: verify INSIDE the transaction that
-		// every target user actually exists. The controllers only checked the user
-		// ID was non-zero, so a nonexistent target user - especially with the
-		// default collection (CollectionId=0), which skips the collection and
-		// device re-checks below - would otherwise create orphan address-book rows.
+		// The target user must exist (orphan-row guard, 564f41f3 P2-4).
+		var ucount int64
+		if err := tx.Model(&model.User{}).Where("id = ?", req.UserId).Count(&ucount).Error; err != nil {
+			return err
+		}
+		if ucount == 0 {
+			return ErrUserNotFound
+		}
+		// The collection (when set) must belong to the target user (bc961bc6 P2-5).
+		if req.CollectionId != 0 {
+			var ccount int64
+			if err := tx.Model(&model.AddressBookCollection{}).
+				Where("id = ? AND user_id = ?", req.CollectionId, req.UserId).
+				Count(&ccount).Error; err != nil {
+				return err
+			}
+			if ccount == 0 {
+				return ErrAddressBookCollectionNotFound
+			}
+		}
+		// Lock the SELECTED peer rows in a FIXED order and verify the set is
+		// complete: a row deleted between the read and this write makes the
+		// locked set short, rejecting the batch instead of importing a
+		// same-business-id look-alike (04dcf086 P2-2).
+		var peers []model.Peer
+		q := tx.Model(&model.Peer{}).
+			Where("row_id in ?", ids).
+			Order("row_id ASC")
+		if tx.Dialector.Name() != "sqlite" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Find(&peers).Error; err != nil {
+			return err
+		}
+		if len(peers) != len(ids) {
+			return ErrPeerNotFound
+		}
+		// Personal import: every device must STILL belong to the target user.
+		if requirePeerOwnership {
+			for i := range peers {
+				if peers[i].UserId != req.UserId {
+					return ErrPeerNotFound
+				}
+			}
+		}
+		// Build the entries from the LOCKED rows' current attributes; existing
+		// entries are skipped idempotently; any error rolls back the batch.
+		for i := range peers {
+			ab := s.FromPeer(&peers[i])
+			ab.UserId = req.UserId // target owner (an admin import may cross users)
+			ab.CollectionId = req.CollectionId
+			ab.Tags = req.Tags
+			var count int64
+			if err := tx.Model(&model.AddressBook{}).
+				Where("user_id = ? AND id = ? AND collection_id = ?", ab.UserId, ab.Id, ab.CollectionId).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				continue
+			}
+			if err := tx.Create(ab).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// CreateAddressBooksManualInTx creates manually-entered address-book rows (the
+// admin batch-create form), all-or-nothing (Issue #30 finding 22): entries that
+// already exist for the same user/id/collection are skipped (idempotent), any
+// database error fails the whole batch, and no partial state is ever committed.
+// NO device is involved and the entries' own fields are authoritative — the
+// peer re-fetch that protects device imports must NOT apply here (Issue #30
+// re-review 04dcf086 P2-1: requiring a Peer for manual creation rejected
+// unregistered ids with ErrPeerNotFound and overwrote hand-entered
+// username/hostname/platform from an unrelated device row). The target-user and
+// collection verification, idempotent dedupe, and transaction are kept.
+func (s *AddressBookService) CreateAddressBooksManualInTx(abs []*model.AddressBook) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
 		userIds := make([]uint, 0, len(abs))
 		seenUser := make(map[uint]bool, len(abs))
 		for _, ab := range abs {
@@ -580,10 +686,6 @@ func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, re
 			if ab == nil || ab.UserId == 0 {
 				continue
 			}
-			// Issue #30 re-review bc961bc6 P2-5: re-verify INSIDE the transaction that
-			// the collection (when set) still belongs to the target user. The
-			// controller's pre-check goes stale if the collection is deleted or
-			// reassigned between the read and this write.
 			if ab.CollectionId != 0 {
 				var ccount int64
 				if err := tx.Model(&model.AddressBookCollection{}).
@@ -595,27 +697,6 @@ func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, re
 					return ErrAddressBookCollectionNotFound
 				}
 			}
-			// Issue #30 re-review 74288a16 P2-3: re-fetch the source device INSIDE
-			// the transaction (by business id) so a device deleted / recreated /
-			// transferred between the controller's read and this write is rejected or
-			// imported with its CURRENT attributes instead of a stale host snapshot.
-			// Admin import (devices may belong to other users) only requires the
-			// device to exist; personal import additionally requires it to belong to
-			// the target user.
-			var peer model.Peer
-			if err := tx.Where("id = ?", ab.Id).First(&peer).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrPeerNotFound
-				}
-				return err
-			}
-			if requirePeerOwnership && peer.UserId != ab.UserId {
-				return ErrPeerNotFound
-			}
-			// Use the device's current attributes, not the controller's snapshot.
-			ab.Username = peer.Username
-			ab.Hostname = peer.Hostname
-			ab.Platform = s.PlatformFromOs(peer.Os)
 			var count int64
 			if err := tx.Model(&model.AddressBook{}).
 				Where("user_id = ? AND id = ? AND collection_id = ?", ab.UserId, ab.Id, ab.CollectionId).
@@ -623,7 +704,6 @@ func (s *AddressBookService) CreateAddressBooksInTx(abs []*model.AddressBook, re
 				return err
 			}
 			if count > 0 {
-				// Already present: skip idempotently.
 				continue
 			}
 			if err := tx.Create(ab).Error; err != nil {

@@ -7,7 +7,6 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
-	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 )
@@ -257,19 +256,22 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 
 	tags, _ := json.Marshal(f.Tags)
-	abs := make([]*model.AddressBook, 0, len(peers))
-	for _, peer := range peers {
-		ab := service.AllService.AddressBookService.FromPeer(peer)
-		ab.Tags = tags
-		ab.CollectionId = f.CollectionId
-		ab.UserId = u.Id
-		abs = append(abs, ab)
+	// Issue #30 re-review 04dcf086 P2-2: pass the selected peer PRIMARY keys;
+	// the service re-locks those exact rows inside the write transaction (fixed
+	// order), verifies personal ownership, and builds the entries from the
+	// locked rows' CURRENT attributes — a deleted / recreated / transferred
+	// device is rejected instead of importing a same-business-id look-alike.
+	req := service.PeerImportRequest{
+		PeerRowIds:   uniquePeerIds,
+		UserId:       u.Id,
+		CollectionId: f.CollectionId,
+		Tags:         tags,
 	}
 	// Issue #30 re-review 3d77c1f8 #22: all-or-nothing transactional creation
 	// with error propagation (the old loop discarded Create errors, so a
 	// per-item failure could leave a partial import). Existing entries are
 	// skipped idempotently inside the transaction.
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs, true); err != nil {
+	if err := service.AllService.AddressBookService.CreatePeerImportedAddressBooksInTx(req, true); err != nil {
 		// Issue #30 re-review bc961bc6 P2-5: an in-transaction re-verification
 		// failure (device transferred away, or collection no longer owned) rejected
 		// the batch - report it as not-found rather than a generic failure.

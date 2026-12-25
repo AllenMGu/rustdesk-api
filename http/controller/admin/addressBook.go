@@ -7,7 +7,6 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
-	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 	"strconv"
@@ -140,7 +139,9 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 	// transaction, existing entries skipped idempotently, and every database
 	// error propagated instead of ignored (the old loop discarded Create
 	// errors and reported success even on partial failure).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(ts, false); err != nil {
+	// Issue #30 re-review 04dcf086 P2-1: manual creation has NO device — use
+	// the manual path (no Peer requirement, hand-entered fields kept as-is).
+	if err := service.AllService.AddressBookService.CreateAddressBooksManualInTx(ts); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
@@ -390,17 +391,20 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 	}
 
 	tags, _ := json.Marshal(f.Tags)
-	abs := make([]*model.AddressBook, 0, len(peers))
-	for _, peer := range peers {
-		ab := service.AllService.AddressBookService.FromPeer(peer)
-		ab.Tags = tags
-		ab.CollectionId = f.CollectionId
-		ab.UserId = f.UserId
-		abs = append(abs, ab)
+	// Issue #30 re-review 04dcf086 P2-2: pass the selected peer PRIMARY keys;
+	// the service re-locks those exact rows in fixed order inside the write
+	// transaction and builds the entries from their CURRENT attributes, so a
+	// deleted / recreated / transferred device is rejected instead of importing
+	// a same-business-id look-alike.
+	req := service.PeerImportRequest{
+		PeerRowIds:   uniquePeerIds,
+		UserId:       f.UserId,
+		CollectionId: f.CollectionId,
+		Tags:         tags,
 	}
 	// Issue #30 finding 22: all-or-nothing transactional creation with error
 	// propagation (the old loop discarded Create errors).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs, false); err != nil {
+	if err := service.AllService.AddressBookService.CreatePeerImportedAddressBooksInTx(req, false); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
