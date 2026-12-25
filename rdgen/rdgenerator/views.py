@@ -373,6 +373,32 @@ def _mark_dispatch_lost(gh_run, message):
     gh_run.refresh_from_db()
 
 
+def _dispatch_result_response(gh_run, myuuid, full_url):
+    """Issue #30 re-review 31179b34 P3-3: build the dispatch result response from
+    the FINALLY persisted record. Every late-response branch must report the task's
+    persisted state, so an already-bound task always reports its bound run (202 +
+    run id + log link) instead of a contradictory error (e.g. a 502/409 carrying an
+    in_progress status and no run id).
+    """
+    persisted_run_id = gh_run.github_run_id
+    log_url = ""
+    if persisted_run_id:
+        log_url = (
+            f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
+            f"/actions/runs/{persisted_run_id}"
+        )
+    return JsonResponse(
+        {
+            "uuid": myuuid,
+            "status": gh_run.status,
+            "workflow_run_id": persisted_run_id,
+            "log_url": log_url,
+            "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
+        },
+        status=202,
+    )
+
+
 def _mark_prepare_failed(gh_run, message):
     """Persist a terminal state for a preparation failure (Issue #30 re-review
     P1-1). The task row is created before the uuid-scoped image/zip/upload
@@ -759,6 +785,12 @@ def generator_view(request):
                 # dispatch_lost (recoverable) instead of the terminal dispatch_failed.
                 _mark_dispatch_lost(new_github_run, "GitHub returned 200 without a workflow run ID; dispatch outcome unknown")
                 Path(zip_path).unlink(missing_ok=True)
+                # Issue #30 re-review 31179b34 P3-3: generate the response from the
+                # FINALLY persisted record. If the task was ALREADY bound (the
+                # conditional dispatch_lost update missed), report the bound result —
+                # not a 502 "missing run ID" carrying an in_progress status + no id.
+                if new_github_run.github_run_id is not None:
+                    return _dispatch_result_response(new_github_run, myuuid, full_url)
                 # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
                 # persisted status (the outcome is unknown, not a clean failure).
                 return JsonResponse(
@@ -794,15 +826,22 @@ def generator_view(request):
                         updated_at=timezone.now(),
                     )
             except IntegrityError:
-                # Issue #30 re-review 9ce416e7 P2-3: the unique constraint rejected
-                # this run ID — ANOTHER task already claims it. Re-read THIS task:
-                # the claim filter required run_id IS NULL, so it is still unbound.
-                # Record a recoverable state + reason and return a clear conflict
-                # response (uuid + actual status) instead of a 202 success carrying
-                # an empty ID. Any OTHER database error is NOT caught here and
-                # propagates as usual.
+                # Issue #30 re-review 31179b34 P3-2/P3-3: re-read and DISTINGUISH:
+                #  * this task already has a binding (recovery completed between
+                #    reads) -> fall through and report the persisted (bound) result;
+                #  * another task CONFIRMABLY holds this run ID -> record a
+                #    recoverable dispatch_lost + return a 409 conflict (uuid +
+                #    actual status); if recovery completes between the reads the
+                #    task ends up bound and the bound result is reported instead;
+                #  * no other task holds the run ID (a DIFFERENT integrity error,
+                #    e.g. a trigger) -> re-raise so the real DB error surfaces,
+                #    instead of a bogus 409.
                 new_github_run.refresh_from_db()
-                if new_github_run.github_run_id is None:
+                if new_github_run.github_run_id is not None:
+                    pass  # already bound — fall through to the unified response
+                elif GithubRun.objects.filter(github_run_id=run_id).exclude(
+                    pk=new_github_run.pk
+                ).exists():
                     GithubRun.objects.filter(
                         pk=new_github_run.pk,
                         status__in=["dispatching", "dispatch_lost"],
@@ -816,17 +855,23 @@ def generator_view(request):
                         updated_at=timezone.now(),
                     )
                     new_github_run.refresh_from_db()
-                    Path(zip_path).unlink(missing_ok=True)
-                    return JsonResponse(
-                        {
-                            "error": f"workflow run {run_id} is already claimed by another task",
-                            "uuid": new_github_run.uuid,
-                            "status": new_github_run.status,
-                        },
-                        status=409,
-                    )
-                # Defensive: this task somehow already has a binding — fall through
-                # so the response below reports the persisted (bound) run.
+                    if new_github_run.github_run_id is None:
+                        # Still unbound after the recoverable mark -> a real conflict.
+                        Path(zip_path).unlink(missing_ok=True)
+                        return JsonResponse(
+                            {
+                                "error": f"workflow run {run_id} is already claimed by another task",
+                                "uuid": new_github_run.uuid,
+                                "status": new_github_run.status,
+                            },
+                            status=409,
+                        )
+                    # Recovery completed between the reads — the task is now bound;
+                    # fall through to report the bound result (not a stale 409).
+                else:
+                    # Unconfirmed: no other task holds this run ID, so this
+                    # IntegrityError is NOT a run-ID conflict — re-raise.
+                    raise
             # Always re-read: the response below is built from the FINALLY
             # persisted record, so a late success for an already-bound task
             # reports the bound run, not the late payload's run.
@@ -834,27 +879,10 @@ def generator_view(request):
             Path(zip_path).unlink(missing_ok=True)
 
             if is_json:
-                # Issue #30 re-review 04dcf086 P2-3: derive the log URL from the
-                # FINALLY persisted run id, NOT the (possibly late/mismatched)
-                # github payload — a late success for an already-bound task must
-                # not mix run id A with log link B.
-                persisted_run_id = new_github_run.github_run_id
-                log_url = ""
-                if persisted_run_id:
-                    log_url = (
-                        f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
-                        f"/actions/runs/{persisted_run_id}"
-                    )
-                return JsonResponse(
-                    {
-                        "uuid": myuuid,
-                        "status": new_github_run.status,
-                        "workflow_run_id": persisted_run_id,
-                        "log_url": log_url,
-                        "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
-                    },
-                    status=202,
-                )
+                # Issue #30 re-review 31179b34 P3-3: unified persisted-state response
+                # (log URL derived from the FINALLY persisted run id, never the
+                # possibly late/mismatched github payload).
+                return _dispatch_result_response(new_github_run, myuuid, full_url)
             # Issue #30 re-review 9ce416e7 P3: render the FINALLY persisted state
             # (via the shared state renderer) instead of a hardcoded "dispatching"
             # + the (possibly late/mismatched) github payload's log link — an

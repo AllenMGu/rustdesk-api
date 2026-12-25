@@ -742,6 +742,36 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_missing_run_id_for_already_bound_task_reports_bound_result(self, upload_input_blob, post):
+        # Issue #30 re-review 31179b34 P3-3: the task is already bound to run 82
+        # when a 200 WITHOUT a run ID arrives. The response must report the bound
+        # result (202 + run 82 + in_progress) — NOT a 502 "missing run ID" carrying
+        # an in_progress status and no run id (the contradictory combination).
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the task already being bound to run 82.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(github_run_id=82, status="in_progress")
+            response = Mock(status_code=200)
+            response.json.return_value = {}  # 200 but no workflow_run_id
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        body = json.loads(result.content)
+        self.assertEqual(82, body["workflow_run_id"])
+        self.assertEqual("in_progress", body["status"])
+        self.assertIn("/runs/82", body["log_url"])
+        # The DB keeps run 82 (the missing-ID write-back did not unbind it).
+        github_run = GithubRun.objects.get()
+        self.assertEqual(82, github_run.github_run_id)
+        self.assertEqual("in_progress", github_run.status)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_idempotent_replay_returns_existing_task_without_redispatch(
         self, upload_input_blob, post
     ):
