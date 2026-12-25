@@ -8,8 +8,10 @@ WORKDIR /opt/rdgen
 COPY --chown=user:user . .
 USER user
 
-RUN pip install --no-cache-dir -r requirements.txt \
- && python manage.py migrate
+# Issue #30 re-review 74288a16: NO build-time `manage.py migrate`. Secrets are
+# injected at runtime and the real database is a mounted volume (DATABASE_PATH)
+# that the build cannot see; entrypoint.sh migrates it at container start.
+RUN pip install --no-cache-dir -r requirements.txt
 
 ENV PYTHONUNBUFFERED=1
 
@@ -17,4 +19,5 @@ EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget --spider 0.0.0.0:8000
 
-CMD ["/home/user/.local/bin/gunicorn", "-c", "gunicorn.conf.py", "rdgen.wsgi:application"]
+# Via /bin/sh so it works regardless of the file mode in the build context.
+CMD ["/bin/sh", "/opt/rdgen/entrypoint.sh"]
