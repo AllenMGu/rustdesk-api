@@ -86,8 +86,11 @@ jobs:
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_migrate_test"
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_concurrency_test"
 
+      # PR #40 审核 P2：./lib/jwt 是纯加密库（无 lib/cache Redis 这类外部
+      # 服务依赖），承载会话过期回归测试——纳入 Vet/Test/Race，CI 才真正
+      # 执行它们（此前被范围排除）。
       - name: Vet
-        run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/...
+        run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/... ./lib/jwt
 
       - name: Test
         # 不用 ./... ：lib/cache 的 Redis 测试依赖外部服务器。
@@ -104,10 +107,10 @@ jobs:
           RUSTDESK_TEST_POSTGRES_MIGRATE_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_migrate_test port=5432 sslmode=disable"
           RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_concurrency_test?parseTime=true"
           RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_concurrency_test port=5432 sslmode=disable"
-        run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/...
+        run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/... ./lib/jwt
 
       - name: Race detection
-        run: go test -mod=mod -count=1 -race ./http/... ./service ./utils ./config ./cmd/...
+        run: go test -mod=mod -count=1 -race ./http/... ./service ./utils ./config ./cmd/... ./lib/jwt
 
   dependency-scan:
     name: Dependency vulnerability scan

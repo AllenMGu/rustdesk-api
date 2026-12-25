@@ -1,9 +1,12 @@
 package jwt
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 var pk = `-----BEGIN RSA PRIVATE KEY-----
@@ -61,26 +64,32 @@ func TestParseToken(t *testing.T) {
 	}
 }
 
-// TestParseTokenRejectsExpired 回归 Issue #38-16：签名过期（ExpiresAt 已过）的
-// JWT 必须被 ParseToken 拒绝——会话生命周期在签名侧的固定上限。与 API 侧的
-// fail-closed 撤销测试（service/jwt_lifecycle_test.go）共同闭合"数据库会话仍
-// 存活、签名已过期"的分叉：过期令牌无法通过签名校验。
+// TestParseTokenRejectsExpired 回归 Issue #38-16 / PR #40 审核：签名过期
+// （ExpiresAt 已过）的 JWT 必须被 ParseToken 以具体的 ErrTokenExpired 拒绝
+// ——会话生命周期在签名侧的固定上限。与 API 侧的 fail-closed 撤销测试
+// （service/jwt_lifecycle_test.go）共同闭合"数据库会话仍存活、签名已过期"
+// 的分叉。
+//
+// PR #40 审核 P3-2（可控时间）：过期令牌用负过期时长生成，出生即过期——
+// 确定性、无固定 sleep、不依赖墙钟调度。P3-1：用 errors.Is 断言
+// jwt.ErrTokenExpired，而非仅"有错误"（parser 会包装为 "token has invalid
+// claims: token is expired by ..."）。
 func TestParseTokenRejectsExpired(t *testing.T) {
-	// exp 声明为秒级粒度（NewNumericDate 截断到整秒），过期时长须 >= 2s 才能
-	// 保证生成后首次解析仍有充足余量；等待 2.5s 后必然越过签名过期时间。
-	jwtService := NewJwt(pk, 2*time.Second)
-	token := jwtService.GenerateToken(999)
-	if token == "" {
-		t.Fatal("token生成失败")
+	// 正常签发的令牌仍可解析（健全性检查）。
+	live := NewJwt(pk, time.Hour)
+	liveToken := live.GenerateToken(999)
+	if uid, err := live.ParseToken(liveToken); err != nil || uid != 999 {
+		t.Fatalf("valid token rejected: uid=%d err=%v", uid, err)
 	}
-	// 过期前有效。
-	if _, err := jwtService.ParseToken(token); err != nil {
-		t.Fatalf("token rejected before expiry: %v", err)
-	}
-	// 等待签名过期后必须被拒绝。
-	time.Sleep(2500 * time.Millisecond)
-	if _, err := jwtService.ParseToken(token); err == nil {
+	// 出生即过期的令牌（exp 在一小时前）必须被以过期原因拒绝。
+	expired := NewJwt(pk, -time.Hour)
+	expiredToken := expired.GenerateToken(999)
+	_, err := expired.ParseToken(expiredToken)
+	if err == nil {
 		t.Fatal("expired token was accepted by ParseToken")
+	}
+	if !errors.Is(err, jwt.ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired, got %T: %v", err, err)
 	}
 }
 
