@@ -1522,6 +1522,47 @@ class RecoverDispatchLostCommandTests(TestCase):
 
     @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
     @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovery_refuses_lookalike_artifacts(self, request_json):
+        # Issue #30 re-review 04dcf086 P3: the historical-run artifact check must
+        # reuse the DOWNLOAD side's exact name boundary. Look-alikes that contain
+        # the uuid as a substring but are NOT this build's artifact
+        # (backup-<uuid>.txt, rdgen-<uuid>0) or are EXPIRED must NOT be claimed —
+        # the run is refused (no evidence), so the task is not mis-linked and
+        # stranded in artifact_pending by a download that would never select them.
+        GithubRun.objects.create(uuid="lost-10", status="dispatch_lost", platform="android")
+
+        def run_with_lookalikes(path):
+            if path.endswith("/artifacts"):
+                return {"artifacts": [
+                    {"name": "backup-lost-10.txt"},               # substring only
+                    {"name": "rdgen-lost-100"},                   # rdgen-<uuid> + extra char
+                    {"name": "rdgen-lost-10", "expired": True},   # right name, expired
+                ]}
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",  # historical: no uuid
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_lookalikes
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-10", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-10")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
     def test_recovery_surfaces_clear_hint_when_run_already_claimed(self, request_json):
         # Issue #30 re-review 564f41f3 P1-1: run IDs are unique. When another
         # task already claimed the candidate run, the re-link must surface a

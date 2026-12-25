@@ -78,9 +78,14 @@ class Command(BaseCommand):
 
     def _run_has_build_artifact(self, run_id, uuid):
         # Issue #30 re-review 74288a16 P1: historical runs (dispatched before
-        # the run-name carried the build uuid) are verified via their artifacts,
-        # named with the exact build uuid. A missing/unreadable artifact list
-        # is no evidence.
+        # the run-name carried the build uuid) are verified via their artifacts.
+        # Issue #30 re-review 04dcf086 P3: reuse the DOWNLOAD side's exact name
+        # boundary (github_artifacts.sync_github_run) — an artifact named
+        # `rdgen-<uuid>` or `rdgen-<uuid>-<suffix>`, and not expired. A loose
+        # UUID substring would claim look-alikes (e.g. `backup-<uuid>.txt`,
+        # `rdgen-<uuid>0`) that the download side never selects, stranding the
+        # task in artifact_pending. A missing/unreadable artifact list is no
+        # evidence.
         try:
             data = _request_json(f"/actions/runs/{run_id}/artifacts")
         except (requests.RequestException, ValueError):
@@ -88,12 +93,14 @@ class Command(BaseCommand):
         artifacts = data.get("artifacts") if isinstance(data, dict) else None
         if not isinstance(artifacts, list):
             return False
-        needle = str(uuid).strip().lower()
-        if not needle:
-            return False
+        expected_name = f"rdgen-{uuid}"
         for art in artifacts:
-            name = str((art or {}).get("name") or "").lower()
-            if needle in name:
+            if not isinstance(art, dict):
+                continue
+            if art.get("expired"):
+                continue
+            name = str(art.get("name") or "")
+            if name == expected_name or name.startswith(f"{expected_name}-"):
                 return True
         return False
 
