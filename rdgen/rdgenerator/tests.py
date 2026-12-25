@@ -521,6 +521,129 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_5xx_response_status_matches_persisted_record(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: a 5xx leaves the outcome unknown;
+        # the task is persisted as dispatch_lost AND the response must report the
+        # PERSISTED status (not the stale in-memory "dispatching") + the uuid.
+        upload_input_blob.return_value = "a" * 40
+        post.return_value = Mock(status_code=503)
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual("dispatch_lost", body["status"])
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_connection_error_response_includes_uuid_and_status(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the connection-error response must
+        # carry the task uuid + the persisted (dispatch_lost) status.
+        upload_input_blob.return_value = "a" * 40
+        post.side_effect = requests.ConnectionError("boom")
+        result = self._post_generator(self.client)
+        self.assertEqual(500, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+        self.assertEqual("dispatch_lost", body["status"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_missing_run_id_response_includes_uuid_and_status(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: a 200 without a run ID is an unknown
+        # outcome; the response must carry the uuid + the persisted status.
+        upload_input_blob.return_value = "a" * 40
+        response = Mock(status_code=200)
+        response.json.return_value = {}
+        post.return_value = response
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+        self.assertEqual("dispatch_lost", body["status"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_after_poller_marked_lost_is_accepted(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the poller marked the task
+        # dispatch_lost (no run ID) before a LATE 200 with a valid run ID arrives.
+        # The valid run ID is real evidence and must be ACCEPTED (bound, in
+        # progress), not discarded as an empty 202.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the poller marking the task lost while the dispatch is in
+            # flight (outcome unknown, no run ID yet).
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(status="dispatch_lost")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 777,
+                "html_url": "https://github.com/x/y/actions/runs/777",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(777, github_run.github_run_id)
+        body = json.loads(result.content)
+        self.assertEqual("in_progress", body["status"])
+        self.assertEqual(777, body["workflow_run_id"])
+        self.assertIn("/runs/777", body["log_url"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_does_not_clobber_bound_run_or_mix_log_url(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the task is already bound to run 82
+        # (claimed/recovered) when a LATE 200 for run 67 arrives. The DB must keep
+        # run 82 (no clobber), and the response must NOT mix run id 82 with the
+        # late payload's log link 67.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the task already being claimed/bound to run 82.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(github_run_id=82, status="in_progress")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 67,
+                "html_url": "https://github.com/x/y/actions/runs/67",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual(82, github_run.github_run_id)
+        self.assertEqual("in_progress", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(82, body["workflow_run_id"])
+        self.assertIn("/runs/82", body["log_url"])
+        self.assertNotIn("/runs/67", body["log_url"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_idempotent_replay_returns_existing_task_without_redispatch(
         self, upload_input_blob, post
     ):

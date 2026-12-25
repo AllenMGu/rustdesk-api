@@ -358,15 +358,19 @@ def _mark_dispatch_lost(gh_run, message):
     polling and rejected by recovery). On a miss, re-read to keep the claimed
     result.
     """
-    updated = GithubRun.objects.filter(
+    GithubRun.objects.filter(
         pk=gh_run.pk, status="dispatching", github_run_id__isnull=True
     ).update(
         status="dispatch_lost",
         last_error=str(message)[:2000],
         updated_at=timezone.now(),
     )
-    if not updated:
-        gh_run.refresh_from_db()
+    # Issue #30 re-review 04dcf086 P2-3: ALWAYS re-read so callers build their
+    # response from the FINALLY persisted record. On a hit the in-memory status
+    # would otherwise stay "dispatching" while the DB says dispatch_lost (the
+    # review's 503 repro); on a miss the task was already claimed/recovered and
+    # that claim result must be kept, not overwritten.
+    gh_run.refresh_from_db()
 
 
 def _mark_prepare_failed(gh_run, message):
@@ -666,7 +670,17 @@ def generator_view(request):
             except Exception as e:
                 _mark_dispatch_lost(new_github_run, f"Connection error: {e}")
                 Path(zip_path).unlink(missing_ok=True)
-                return JsonResponse({"error": f"Connection error: {str(e)}"}, status=500)
+                # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
+                # persisted status so the caller does not blindly re-dispatch a
+                # task whose outcome is unknown.
+                return JsonResponse(
+                    {
+                        "error": f"Connection error: {str(e)}",
+                        "uuid": new_github_run.uuid,
+                        "status": new_github_run.status,
+                    },
+                    status=500,
+                )
             if response.status_code != 200:
                 # Issue #30 re-review 564f41f3 P2-3: a 5xx server/gateway error leaves the
                 # dispatch outcome UNKNOWN (GitHub may or may not have created the run), so
@@ -716,35 +730,63 @@ def generator_view(request):
                 # dispatch_lost (recoverable) instead of the terminal dispatch_failed.
                 _mark_dispatch_lost(new_github_run, "GitHub returned 200 without a workflow run ID; dispatch outcome unknown")
                 Path(zip_path).unlink(missing_ok=True)
+                # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
+                # persisted status (the outcome is unknown, not a clean failure).
                 return JsonResponse(
-                    {"error": "GitHub did not return a workflow run ID"},
+                    {
+                        "error": "GitHub did not return a workflow run ID",
+                        "uuid": new_github_run.uuid,
+                        "status": new_github_run.status,
+                    },
                     status=502,
                 )
-            # Issue #30 re-review 74288a16 P2-2: conditional claim - only attach the run
-            # while the task is still dispatching with no run ID, so a late success
-            # write-back cannot clobber a concurrently recovered/claimed task.
-            claimed = GithubRun.objects.filter(
-                pk=new_github_run.pk, status="dispatching", github_run_id__isnull=True
-            ).update(
-                github_run_id=run_id,
-                status="in_progress",
-                updated_at=timezone.now(),
-            )
-            if claimed:
-                new_github_run.github_run_id = run_id
-                new_github_run.status = "in_progress"
-            else:
-                new_github_run.refresh_from_db()
+            # Issue #30 re-review 04dcf086 P2-3: conditional claim. Attach the run
+            # while the task is still UNBOUND — either dispatching (normal) or
+            # dispatch_lost with no run ID (the poller marked an outcome-unknown
+            # task lost before this late success arrived; the valid run ID is real
+            # evidence and must be accepted, not discarded as an empty 202). A task
+            # already bound to a run (claimed/recovered) is NOT clobbered. The
+            # unique constraint on github_run_id is preserved: if another task
+            # claimed this run ID first, the update raises IntegrityError (rolled
+            # back to the savepoint) and that claim wins instead.
+            try:
+                with transaction.atomic():
+                    GithubRun.objects.filter(
+                        pk=new_github_run.pk,
+                        status__in=["dispatching", "dispatch_lost"],
+                        github_run_id__isnull=True,
+                    ).update(
+                        github_run_id=run_id,
+                        status="in_progress",
+                        updated_at=timezone.now(),
+                    )
+            except IntegrityError:
+                pass  # another task owns this run ID; keep that claim
+            # Always re-read: the response below is built from the FINALLY
+            # persisted record, so a late success for an already-bound task
+            # reports the bound run, not the late payload's run.
+            new_github_run.refresh_from_db()
             Path(zip_path).unlink(missing_ok=True)
             Path(zip_path).unlink(missing_ok=True)
 
             if is_json:
+                # Issue #30 re-review 04dcf086 P2-3: derive the log URL from the
+                # FINALLY persisted run id, NOT the (possibly late/mismatched)
+                # github payload — a late success for an already-bound task must
+                # not mix run id A with log link B.
+                persisted_run_id = new_github_run.github_run_id
+                log_url = ""
+                if persisted_run_id:
+                    log_url = (
+                        f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
+                        f"/actions/runs/{persisted_run_id}"
+                    )
                 return JsonResponse(
                     {
                         "uuid": myuuid,
                         "status": new_github_run.status,
-                        "workflow_run_id": new_github_run.github_run_id,
-                        "log_url": github_data.get('html_url'),
+                        "workflow_run_id": persisted_run_id,
+                        "log_url": log_url,
                         "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
                     },
                     status=202,
