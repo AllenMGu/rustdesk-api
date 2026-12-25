@@ -134,10 +134,17 @@ jobs:
           pip install --disable-pip-version-check pip-audit==2.10.1
           # Time-boxed exemption for CVE-2026-137940 (pillow ImageMath overflow):
           # the fix is merged upstream (python-pillow/Pillow@f1d7ae17) but not yet
-          # released; pillow 13.1.0 is planned for 2027-01-02. EXPIRES 2027-01-02
-          # (tracked by a scheduled task): remove this --ignore-vuln and bump
-          # pillow to 13.1.0 as soon as it ships. Every other advisory stays gated.
-          pip-audit -r rdgen/requirements.txt --strict --ignore-vuln CVE-2026-137940
+          # released; pillow 13.1.0 ships 2027-01-02. Issue #30 re-review
+          # 74288a16: the ignore is now DATE-GATED so it stops applying on/after
+          # 2027-01-02 automatically - if pillow has not been bumped by then the
+          # scan fails loudly instead of silently staying exempt. A scheduled task
+          # bumps pillow to 13.1.0 on the expiry date. Every other advisory stays
+          # gated.
+          if [ "$(date -u +%Y%m%d)" -lt "20270102" ]; then
+            pip-audit -r rdgen/requirements.txt --strict --ignore-vuln CVE-2026-137940
+          else
+            pip-audit -r rdgen/requirements.txt --strict
+          fi
 
   rdgen-patch-check:
     name: RDGEN patch context check
