@@ -22,7 +22,11 @@ import (
 // verified "with two connections on MySQL and PostgreSQL". SQLite serializes
 // writers, so a lock-vs-write race is unobservable there; these cases run only
 // when the CI go-tests job (or a local dev setup) provides real DSNs via
-// RUSTDESK_TEST_MYSQL_DSN / RUSTDESK_TEST_POSTGRES_DSN, and skip otherwise.
+// RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN /
+// RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN, and skip otherwise. They use a
+// DEDICATED test database: the cross-DB migration matrix (cmd package) owns
+// rustdesk_test and requires it to be empty, and go test runs packages in
+// parallel, so sharing a database would race the matrix's empty-DB check.
 
 type crossDBCase struct {
 	name string
@@ -37,8 +41,8 @@ func crossDBCases(t *testing.T) []crossDBCase {
 		env  string
 		open func(string) gorm.Dialector
 	}{
-		{"mysql", "RUSTDESK_TEST_MYSQL_DSN", mysql.Open},
-		{"postgres", "RUSTDESK_TEST_POSTGRES_DSN", postgres.Open},
+		{"mysql", "RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN", mysql.Open},
+		{"postgres", "RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN", postgres.Open},
 	}
 	var cases []crossDBCase
 	for _, r := range raws {
@@ -49,7 +53,7 @@ func crossDBCases(t *testing.T) []crossDBCase {
 		}
 	}
 	if len(cases) == 0 {
-		t.Skip("neither RUSTDESK_TEST_MYSQL_DSN nor RUSTDESK_TEST_POSTGRES_DSN is set")
+		t.Skip("neither RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN nor RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN is set")
 	}
 	return cases
 }

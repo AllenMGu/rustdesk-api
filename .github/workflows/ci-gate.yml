@@ -79,10 +79,12 @@ jobs:
 
       - name: Prepare separate migration test databases
         # The cross-DB matrix owns rustdesk_test (empty); the 244/245
-        # failure-retry case needs its own empty database.
+        # failure-retry case and the dual-connection concurrency cases each
+        # need their own database (go test runs packages in parallel).
         run: |
-          mysql -h 127.0.0.1 -u root -proot -e "CREATE DATABASE IF NOT EXISTS rustdesk_migrate_test"
+          mysql -h 127.0.0.1 -u root -proot -e "CREATE DATABASE IF NOT EXISTS rustdesk_migrate_test; CREATE DATABASE IF NOT EXISTS rustdesk_concurrency_test"
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_migrate_test"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_concurrency_test"
 
       - name: Vet
         run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/...
@@ -100,6 +102,8 @@ jobs:
           RUSTDESK_TEST_POSTGRES_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_test port=5432 sslmode=disable"
           RUSTDESK_TEST_MYSQL_MIGRATE_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_migrate_test?parseTime=true"
           RUSTDESK_TEST_POSTGRES_MIGRATE_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_migrate_test port=5432 sslmode=disable"
+          RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_concurrency_test?parseTime=true"
+          RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_concurrency_test port=5432 sslmode=disable"
         run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/...
 
       - name: Race detection
