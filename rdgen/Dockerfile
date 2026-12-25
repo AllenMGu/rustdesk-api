@@ -17,7 +17,11 @@ ENV PYTHONUNBUFFERED=1
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget --spider 0.0.0.0:8000
+# Issue #30 re-review 04dcf086 P2-4: probe the loopback address (it is in the
+# Compose default ALLOWED_HOSTS); `0.0.0.0` was rejected by Django as a bad
+# Host header, so the old probe always reported unhealthy. Poller liveness is
+# covered by entrypoint.sh (the container exits if the poller dies).
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget --spider http://127.0.0.1:8000/
 
 # Via /bin/sh so it works regardless of the file mode in the build context.
 CMD ["/bin/sh", "/opt/rdgen/entrypoint.sh"]
