@@ -7,6 +7,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"sort"
 	"strings"
 )
 
@@ -427,6 +428,19 @@ func (s *AddressBookService) DeleteCollection(t *model.AddressBookCollection) er
 	// Issue #30 finding 14: all three deletes run in one transaction with
 	// error propagation, so a partially removed collection is never committed.
 	return DB.Transaction(func(tx *gorm.DB) error {
+		// Issue #30 re-review 9ce416e7 P2-1: lock the collection row FIRST (fixed
+		// order: collection before its children) so a concurrent create path that
+		// holds the collection lock serializes against this deletion, instead of
+		// cleaning up children and THEN waiting for the parent row (which could let
+		// a stale collection_id insert commit an orphan). SQLite serializes writers.
+		var lockedColl model.AddressBookCollection
+		cq := tx.Model(&model.AddressBookCollection{}).Where("id = ?", t.Id)
+		if tx.Dialector.Name() != "sqlite" {
+			cq = cq.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := cq.First(&lockedColl).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 		if err := tx.Where("collection_id = ?", t.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
 			return err
 		}
@@ -581,24 +595,36 @@ func (s *AddressBookService) CreatePeerImportedAddressBooksInTx(req PeerImportRe
 		return ErrPeerNotFound
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		// The target user must exist (orphan-row guard, 564f41f3 P2-4).
-		var ucount int64
-		if err := tx.Model(&model.User{}).Where("id = ?", req.UserId).Count(&ucount).Error; err != nil {
-			return err
+		// Issue #30 re-review 9ce416e7 P2-1: lock the target user, then the
+		// non-default collection, in a FIXED order (user -> collection -> peers)
+		// BEFORE reading or writing. A plain Count let a concurrent user/collection
+		// deletion commit between the check and the insert, writing an orphan
+		// (MySQL/PG migrations disable auto-FK, so the DB will not reject it).
+		// SQLite serializes writers, so the locks are skipped there.
+		var lockedUser model.User
+		uq := tx.Model(&model.User{}).Where("id = ?", req.UserId)
+		if tx.Dialector.Name() != "sqlite" {
+			uq = uq.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
-		if ucount == 0 {
-			return ErrUserNotFound
+		if err := uq.First(&lockedUser).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrUserNotFound
+			}
+			return err
 		}
 		// The collection (when set) must belong to the target user (bc961bc6 P2-5).
 		if req.CollectionId != 0 {
-			var ccount int64
-			if err := tx.Model(&model.AddressBookCollection{}).
-				Where("id = ? AND user_id = ?", req.CollectionId, req.UserId).
-				Count(&ccount).Error; err != nil {
-				return err
+			var lockedColl model.AddressBookCollection
+			cq := tx.Model(&model.AddressBookCollection{}).
+				Where("id = ? AND user_id = ?", req.CollectionId, req.UserId)
+			if tx.Dialector.Name() != "sqlite" {
+				cq = cq.Clauses(clause.Locking{Strength: "UPDATE"})
 			}
-			if ccount == 0 {
-				return ErrAddressBookCollectionNotFound
+			if err := cq.First(&lockedColl).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAddressBookCollectionNotFound
+				}
+				return err
 			}
 		}
 		// Lock the SELECTED peer rows in a FIXED order and verify the set is
@@ -662,38 +688,69 @@ func (s *AddressBookService) CreatePeerImportedAddressBooksInTx(req PeerImportRe
 // collection verification, idempotent dedupe, and transaction are kept.
 func (s *AddressBookService) CreateAddressBooksManualInTx(abs []*model.AddressBook) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
+		// Issue #30 re-review 9ce416e7 P2-1: lock the distinct target users, then
+		// the distinct non-default collections, in a FIXED (id ASC) order before
+		// writing, so a concurrent user/collection deletion cannot commit between
+		// the check and the insert (MySQL/PG have no auto-FK to reject orphans).
+		// SQLite serializes writers (locks skipped).
 		userIds := make([]uint, 0, len(abs))
 		seenUser := make(map[uint]bool, len(abs))
+		collIds := make([]uint, 0, len(abs))
+		seenColl := make(map[uint]bool, len(abs))
 		for _, ab := range abs {
-			if ab == nil || ab.UserId == 0 || seenUser[ab.UserId] {
+			if ab == nil || ab.UserId == 0 {
 				continue
 			}
-			seenUser[ab.UserId] = true
-			userIds = append(userIds, ab.UserId)
+			if !seenUser[ab.UserId] {
+				seenUser[ab.UserId] = true
+				userIds = append(userIds, ab.UserId)
+			}
+			if ab.CollectionId != 0 && !seenColl[ab.CollectionId] {
+				seenColl[ab.CollectionId] = true
+				collIds = append(collIds, ab.CollectionId)
+			}
 		}
+		sort.Slice(userIds, func(i, j int) bool { return userIds[i] < userIds[j] })
+		sort.Slice(collIds, func(i, j int) bool { return collIds[i] < collIds[j] })
 		if len(userIds) > 0 {
-			var ucount int64
-			if err := tx.Model(&model.User{}).
-				Where("id in ?", userIds).
-				Count(&ucount).Error; err != nil {
+			var users []model.User
+			uq := tx.Model(&model.User{}).Where("id in ?", userIds).Order("id ASC")
+			if tx.Dialector.Name() != "sqlite" {
+				uq = uq.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := uq.Find(&users).Error; err != nil {
 				return err
 			}
-			if ucount != int64(len(userIds)) {
+			if len(users) != len(userIds) {
 				return ErrUserNotFound
+			}
+		}
+		// Load + lock the collections; record owners for the per-entry check.
+		collOwner := make(map[uint]uint, len(collIds))
+		if len(collIds) > 0 {
+			var colls []model.AddressBookCollection
+			cq := tx.Model(&model.AddressBookCollection{}).Where("id in ?", collIds).Order("id ASC")
+			if tx.Dialector.Name() != "sqlite" {
+				cq = cq.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := cq.Find(&colls).Error; err != nil {
+				return err
+			}
+			if len(colls) != len(collIds) {
+				return ErrAddressBookCollectionNotFound
+			}
+			for _, c := range colls {
+				collOwner[c.Id] = c.UserId
 			}
 		}
 		for _, ab := range abs {
 			if ab == nil || ab.UserId == 0 {
 				continue
 			}
+			// The entry's collection (when set) must belong to the entry's user.
 			if ab.CollectionId != 0 {
-				var ccount int64
-				if err := tx.Model(&model.AddressBookCollection{}).
-					Where("id = ? AND user_id = ?", ab.CollectionId, ab.UserId).
-					Count(&ccount).Error; err != nil {
-					return err
-				}
-				if ccount == 0 {
+				owner, ok := collOwner[ab.CollectionId]
+				if !ok || owner != ab.UserId {
 					return ErrAddressBookCollectionNotFound
 				}
 			}
