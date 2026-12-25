@@ -63,7 +63,10 @@ func crossDBCases(t *testing.T) []crossDBCase {
 // test runs against the external database unchanged.
 func setupCrossDBTestEnv(t *testing.T, dsn string, dialector gorm.Dialector) {
 	t.Helper()
-	db, err := gorm.Open(dialector, &gorm.Config{})
+	// Issue #30 re-review 31179b34 P3-1: mirror the production migration config,
+	// which disables automatic foreign-key creation — the concurrency cases must
+	// not depend on DB-enforced FKs the production schema does not have.
+	db, err := gorm.Open(dialector, &gorm.Config{DisableForeignKeyConstraintWhenMigrating: true})
 	if err != nil {
 		t.Fatalf("open cross-db test env: %v", err)
 	}

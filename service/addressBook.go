@@ -22,6 +22,13 @@ var ErrAddressBookCollectionNotFound = errors.New("address book collection not f
 var ErrPeerNotFound = errors.New("device not found or not owned by the target user")
 var ErrUserNotFound = errors.New("target user not found")
 
+// testCollectionLockHook is a TEST-ONLY seam (Issue #30 re-review 31179b34
+// P3-1): when non-nil, the address-book creation paths call it immediately
+// AFTER acquiring the collection lock (before writing), so a concurrency test
+// can pause the import mid-transaction and observe the delete side blocking on
+// the same lock. It is nil in production and must never be set outside tests.
+var testCollectionLockHook func(tx *gorm.DB)
+
 func (s *AddressBookService) Info(id string) *model.AddressBook {
 	p := &model.AddressBook{}
 	DB.Where("id = ?", id).First(p)
@@ -626,6 +633,11 @@ func (s *AddressBookService) CreatePeerImportedAddressBooksInTx(req PeerImportRe
 				}
 				return err
 			}
+			// Issue #30 re-review 31179b34 P3-1: test-only pause point AFTER the
+			// collection lock is held (nil in production).
+			if testCollectionLockHook != nil {
+				testCollectionLockHook(tx)
+			}
 		}
 		// Lock the SELECTED peer rows in a FIXED order and verify the set is
 		// complete: a row deleted between the read and this write makes the
@@ -750,6 +762,11 @@ func (s *AddressBookService) CreateAddressBooksManualInTx(abs []*model.AddressBo
 			}
 			for _, c := range colls {
 				collOwner[c.Id] = c.UserId
+			}
+			// Issue #30 re-review 31179b34 P3-1: test-only pause point AFTER the
+			// collection locks are held (nil in production).
+			if testCollectionLockHook != nil {
+				testCollectionLockHook(tx)
 			}
 		}
 		for _, ab := range abs {

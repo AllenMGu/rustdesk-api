@@ -3,10 +3,12 @@ package service
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/lejianwen/rustdesk-api/v2/model/custom_types"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -150,6 +152,166 @@ func TestAddressBookCreateImportHoldsLockFirst(t *testing.T) {
 				t.Fatal("delete did not proceed after the import committed")
 			}
 			// No orphan: the collection AND the entry it held are gone.
+			var collCnt, entryCnt int64
+			if err := DB.Model(&model.AddressBookCollection{}).Where("id = ?", coll.Id).Count(&collCnt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := DB.Model(&model.AddressBook{}).Where("collection_id = ?", coll.Id).Count(&entryCnt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if collCnt != 0 || entryCnt != 0 {
+				t.Fatalf("orphan after race: collection=%d entry=%d, want 0/0", collCnt, entryCnt)
+			}
+		})
+	}
+}
+
+// TestAddressBookCreateRealImportHoldsLockAgainstDelete is the P3-1 rework the
+// final re-review asked for: the REAL import function runs and pauses (via the
+// test-only collection-lock hook) AFTER it acquires the collection lock, while a
+// competing DeleteCollection on a second connection must BLOCK on that same lock.
+// Releasing the import lets it commit; the delete then proceeds and cleans up —
+// leaving no orphan entries. This verifies the CREATION side holds the lock (the
+// earlier import-holds-lock case took a manual lock and only exercised the
+// delete side).
+func TestAddressBookCreateRealImportHoldsLockAgainstDelete(t *testing.T) {
+	for _, tc := range crossDBCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			user, coll, peer := createRaceSetup(t, tc)
+			conn2, err := gorm.Open(tc.open(tc.dsn), &gorm.Config{})
+			if err != nil {
+				t.Fatalf("open competing connection: %v", err)
+			}
+			sql2, err := conn2.DB()
+			if err != nil {
+				t.Fatalf("competing db handle: %v", err)
+			}
+			defer sql2.Close()
+
+			var lockOnce sync.Once
+			lockAcquired := make(chan struct{})
+			releaseImport := make(chan struct{})
+			testCollectionLockHook = func(tx *gorm.DB) {
+				lockOnce.Do(func() { close(lockAcquired) })
+				<-releaseImport
+			}
+			t.Cleanup(func() { testCollectionLockHook = nil })
+
+			as := &AddressBookService{}
+			req := PeerImportRequest{PeerRowIds: []uint{peer.RowId}, UserId: user.Id, CollectionId: coll.Id}
+			importDone := make(chan error, 1)
+			go func() {
+				importDone <- as.CreatePeerImportedAddressBooksInTx(req, true)
+			}()
+
+			// The real import must reach the collection lock and pause there.
+			select {
+			case <-lockAcquired:
+			case <-time.After(5 * time.Second):
+				t.Fatal("import did not reach the collection lock")
+			}
+
+			// The delete on a second connection must BLOCK on the collection lock.
+			deleteDone := make(chan error, 1)
+			go func() {
+				deleteDone <- as.DeleteCollection(&coll)
+			}()
+			select {
+			case err := <-deleteDone:
+				t.Fatalf("delete returned before the import released the lock: %v", err)
+			case <-time.After(300 * time.Millisecond):
+				// good — the delete is blocked on the import's collection lock
+			}
+
+			// Release the import: it commits the entry, then releases the lock.
+			close(releaseImport)
+			if err := <-importDone; err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			// The delete now proceeds and cleans up the entry + collection.
+			select {
+			case err := <-deleteDone:
+				if err != nil {
+					t.Fatalf("delete failed after the import committed: %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("delete did not proceed after the import committed")
+			}
+
+			// No orphan: the collection AND the entry it held are gone.
+			var collCnt, entryCnt int64
+			if err := DB.Model(&model.AddressBookCollection{}).Where("id = ?", coll.Id).Count(&collCnt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := DB.Model(&model.AddressBook{}).Where("collection_id = ?", coll.Id).Count(&entryCnt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if collCnt != 0 || entryCnt != 0 {
+				t.Fatalf("orphan after race: collection=%d entry=%d, want 0/0", collCnt, entryCnt)
+			}
+		})
+	}
+}
+
+// TestAddressBookCreateManualHoldsLockAgainstDelete is the manual-path sibling
+// of the P3-1 rework: the REAL CreateAddressBooksManualInTx pauses after
+// acquiring the collection lock; the competing delete blocks on it; releasing
+// lets the manual create commit, then the delete cleans up — no orphans.
+func TestAddressBookCreateManualHoldsLockAgainstDelete(t *testing.T) {
+	for _, tc := range crossDBCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			user, coll, _ := createRaceSetup(t, tc)
+
+			var lockOnce sync.Once
+			lockAcquired := make(chan struct{})
+			releaseCreate := make(chan struct{})
+			testCollectionLockHook = func(tx *gorm.DB) {
+				lockOnce.Do(func() { close(lockAcquired) })
+				<-releaseCreate
+			}
+			t.Cleanup(func() { testCollectionLockHook = nil })
+
+			as := &AddressBookService{}
+			ab := &model.AddressBook{
+				Id:           fmt.Sprintf("manual-hold-%d", time.Now().UnixNano()),
+				UserId:       user.Id,
+				CollectionId: coll.Id,
+				Tags:         custom_types.AutoJson(`[]`),
+			}
+			createDone := make(chan error, 1)
+			go func() {
+				createDone <- as.CreateAddressBooksManualInTx([]*model.AddressBook{ab})
+			}()
+
+			select {
+			case <-lockAcquired:
+			case <-time.After(5 * time.Second):
+				t.Fatal("manual create did not reach the collection lock")
+			}
+
+			deleteDone := make(chan error, 1)
+			go func() {
+				deleteDone <- as.DeleteCollection(&coll)
+			}()
+			select {
+			case err := <-deleteDone:
+				t.Fatalf("delete returned before the create released the lock: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+
+			close(releaseCreate)
+			if err := <-createDone; err != nil {
+				t.Fatalf("manual create failed: %v", err)
+			}
+			select {
+			case err := <-deleteDone:
+				if err != nil {
+					t.Fatalf("delete failed after the create committed: %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("delete did not proceed after the create committed")
+			}
+
 			var collCnt, entryCnt int64
 			if err := DB.Model(&model.AddressBookCollection{}).Where("id = ?", coll.Id).Count(&collCnt).Error; err != nil {
 				t.Fatal(err)
