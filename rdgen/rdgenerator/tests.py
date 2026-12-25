@@ -644,6 +644,47 @@ class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
+    def test_run_id_conflict_with_another_task_is_not_a_success(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P2-3: two tasks receive the SAME run ID.
+        # Another task already holds run 67; this task's claim hits the unique
+        # constraint. It must NOT get a 202 success carrying an empty ID — instead
+        # it gets a clear conflict response (uuid + actual status) and a recoverable
+        # dispatch_lost state; the other task's binding is unchanged.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Another task claims run 67 first (before this task's write-back).
+            GithubRun.objects.create(
+                uuid="other-task-67",
+                status="in_progress",
+                github_run_id=67,
+                platform="android",
+            )
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 67,
+                "html_url": "https://github.com/x/y/actions/runs/67",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        # Not a success: conflict status (409) with the uuid + actual status.
+        self.assertEqual(409, result.status_code, result.content)
+        body = json.loads(result.content)
+        self.assertIn("uuid", body)
+        self.assertEqual("dispatch_lost", body["status"])
+        # The other task's binding is unchanged.
+        other = GithubRun.objects.get(uuid="other-task-67")
+        self.assertEqual(67, other.github_run_id)
+        self.assertEqual("in_progress", other.status)
+        # This task is unbound + dispatch_lost (recoverable), NOT an empty-ID success.
+        b = GithubRun.objects.get(uuid=body["uuid"])
+        self.assertIsNone(b.github_run_id)
+        self.assertEqual("dispatch_lost", b.status)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
     def test_idempotent_replay_returns_existing_task_without_redispatch(
         self, upload_input_blob, post
     ):

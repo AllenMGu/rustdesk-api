@@ -761,12 +761,43 @@ def generator_view(request):
                         updated_at=timezone.now(),
                     )
             except IntegrityError:
-                pass  # another task owns this run ID; keep that claim
+                # Issue #30 re-review 9ce416e7 P2-3: the unique constraint rejected
+                # this run ID — ANOTHER task already claims it. Re-read THIS task:
+                # the claim filter required run_id IS NULL, so it is still unbound.
+                # Record a recoverable state + reason and return a clear conflict
+                # response (uuid + actual status) instead of a 202 success carrying
+                # an empty ID. Any OTHER database error is NOT caught here and
+                # propagates as usual.
+                new_github_run.refresh_from_db()
+                if new_github_run.github_run_id is None:
+                    GithubRun.objects.filter(
+                        pk=new_github_run.pk,
+                        status__in=["dispatching", "dispatch_lost"],
+                        github_run_id__isnull=True,
+                    ).update(
+                        status="dispatch_lost",
+                        last_error=(
+                            f"workflow run {run_id} is already claimed by another "
+                            "task; the dispatch outcome cannot be linked"
+                        ),
+                        updated_at=timezone.now(),
+                    )
+                    new_github_run.refresh_from_db()
+                    Path(zip_path).unlink(missing_ok=True)
+                    return JsonResponse(
+                        {
+                            "error": f"workflow run {run_id} is already claimed by another task",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                        },
+                        status=409,
+                    )
+                # Defensive: this task somehow already has a binding — fall through
+                # so the response below reports the persisted (bound) run.
             # Always re-read: the response below is built from the FINALLY
             # persisted record, so a late success for an already-bound task
             # reports the bound run, not the late payload's run.
             new_github_run.refresh_from_db()
-            Path(zip_path).unlink(missing_ok=True)
             Path(zip_path).unlink(missing_ok=True)
 
             if is_json:
