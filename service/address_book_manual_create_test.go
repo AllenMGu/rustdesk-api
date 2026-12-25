@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
@@ -111,5 +112,41 @@ func TestCreateAddressBooksManualInTxDuplicateSubmitIdempotent(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("duplicate submission created %d rows, want 1", count)
+	}
+}
+
+// TestCreateAddressBooksManualInTxRejectsZeroUserIds is the regression for Issue
+// #30 re-review 9ce416e7 P2-2: a zero user id is invalid. A mixed list
+// [valid, 0] must NOT partially succeed (writing only the valid user), and [0]
+// must NOT report success with zero writes. The WHOLE batch is rejected with
+// zero writes (defense in depth; the controller rejects these up front too).
+func TestCreateAddressBooksManualInTxRejectsZeroUserIds(t *testing.T) {
+	setupABSycTestEnv(t, "file:ab_manual_zero?mode=memory&cache=shared")
+	if err := DB.AutoMigrate(&model.AddressBookCollection{}); err != nil {
+		t.Fatal(err)
+	}
+	user := model.User{Username: "manual-zero-user", AuthSource: model.AuthSourceLocal}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	as := &AddressBookService{}
+	// [valid, 0]: the whole batch is rejected, nothing written.
+	mixed := []*model.AddressBook{
+		{Id: "z-mixed-1", UserId: user.Id, Tags: custom_types.AutoJson(`[]`)},
+		{Id: "z-mixed-0", UserId: 0, Tags: custom_types.AutoJson(`[]`)},
+	}
+	if err := as.CreateAddressBooksManualInTx(mixed); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("mixed list with a zero id: err = %v, want ErrUserNotFound", err)
+	}
+	// [0]: rejected, zero writes.
+	if err := as.CreateAddressBooksManualInTx([]*model.AddressBook{{Id: "z-only-0", UserId: 0, Tags: custom_types.AutoJson(`[]`)}}); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("zero-only list: err = %v, want ErrUserNotFound", err)
+	}
+	var cnt int64
+	if err := DB.Model(&model.AddressBook{}).Count(&cnt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("zero-id batch wrote %d rows, want 0", cnt)
 	}
 }

@@ -106,12 +106,31 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 		response.Fail(c, 101, errList[0])
 		return
 	}
-	ul := len(f.UserIds)
-
-	if ul == 0 {
+	// Issue #30 re-review 9ce416e7 P2-2: reject any zero user id FIRST, then
+	// dedupe the valid ids, THEN decide multi-user. A mixed list like [valid, 0]
+	// used to pass the length check, trigger the multi-user tag/collection
+	// clearing, and partially succeed (writing only the valid user); [0] reported
+	// success with zero writes. Both must now fail with zero writes. Deduping also
+	// stops a repeated single id ([5, 5]) from being treated as multi-user (which
+	// would have wrongly cleared its tags/collection).
+	userIds := make([]uint, 0, len(f.UserIds))
+	seenUid := make(map[uint]bool, len(f.UserIds))
+	for _, uid := range f.UserIds {
+		if uid == 0 {
+			response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+			return
+		}
+		if !seenUid[uid] {
+			seenUid[uid] = true
+			userIds = append(userIds, uid)
+		}
+	}
+	if len(userIds) == 0 {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	f.UserIds = userIds
+	ul := len(f.UserIds)
 	if ul > 1 {
 		//多用户置空标签
 		f.Tags = []string{}

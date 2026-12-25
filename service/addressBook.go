@@ -688,6 +688,15 @@ func (s *AddressBookService) CreatePeerImportedAddressBooksInTx(req PeerImportRe
 // collection verification, idempotent dedupe, and transaction are kept.
 func (s *AddressBookService) CreateAddressBooksManualInTx(abs []*model.AddressBook) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
+		// Issue #30 re-review 9ce416e7 P2-2: a zero user id is invalid; reject the
+		// WHOLE batch instead of silently skipping it (which let a mixed list like
+		// [valid, 0] partially succeed). The controller rejects these up front; this
+		// is defense in depth for any other caller.
+		for _, ab := range abs {
+			if ab != nil && ab.UserId == 0 {
+				return ErrUserNotFound
+			}
+		}
 		// Issue #30 re-review 9ce416e7 P2-1: lock the distinct target users, then
 		// the distinct non-default collections, in a FIXED (id ASC) order before
 		// writing, so a concurrent user/collection deletion cannot commit between
