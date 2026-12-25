@@ -7,7 +7,6 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
-	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"gorm.io/gorm"
 	"strconv"
@@ -107,12 +106,31 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 		response.Fail(c, 101, errList[0])
 		return
 	}
-	ul := len(f.UserIds)
-
-	if ul == 0 {
+	// Issue #30 re-review 9ce416e7 P2-2: reject any zero user id FIRST, then
+	// dedupe the valid ids, THEN decide multi-user. A mixed list like [valid, 0]
+	// used to pass the length check, trigger the multi-user tag/collection
+	// clearing, and partially succeed (writing only the valid user); [0] reported
+	// success with zero writes. Both must now fail with zero writes. Deduping also
+	// stops a repeated single id ([5, 5]) from being treated as multi-user (which
+	// would have wrongly cleared its tags/collection).
+	userIds := make([]uint, 0, len(f.UserIds))
+	seenUid := make(map[uint]bool, len(f.UserIds))
+	for _, uid := range f.UserIds {
+		if uid == 0 {
+			response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+			return
+		}
+		if !seenUid[uid] {
+			seenUid[uid] = true
+			userIds = append(userIds, uid)
+		}
+	}
+	if len(userIds) == 0 {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	f.UserIds = userIds
+	ul := len(f.UserIds)
 	if ul > 1 {
 		//多用户置空标签
 		f.Tags = []string{}
@@ -140,7 +158,9 @@ func (ct *AddressBook) BatchCreate(c *gin.Context) {
 	// transaction, existing entries skipped idempotently, and every database
 	// error propagated instead of ignored (the old loop discarded Create
 	// errors and reported success even on partial failure).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(ts); err != nil {
+	// Issue #30 re-review 04dcf086 P2-1: manual creation has NO device — use
+	// the manual path (no Peer requirement, hand-entered fields kept as-is).
+	if err := service.AllService.AddressBookService.CreateAddressBooksManualInTx(ts); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
@@ -336,11 +356,26 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	// Issue #30 re-review 564f41f3 P2-4: the target user must actually exist, not
+	// merely have a non-zero ID. The in-transaction check in CreateAddressBooksInTx
+	// is authoritative; this pre-check fails fast.
+	if targetUser := service.AllService.UserService.InfoById(f.UserId); targetUser == nil || targetUser.Id == 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		return
+	}
 
 	if f.CollectionId != 0 {
 		collection := service.AllService.AddressBookService.CollectionInfoById(f.CollectionId)
 		if collection.Id == 0 {
 			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+			return
+		}
+		// Issue #30 re-review bc961bc6 P2-5: the collection must belong to the
+		// target user, not merely exist (the admin imports into another user's
+		// address book). The in-transaction re-check in CreateAddressBooksInTx is
+		// authoritative; this pre-check fails fast.
+		if collection.UserId != f.UserId {
+			response.Fail(c, 101, response.TranslateMsg(c, "NoAccess"))
 			return
 		}
 	}
@@ -352,26 +387,43 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	peers := service.AllService.PeerService.List(1, uint(pl), func(tx *gorm.DB) {
-		tx.Where("row_id in ?", f.PeerIds)
-	})
-	if peers.Total == 0 || pl != peers.Total {
+	// Issue #30 re-review d2d12332 P2-6: load the peers in ONE consistent query
+	// and verify the actual ID set before writing (the admin entry had the same
+	// Count/Find race as the personal one). Requested IDs are de-duplicated and
+	// every unique ID must resolve to an existing peer.
+	uniquePeerIds := make([]uint, 0, len(f.PeerIds))
+	seenPeerIds := make(map[uint]bool, len(f.PeerIds))
+	for _, id := range f.PeerIds {
+		if !seenPeerIds[id] {
+			seenPeerIds[id] = true
+			uniquePeerIds = append(uniquePeerIds, id)
+		}
+	}
+	peers, listErr := service.AllService.PeerService.ListByRowIds(uniquePeerIds)
+	if listErr != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+listErr.Error())
+		return
+	}
+	if len(peers) != len(uniquePeerIds) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
 
 	tags, _ := json.Marshal(f.Tags)
-	abs := make([]*model.AddressBook, 0, len(peers.Peers))
-	for _, peer := range peers.Peers {
-		ab := service.AllService.AddressBookService.FromPeer(peer)
-		ab.Tags = tags
-		ab.CollectionId = f.CollectionId
-		ab.UserId = f.UserId
-		abs = append(abs, ab)
+	// Issue #30 re-review 04dcf086 P2-2: pass the selected peer PRIMARY keys;
+	// the service re-locks those exact rows in fixed order inside the write
+	// transaction and builds the entries from their CURRENT attributes, so a
+	// deleted / recreated / transferred device is rejected instead of importing
+	// a same-business-id look-alike.
+	req := service.PeerImportRequest{
+		PeerRowIds:   uniquePeerIds,
+		UserId:       f.UserId,
+		CollectionId: f.CollectionId,
+		Tags:         tags,
 	}
 	// Issue #30 finding 22: all-or-nothing transactional creation with error
 	// propagation (the old loop discarded Create errors).
-	if err := service.AllService.AddressBookService.CreateAddressBooksInTx(abs); err != nil {
+	if err := service.AllService.AddressBookService.CreatePeerImportedAddressBooksInTx(req, false); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}

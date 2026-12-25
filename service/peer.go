@@ -126,11 +126,6 @@ func (ps *PeerService) BindLegacyDeviceIdentity(rowId uint, uuid string) bool {
 	return res.RowsAffected == 1
 }
 
-// EraseUserId 清除用户id, 用于用户删除
-func (ps *PeerService) EraseUserId(userId uint) error {
-	return DB.Model(&model.Peer{}).Where("user_id = ?", userId).Update("user_id", 0).Error
-}
-
 // ListByUserIds 根据用户id取列表
 func (ps *PeerService) ListByUserIds(userIds []uint, page, pageSize uint) (res *model.PeerList) {
 	res = &model.PeerList{}
@@ -156,6 +151,38 @@ func (ps *PeerService) List(page, pageSize uint, where func(tx *gorm.DB)) (res *
 	tx.Scopes(Paginate(page, pageSize))
 	tx.Find(&res.Peers)
 	return
+}
+
+// ListByRowIdsForUser loads the peers with the given row IDs owned by a user in
+// ONE consistent query. Unlike PeerService.List (Count + Find as separate
+// queries, with the Find error not propagated), this returns the actual peers
+// and any query error, so a caller can verify the full requested set before
+// writing instead of trusting a separately-computed count. Issue #30 re-review
+// d2d12332 P2-6.
+func (ps *PeerService) ListByRowIdsForUser(rowIds []uint, userId uint) ([]*model.Peer, error) {
+	if len(rowIds) == 0 {
+		return nil, nil
+	}
+	var peers []*model.Peer
+	if err := DB.Where("row_id IN ? AND user_id = ?", rowIds, userId).Find(&peers).Error; err != nil {
+		return nil, err
+	}
+	return peers, nil
+}
+
+// ListByRowIds loads the peers with the given row IDs (any owner) in ONE
+// consistent query, returning the actual peers and any query error. Issue
+// #30 re-review d2d12332 P2-6 (admin batch-import entry, which is not scoped
+// to a single peer owner).
+func (ps *PeerService) ListByRowIds(rowIds []uint) ([]*model.Peer, error) {
+	if len(rowIds) == 0 {
+		return nil, nil
+	}
+	var peers []*model.Peer
+	if err := DB.Where("row_id IN ?", rowIds).Find(&peers).Error; err != nil {
+		return nil, err
+	}
+	return peers, nil
 }
 
 // ListFilterByUserId 根据用户id过滤Peer列表

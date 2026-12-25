@@ -64,7 +64,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.10'
+          go-version: '1.26'
           cache: false
 
       - name: Test Web Client API payloads and security suite
@@ -151,7 +151,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.10'
+          go-version: '1.26'
       - run: go test -mod=mod -count=1 -v ./cmd -run '^TestMigrationAcrossDatabases$'
         env:
           RUSTDESK_TEST_MYSQL_DSN: "migration_test:test-password@tcp(127.0.0.1:${{ job.services.mysql.ports['3306'] }})/rustdesk_migration_test?charset=utf8mb4&parseTime=true"

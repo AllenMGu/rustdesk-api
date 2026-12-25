@@ -226,9 +226,14 @@ func (us *UserService) ListDTO(page, pageSize uint, where func(tx *gorm.DB)) (re
 	return
 }
 
-func (us *UserService) ListByIds(ids []uint) (res []*model.User) {
-	DB.Where("id in ?", ids).Find(&res)
-	return res
+func (us *UserService) ListByIds(ids []uint) (res []*model.User, err error) {
+	// Issue #30 re-review bc961bc6 P2-7: propagate a read failure instead of an
+	// empty user set that would silently drop the shared collections whose owners
+	// could not be loaded.
+	if err = DB.Where("id in ?", ids).Find(&res).Error; err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // ListByGroupId 根据组id取用户列表
@@ -384,6 +389,21 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 re-review d2d12332 #14: delete the PERSONAL sharing rules
+		// where the deleted user is the RECIPIENT (ToId). Type=personal (1)
+		// scopes to user recipients only, so a GROUP with the same numeric ID
+		// (Type=group, equal ToId) is NOT touched. These grants dangle once the
+		// recipient is gone; the owner-side rules (user_id, above) are already
+		// removed.
+		if err := tx.Where("to_id = ? AND type = ?", current.Id, model.ShareAddressBookRuleTypePersonal).Delete(&model.AddressBookCollectionRule{}).Error; err != nil {
+			return err
+		}
+		// Issue #30 re-review d2d12332 #14: delete the user's tags in the SAME
+		// transaction (user-scoped metadata; leaving them would orphan rows that
+		// point at a deleted user / deleted collections).
+		if err := tx.Where("user_id = ?", current.Id).Delete(&model.Tag{}).Error; err != nil {
+			return err
+		}
 		// Issue #30 finding 15: revoke the account's sessions in the same
 		// transaction so a deleted user can never keep a live session and no
 		// orphaned token rows are left behind.
@@ -395,15 +415,19 @@ func (us *UserService) Delete(u *model.User) error {
 		if err := tx.Where("user_id = ?", current.Id).Delete(&model.ShareRecord{}).Error; err != nil {
 			return err
 		}
+		// Issue #30 re-review 3d77c1f8 #14: unlink the user's peers in the SAME
+		// transaction. Previously the unlink (PeerService.EraseUserId) ran only
+		// after the commit and its error was merely logged — Delete still
+		// returned success, so devices could keep pointing at a now-deleted
+		// user. Now a failed unlink rolls the whole deletion back and the error
+		// reaches the caller, leaving no partially-deleted state.
+		if err := tx.Model(&model.Peer{}).Where("user_id = ?", current.Id).Update("user_id", 0).Error; err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return err
-	}
-	// 删除关联的peer
-	if err := AllService.PeerService.EraseUserId(u.Id); err != nil {
-		Logger.Warn("User deleted successfully, but failed to unlink peer.")
-		return nil
 	}
 	return nil
 }

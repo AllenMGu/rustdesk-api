@@ -795,3 +795,371 @@ func TestLegacy273UpgradeBackfillsInitMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestMigrate245HistoricalFailureKeepsOldVersion 回归 Issue #30 复审 3d77c1f8
+// #13：245/246 历史数据迁移现已移入 Migrate 事务内、在版本行提交**之前**执行，
+// 且错误向上传播。历史步骤失败时必须中止迁移、保持旧版本（不记录新版本），并
+// 可在下次启动重试。Issue #30 复审 74288a16 跟进：从 SQLite 扩展到真实
+// MySQL/PostgreSQL（各方言的失败注入触发器）。MySQL/PG 用**独立**测试库
+// （RUSTDESK_TEST_*_MIGRATE_DSN），因为跨库矩阵独占 rustdesk_test 且要求其
+// 为空。
+func TestMigrate245HistoricalFailureKeepsOldVersion(t *testing.T) {
+	for _, engine := range []struct {
+		name        string
+		dsnEnv      string
+		open        func(string) gorm.Dialector
+		failTrigger []string // 方言特定：让任意 oauths UPDATE 失败（逐条执行）
+		dropTrigger []string // 修复：逐条移除（PG 驱动不接受多语句串）
+	}{
+		{config.TypeSqlite, "", sqlite.Open,
+			[]string{"CREATE TRIGGER fail_oauth_update BEFORE UPDATE ON oauths BEGIN SELECT RAISE(ABORT, 'oauths update blocked'); END"},
+			[]string{"DROP TRIGGER fail_oauth_update"}},
+		{config.TypeMysql, "RUSTDESK_TEST_MYSQL_MIGRATE_DSN", func(dsn string) gorm.Dialector {
+			return mysql.New(mysql.Config{DSN: dsn, DefaultStringSize: 256})
+		},
+			[]string{"CREATE TRIGGER fail_oauth_update BEFORE UPDATE ON oauths FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'oauths update blocked'"},
+			[]string{"DROP TRIGGER fail_oauth_update"}},
+		{config.TypePostgresql, "RUSTDESK_TEST_POSTGRES_MIGRATE_DSN", postgres.Open,
+			[]string{
+				`CREATE FUNCTION rdgen_fail_oauth_update() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'oauths update blocked'; END; $$ LANGUAGE plpgsql`,
+				`CREATE TRIGGER fail_oauth_update BEFORE UPDATE ON oauths FOR EACH ROW EXECUTE FUNCTION rdgen_fail_oauth_update()`,
+			},
+			[]string{"DROP TRIGGER fail_oauth_update ON oauths", "DROP FUNCTION rdgen_fail_oauth_update()"}},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := "file:migrate245_hist?mode=memory&cache=shared"
+			if engine.dsnEnv != "" {
+				dsn = os.Getenv(engine.dsnEnv)
+				if dsn == "" {
+					t.Skipf("%s is unset", engine.dsnEnv)
+				}
+			}
+			db := setupMigrationDatabase(t, engine.open(dsn), engine.name)
+			if db.Migrator().HasTable(&model.Version{}) || db.Migrator().HasTable(&model.Oauth{}) {
+				t.Fatal("an empty migration test database is required")
+			}
+			// 旧库：版本 244（低于 245/246）。
+			if err := Migrate(244); err != nil {
+				t.Fatalf("baseline Migrate(244): %v", err)
+			}
+			if v := maxVersion(t, db); v != 244 {
+				t.Fatalf("baseline version = %d, want 244", v)
+			}
+			// 插入一行 oauth，使 245 迁移的 UPDATE 确实触及行；并注入触发器让任意
+			// oauths UPDATE 失败，模拟历史迁移出错。
+			if err := db.Create(&model.Oauth{Op: "google", ClientId: "cid", ClientSecret: "sec"}).Error; err != nil {
+				t.Fatalf("seed oauth row: %v", err)
+			}
+			for _, stmt := range engine.failTrigger {
+				if err := db.Exec(stmt).Error; err != nil {
+					t.Fatalf("create trigger: %v", err)
+				}
+			}
+			// 升级到 274 必须因 245 历史迁移出错而失败，且不得记录 274。
+			if err := Migrate(274); err == nil {
+				t.Fatal("Migrate(274) must fail when the 245 historical migration errors")
+			}
+			if v := maxVersion(t, db); v != 244 {
+				t.Fatalf("version after failed migration = %d, want 244 (old version kept for retry)", v)
+			}
+			// 修复 + 重试：移除触发器后迁移完成并记录 274。
+			for _, stmt := range engine.dropTrigger {
+				if err := db.Exec(stmt).Error; err != nil {
+					t.Fatalf("drop trigger: %v", err)
+				}
+			}
+			if err := Migrate(274); err != nil {
+				t.Fatalf("Migrate(274) after repair: %v", err)
+			}
+			if v := maxVersion(t, db); v != 274 {
+				t.Fatalf("version after retry = %d, want 274", v)
+			}
+			// 成功重试后 245 迁移的效果已落库：oauth_type 由 op 同步而来。
+			var oa model.Oauth
+			if err := db.Where("op = ?", "google").First(&oa).Error; err != nil {
+				t.Fatalf("read oauth row: %v", err)
+			}
+			if oa.OauthType != "google" {
+				t.Fatalf("oauth_type = %q, want google (245 migration synced it from op)", oa.OauthType)
+			}
+		})
+	}
+}
+
+// TestMigrate245DoesNotClobberCurrentFormatBindings verifies the Issue #30
+// re-review d2d12332 P1-4 fix: the 245/246 historical migrations only touch rows
+// that are provably in the pre-245 format. A database whose version row is
+// missing (prevVersion=0 — the "business data present but version unknown"
+// scenario the re-review flagged) must NOT have current-format bindings' valid
+// oauth_type/op fields blanked out, while genuinely old-format rows are still
+// migrated.
+func TestMigrate245DoesNotClobberCurrentFormatBindings(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_clobber?mode=memory&cache=shared")
+	// Baseline schema at 244, then empty the version table so the next Migrate
+	// sees prevVersion=0 (unknown version with business data present).
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	// Current-format user_third: OauthType/Op set, deprecated ThirdType empty.
+	current := model.UserThird{UserId: 1, UnionId: "cur-union", ThirdType: "", OauthType: "google", Op: "google"}
+	current.OauthUser = model.OauthUser{OpenId: "cur-openid", Email: "cur@example.com"}
+	if err := db.Create(&current).Error; err != nil {
+		t.Fatalf("seed current-format user_third: %v", err)
+	}
+	// Old-format user_third: ThirdType set, OauthType/Op empty (pre-245).
+	legacy := model.UserThird{UserId: 2, UnionId: "legacy-union", ThirdType: "github", OauthType: "", Op: ""}
+	legacy.OauthUser = model.OauthUser{OpenId: "legacy-openid"}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("seed legacy-format user_third: %v", err)
+	}
+	// Current-format oauth: OauthType set (must not be overwritten).
+	if err := db.Create(&model.Oauth{Op: "oidc", OauthType: "oidc", ClientId: "cid", ClientSecret: "sec"}).Error; err != nil {
+		t.Fatalf("seed current-format oauth: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	var cur model.UserThird
+	if err := db.Where("user_id = ?", 1).First(&cur).Error; err != nil {
+		t.Fatalf("read current user_third: %v", err)
+	}
+	if cur.OauthType != "google" || cur.Op != "google" {
+		t.Fatalf("current-format user_third clobbered: oauth_type=%q op=%q, want google/google", cur.OauthType, cur.Op)
+	}
+	var leg model.UserThird
+	if err := db.Where("user_id = ?", 2).First(&leg).Error; err != nil {
+		t.Fatalf("read legacy user_third: %v", err)
+	}
+	if leg.OauthType != "github" || leg.Op != "github" {
+		t.Fatalf("legacy user_third not migrated: oauth_type=%q op=%q, want github/github", leg.OauthType, leg.Op)
+	}
+	var oa model.Oauth
+	if err := db.Where("client_id = ?", "cid").First(&oa).Error; err != nil {
+		t.Fatalf("read oauth: %v", err)
+	}
+	if oa.OauthType != "oidc" {
+		t.Fatalf("current-format oauth clobbered: oauth_type=%q, want oidc", oa.OauthType)
+	}
+}
+
+// TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly covers issue #30
+// re-review 75bd7097 P1-1: the 245 email backfill must NOT overwrite a current
+// OIDC user's real email with the OpenId (the OIDC sub, not an email), and must
+// fill a legacy user's email only when it is still empty. It creates real user
+// rows and mixes current/legacy bindings — the previous test only checked the
+// binding fields and never created/checked the user rows.
+func TestMigrate245PreservesCurrentEmailsAndBackfillsLegacyOnly(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_email?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	mkUser := func(username, email string) uint {
+		u := model.User{Username: username, AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE, Email: email}
+		if err := db.Create(&u).Error; err != nil {
+			t.Fatalf("seed user %s: %v", username, err)
+		}
+		return u.Id
+	}
+	currentUID := mkUser("oidc-current", "current@example.org")
+	legacyEmptyUID := mkUser("legacy-empty", "")
+	legacyHasEmailUID := mkUser("legacy-hasemail", "existing@example.org")
+
+	// Current OIDC binding: deprecated ThirdType empty; OpenId is the OIDC sub
+	// (NOT an email). The user already has a real email that must survive.
+	cur := model.UserThird{UserId: currentUID, UnionId: "cur-union", ThirdType: "", OauthType: "google", Op: "google"}
+	cur.OauthUser = model.OauthUser{OpenId: "current-subject"}
+	if err := db.Create(&cur).Error; err != nil {
+		t.Fatalf("seed current binding: %v", err)
+	}
+	// Legacy Google email-flow binding: ThirdType='google', new columns empty;
+	// OpenId holds the old email. User email empty -> backfilled.
+	leg := model.UserThird{UserId: legacyEmptyUID, UnionId: "leg-union", ThirdType: "google", OauthType: "", Op: ""}
+	leg.OauthUser = model.OauthUser{OpenId: "legacy@example.org"}
+	if err := db.Create(&leg).Error; err != nil {
+		t.Fatalf("seed legacy binding: %v", err)
+	}
+	// Legacy binding whose user ALREADY has an email -> preserved.
+	leg2 := model.UserThird{UserId: legacyHasEmailUID, UnionId: "leg2-union", ThirdType: "google", OauthType: "", Op: ""}
+	leg2.OauthUser = model.OauthUser{OpenId: "other@example.org"}
+	if err := db.Create(&leg2).Error; err != nil {
+		t.Fatalf("seed legacy binding with existing email: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	emailOf := func(id uint) string {
+		var u model.User
+		if err := db.Where("id = ?", id).First(&u).Error; err != nil {
+			t.Fatalf("read user %d: %v", id, err)
+		}
+		return u.Email
+	}
+	if got := emailOf(currentUID); got != "current@example.org" {
+		t.Fatalf("current OIDC user email clobbered: %q, want current@example.org (OpenId is the OIDC sub, not an email)", got)
+	}
+	if got := emailOf(legacyEmptyUID); got != "legacy@example.org" {
+		t.Fatalf("legacy user email not backfilled: %q, want legacy@example.org", got)
+	}
+	if got := emailOf(legacyHasEmailUID); got != "existing@example.org" {
+		t.Fatalf("legacy user existing email overwritten: %q, want existing@example.org", got)
+	}
+}
+
+// TestMigrate245BackfillRequiresLegacyFlowAndValidEmail covers issue #30
+// re-review 564f41f3 P1-2: the 245 email backfill must ONLY fill a user's empty
+// email from a binding CONFIRMED to be the legacy Google email flow (op empty or
+// 'google') AND whose OpenId is a valid email. A custom-IdP op, a non-email
+// OpenId (OIDC sub), or a user with more than one candidate must be left
+// untouched (email stays empty) for manual review. Re-running the migration is
+// safe.
+func TestMigrate245BackfillRequiresLegacyFlowAndValidEmail(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_p12?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	mkUser := func(username string) uint {
+		u := model.User{Username: username, AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE, Email: ""}
+		if err := db.Create(&u).Error; err != nil {
+			t.Fatalf("seed user %s: %v", username, err)
+		}
+		return u.Id
+	}
+	// Case 1: custom-IdP op (NOT the legacy email flow) + non-email OpenId.
+	customUID := mkUser("custom-idp-user")
+	c1 := model.UserThird{UserId: customUID, UnionId: "c1-union", ThirdType: "google", OauthType: "", Op: "custom-idp"}
+	c1.OauthUser = model.OauthUser{OpenId: "subject-3"}
+	if err := db.Create(&c1).Error; err != nil {
+		t.Fatalf("seed custom-idp binding: %v", err)
+	}
+	// Case 2: legacy-flow op (empty) but a NON-EMAIL OpenId (OIDC sub).
+	nonEmailUID := mkUser("non-email-user")
+	c2 := model.UserThird{UserId: nonEmailUID, UnionId: "c2-union", ThirdType: "google", OauthType: "", Op: ""}
+	c2.OauthUser = model.OauthUser{OpenId: "subject-9"}
+	if err := db.Create(&c2).Error; err != nil {
+		t.Fatalf("seed non-email binding: %v", err)
+	}
+	// Case 3: a user with TWO legacy-flow candidates (ambiguous) -> untouched.
+	ambigUID := mkUser("ambiguous-user")
+	c3a := model.UserThird{UserId: ambigUID, UnionId: "c3a-union", ThirdType: "google", OauthType: "", Op: ""}
+	c3a.OauthUser = model.OauthUser{OpenId: "a@example.org"}
+	if err := db.Create(&c3a).Error; err != nil {
+		t.Fatalf("seed ambiguous binding a: %v", err)
+	}
+	c3b := model.UserThird{UserId: ambigUID, UnionId: "c3b-union", ThirdType: "google", OauthType: "", Op: ""}
+	c3b.OauthUser = model.OauthUser{OpenId: "b@example.org"}
+	if err := db.Create(&c3b).Error; err != nil {
+		t.Fatalf("seed ambiguous binding b: %v", err)
+	}
+	// Case 4: a genuine legacy-flow binding with a valid email -> backfilled.
+	legitUID := mkUser("legit-user")
+	c4 := model.UserThird{UserId: legitUID, UnionId: "c4-union", ThirdType: "google", OauthType: "", Op: ""}
+	c4.OauthUser = model.OauthUser{OpenId: "real@example.org"}
+	if err := db.Create(&c4).Error; err != nil {
+		t.Fatalf("seed legit binding: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+	// Duplicate run: re-running the migration must not fail or change results.
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274) rerun: %v", err)
+	}
+
+	emailOf := func(id uint) string {
+		var u model.User
+		if err := db.Where("id = ?", id).First(&u).Error; err != nil {
+			t.Fatalf("read user %d: %v", id, err)
+		}
+		return u.Email
+	}
+	if got := emailOf(customUID); got != "" {
+		t.Fatalf("custom-IdP binding must not backfill email: got %q, want empty", got)
+	}
+	if got := emailOf(nonEmailUID); got != "" {
+		t.Fatalf("non-email OpenId must not backfill email: got %q, want empty", got)
+	}
+	if got := emailOf(ambigUID); got != "" {
+		t.Fatalf("ambiguous user (multiple candidates) must not be backfilled: got %q, want empty", got)
+	}
+	if got := emailOf(legitUID); got != "real@example.org" {
+		t.Fatalf("legacy-flow valid email not backfilled: got %q, want real@example.org", got)
+	}
+}
+
+// TestMigrate245MixedFieldsPreserveOpAndSkipHybridEmail covers the two mixed-data
+// risks from issue #30 review bc961bc6 P1-1: (1) an already-set op (custom IdP)
+// must NOT be overwritten by third_type, and (2) a hybrid row that kept
+// third_type='google' while already carrying oauth_type must NOT have its
+// non-email OpenId (subject) backfilled into an empty user email.
+func TestMigrate245MixedFieldsPreserveOpAndSkipHybridEmail(t *testing.T) {
+	db := setupMigrateTestEnv(t, "file:migrate245_mixed?mode=memory&cache=shared")
+	if err := Migrate(244); err != nil {
+		t.Fatalf("baseline Migrate(244): %v", err)
+	}
+	if err := db.Where("version > ?", 0).Delete(&model.Version{}).Error; err != nil {
+		t.Fatalf("empty version table: %v", err)
+	}
+
+	// (1) op preservation: new op already set + third_type set + oauth_type empty.
+	opUser := model.User{Username: "op-preserve", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := db.Create(&opUser).Error; err != nil {
+		t.Fatalf("seed op user: %v", err)
+	}
+	opRow := model.UserThird{UserId: opUser.Id, UnionId: "op-union", ThirdType: "oidc", OauthType: "", Op: "custom-idp"}
+	opRow.OauthUser = model.OauthUser{OpenId: "op-openid"}
+	if err := db.Create(&opRow).Error; err != nil {
+		t.Fatalf("seed op-preserve binding: %v", err)
+	}
+
+	// (2) hybrid email: new fields set (oauth_type='google') but third_type='google'
+	// retained, user email EMPTY, OpenId is a non-email subject.
+	hybUser := model.User{Username: "hybrid-email", AuthSource: model.AuthSourceLocal, Status: model.COMMON_STATUS_ENABLE}
+	if err := db.Create(&hybUser).Error; err != nil {
+		t.Fatalf("seed hybrid user: %v", err)
+	}
+	hybRow := model.UserThird{UserId: hybUser.Id, UnionId: "hyb-union", ThirdType: "google", OauthType: "google", Op: "google"}
+	hybRow.OauthUser = model.OauthUser{OpenId: "hybrid-subject"}
+	if err := db.Create(&hybRow).Error; err != nil {
+		t.Fatalf("seed hybrid binding: %v", err)
+	}
+
+	if err := Migrate(274); err != nil {
+		t.Fatalf("Migrate(274): %v", err)
+	}
+
+	var gotOp model.UserThird
+	if err := db.Where("user_id = ?", opUser.Id).First(&gotOp).Error; err != nil {
+		t.Fatalf("read op-preserve binding: %v", err)
+	}
+	if gotOp.Op != "custom-idp" {
+		t.Fatalf("op overwritten: %q, want custom-idp (third_type must not clobber an already-set op)", gotOp.Op)
+	}
+	if gotOp.OauthType != "oidc" {
+		t.Fatalf("oauth_type not backfilled: %q, want oidc", gotOp.OauthType)
+	}
+
+	var hybU model.User
+	if err := db.Where("id = ?", hybUser.Id).First(&hybU).Error; err != nil {
+		t.Fatalf("read hybrid user: %v", err)
+	}
+	if hybU.Email != "" {
+		t.Fatalf("hybrid record backfilled email with non-email source: %q, want empty", hybU.Email)
+	}
+}

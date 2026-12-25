@@ -118,19 +118,56 @@ func (i *WebClient) ServerConfig(c *gin.Context) {
 	}
 
 	addAddressBook(u, 0, u.Username, model.ShareAddressBookRuleRuleFullControl)
-	ownedCollections := service.AllService.AddressBookService.ListCollectionByUserId(u.Id)
-	for _, collection := range ownedCollections.AddressBookCollection {
+	// Issue #30 re-review 3d77c1f8 #19 + d2d12332 P2-8: enumerate ALL owned
+	// collections, and propagate a read failure instead of returning a partial
+	// config as a successful response.
+	collections, err := service.AllService.AddressBookService.ListAllCollectionsByUserId(u.Id)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, collection := range collections {
 		addAddressBook(u, collection.Id, collection.Name, model.ShareAddressBookRuleRuleFullControl)
 	}
 
 	maxRules := map[uint]int{}
-	for _, rule := range service.AllService.AddressBookService.CollectionReadRules(u) {
+	readRules, err := service.AllService.AddressBookService.CollectionReadRules(u)
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	for _, rule := range readRules {
 		if rule.Rule > maxRules[rule.CollectionId] {
 			maxRules[rule.CollectionId] = rule.Rule
 		}
 	}
-	for _, collection := range service.AllService.AddressBookService.ListCollectionByIds(utils.Keys(maxRules)) {
-		owner := service.AllService.UserService.InfoById(collection.UserId)
+	sharedCollections, err := service.AllService.AddressBookService.ListCollectionByIds(utils.Keys(maxRules))
+	if err != nil {
+		response.Error(c, err.Error())
+		return
+	}
+	// Issue #30 re-review 564f41f3 P2-6: load the shared-collection owners with
+	// the batch query that returns an error, instead of InfoById (which swallows
+	// a DB failure and would silently drop a shared collection whose owner could
+	// not be loaded). Only an owner confirmed absent is skipped; a read failure
+	// is propagated so a partial config is never returned as success.
+	ownerById := make(map[uint]*model.User)
+	if len(sharedCollections) > 0 {
+		ownerIds := make([]uint, 0, len(sharedCollections))
+		for _, collection := range sharedCollections {
+			ownerIds = append(ownerIds, collection.UserId)
+		}
+		owners, listErr := service.AllService.UserService.ListByIds(ownerIds)
+		if listErr != nil {
+			response.Error(c, listErr.Error())
+			return
+		}
+		for _, owner := range owners {
+			ownerById[owner.Id] = owner
+		}
+	}
+	for _, collection := range sharedCollections {
+		owner := ownerById[collection.UserId]
 		if owner == nil || owner.Id == 0 || owner.Id == u.Id {
 			continue
 		}

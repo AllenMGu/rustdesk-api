@@ -75,7 +75,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23'
+          go-version: '1.26'
           cache: false
 
       - name: Test Web Client route
@@ -104,7 +104,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.10'
+          go-version: '1.26'
           cache: false
 
       - name: Build the real API binary from source
@@ -253,18 +253,52 @@ jobs:
             exit 1
           fi
           echo "Full-S6 container is healthy (declared healthcheck)"
+          # Issue #30 re-review bc961bc6: record the listening api PID, stop the
+          # service, and assert the port is actually released (HTTP unavailable)
+          # and the old process is gone; after restart assert a process answers.
+          api_pid_before=$(docker exec full-s6-api-probe pidof apimain 2>/dev/null || true)
+          echo "api pid before stop: ${api_pid_before:-<none>}"
           docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -d /run/s6-rc/servicedirs/api
           if ! wait_health unhealthy 60; then
             echo "stopping the api service did not make the container unhealthy" >&2
             exit 1
           fi
           echo "container is unhealthy with the api service stopped"
+          # The api must stop answering HTTP while stopped: this proves the old
+          # process exited and released :21114 (otherwise the restart below would
+          # hit "address already in use"). Wait for it to go down, then confirm.
+          for _ in $(seq 1 12); do
+            if ! curl -sf -o /dev/null http://127.0.0.1:21114/api/health 2>/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+          if curl -sf -o /dev/null http://127.0.0.1:21114/api/health 2>/dev/null; then
+            echo "the api still answered HTTP after the service was stopped (port not released)" >&2
+            exit 1
+          fi
+          echo "api HTTP is unavailable while the service is stopped"
+          api_pid_after_stop=$(docker exec full-s6-api-probe pidof apimain 2>/dev/null || true)
+          echo "api pid after stop: ${api_pid_after_stop:-<none>}"
+          if [ -n "$api_pid_before" ] && [ "$api_pid_after_stop" = "$api_pid_before" ]; then
+            echo "the old api process ($api_pid_before) is still running after the stop" >&2
+            exit 1
+          fi
           docker exec full-s6-api-probe /package/admin/s6/command/s6-svc -u /run/s6-rc/servicedirs/api
           if ! wait_health healthy 60; then
             echo "the container did not recover to healthy after restarting the api service" >&2
             exit 1
           fi
           echo "container recovered to healthy after api restart"
+          # A process must answer HTTP again after the restart (the exec-d apimain
+          # binds :21114 fresh). Record the new PID for the log.
+          if ! curl -sf -o /dev/null http://127.0.0.1:21114/api/health 2>/dev/null; then
+            echo "the api did not answer HTTP after the restart" >&2
+            exit 1
+          fi
+          api_pid_after_restart=$(docker exec full-s6-api-probe pidof apimain 2>/dev/null || true)
+          echo "api pid after restart: ${api_pid_after_restart:-<none>}"
+          echo "api HTTP answered after restart (new process)"
           exit 0
 
       - name: Build and smoke-test the Full S6 Generator image

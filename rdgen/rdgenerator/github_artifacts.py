@@ -240,13 +240,38 @@ def _directory_size(path):
     return total
 
 
+def _sanity_check_archive(archive_path):
+    """Issue #30 re-review 3d77c1f8 #28: minimal alternative verification when
+    GitHub provides no digest — the archive must exist and be non-empty. This
+    is NOT a cryptographic guarantee; official releases should set
+    ARTIFACT_REQUIRE_DIGEST so a missing digest is rejected instead."""
+    path = Path(archive_path)
+    if not path.is_file():
+        raise ValueError(f"artifact archive is missing: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"artifact archive is empty: {path}")
+
+
 def _verify_archive_digest(archive_path, artifact):
     """Issue #30 finding 28: verify the downloaded archive against the
-    artifact's SHA-256 digest when GitHub provides one. A missing digest
-    (older API responses) skips verification; a malformed or mismatching
-    digest fails the build."""
+    artifact's SHA-256 digest when GitHub provides one. A malformed or
+    mismatching digest fails the build. Issue #30 re-review 3d77c1f8 #28: a
+    MISSING digest is no longer silently skipped — strict mode
+    (ARTIFACT_REQUIRE_DIGEST, used for official releases) rejects it; otherwise
+    the gap is logged and a basic sanity check stands in for the digest."""
     digest = artifact.get("digest") if isinstance(artifact, dict) else None
     if not digest:
+        if getattr(settings, "ARTIFACT_REQUIRE_DIGEST", False):
+            raise ValueError(
+                "GitHub returned no artifact digest and ARTIFACT_REQUIRE_DIGEST "
+                "is set; refusing to accept an unverified release artifact"
+            )
+        logger.warning(
+            "GitHub returned no artifact digest for %s; skipping SHA-256 "
+            "verification (set ARTIFACT_REQUIRE_DIGEST=true to reject such "
+            "artifacts in official releases)", archive_path,
+        )
+        _sanity_check_archive(archive_path)
         return
     digest = str(digest).strip()
     if digest.lower().startswith("sha256:"):

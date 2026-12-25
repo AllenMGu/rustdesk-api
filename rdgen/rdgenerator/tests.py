@@ -16,6 +16,8 @@ import pyzipper
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import IntegrityError, transaction
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -330,7 +332,22 @@ class CustomConfigTests(SimpleTestCase):
         self.assertNotIn("custom-fps", config["default-settings"])
 
 
-class GeneratorPlatformDispatchTests(TestCase):
+class _ResolveSourceShaMockMixin:
+    """Issue #30 re-review d2d12332 P1-1: the generator dispatch resolves the
+    source ref to a commit SHA via a GitHub GET. Mix into any test class that
+    drives the dispatch path so the GET is mocked and no test depends on the
+    external network; the resolved SHA is a fixed placeholder."""
+
+    def setUp(self):
+        super().setUp()
+        get_patcher = patch("rdgenerator.views.requests.get")
+        self.addCleanup(get_patcher.stop)
+        sha_response = Mock(status_code=200)
+        sha_response.json.return_value = {"sha": "b" * 40}
+        get_patcher.start().return_value = sha_response
+
+
+class GeneratorPlatformDispatchTests(_ResolveSourceShaMockMixin, TestCase):
     @override_settings(
         GHUSER="AllenMGu",
         REPONAME="rustdesk-api",
@@ -381,9 +398,15 @@ class GeneratorPlatformDispatchTests(TestCase):
         self.assertIn("generator-android.yml/dispatches", request.args[0])
         self.assertEqual("a" * 40, request.kwargs["json"]["inputs"]["input_blob_sha"])
         self.assertTrue(request.kwargs["json"]["inputs"]["build_uuid"])
+        # Issue #30 re-review d2d12332 P1-2: the workflow checkout is pinned to
+        # the resolved commit SHA via source_ref; the undeclared source_sha
+        # input is gone.
+        inputs = request.kwargs["json"]["inputs"]
+        self.assertEqual("b" * 40, inputs["source_ref"])
+        self.assertNotIn("source_sha", inputs)
 
 
-class BuildTaskPersistenceTests(TestCase):
+class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):
     """Issue #30 finding 27: build tasks are recorded before the workflow is
     triggered, dispatch failures leave a trace, requests are idempotent, and
     orphaned dispatches are reconciled by the poll command."""
@@ -452,15 +475,19 @@ class BuildTaskPersistenceTests(TestCase):
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
-    def test_connection_error_is_persisted_as_dispatch_failed(
+    def test_connection_error_is_persisted_as_recoverable_dispatch_lost(
         self, upload_input_blob, post
     ):
+        # Issue #30 re-review bc961bc6 P2-4: a connection error means the
+        # dispatch outcome is UNKNOWN (GitHub may have received the request),
+        # so the task is recorded as dispatch_lost - recoverable via
+        # recover_dispatch_lost - instead of the terminal dispatch_failed.
         upload_input_blob.return_value = "a" * 40
         post.side_effect = requests.ConnectionError("boom")
         result = self._post_generator(self.client)
         self.assertEqual(500, result.status_code)
         github_run = GithubRun.objects.get()
-        self.assertEqual("dispatch_failed", github_run.status)
+        self.assertEqual("dispatch_lost", github_run.status)
         self.assertIn("Connection error", github_run.last_error)
 
     @patch("rdgenerator.views.requests.post")
@@ -486,8 +513,232 @@ class BuildTaskPersistenceTests(TestCase):
         result = self._post_generator(self.client)
         self.assertEqual(502, result.status_code)
         github_run = GithubRun.objects.get()
-        self.assertEqual("dispatch_failed", github_run.status)
+        # Issue #30 re-review 564f41f3 P2-3: a 200 without a workflow run ID is an
+        # UNKNOWN outcome (the run may still exist), so it is persisted as
+        # dispatch_lost (recoverable via recover_dispatch_lost), not dispatch_failed.
+        self.assertEqual("dispatch_lost", github_run.status)
         self.assertIn("workflow run ID", github_run.last_error)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_5xx_response_status_matches_persisted_record(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: a 5xx leaves the outcome unknown;
+        # the task is persisted as dispatch_lost AND the response must report the
+        # PERSISTED status (not the stale in-memory "dispatching") + the uuid.
+        upload_input_blob.return_value = "a" * 40
+        post.return_value = Mock(status_code=503)
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual("dispatch_lost", body["status"])
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_connection_error_response_includes_uuid_and_status(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the connection-error response must
+        # carry the task uuid + the persisted (dispatch_lost) status.
+        upload_input_blob.return_value = "a" * 40
+        post.side_effect = requests.ConnectionError("boom")
+        result = self._post_generator(self.client)
+        self.assertEqual(500, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+        self.assertEqual("dispatch_lost", body["status"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_missing_run_id_response_includes_uuid_and_status(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: a 200 without a run ID is an unknown
+        # outcome; the response must carry the uuid + the persisted status.
+        upload_input_blob.return_value = "a" * 40
+        response = Mock(status_code=200)
+        response.json.return_value = {}
+        post.return_value = response
+        result = self._post_generator(self.client)
+        self.assertEqual(502, result.status_code)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("dispatch_lost", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(str(github_run.uuid), body["uuid"])
+        self.assertEqual("dispatch_lost", body["status"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_after_poller_marked_lost_is_accepted(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the poller marked the task
+        # dispatch_lost (no run ID) before a LATE 200 with a valid run ID arrives.
+        # The valid run ID is real evidence and must be ACCEPTED (bound, in
+        # progress), not discarded as an empty 202.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the poller marking the task lost while the dispatch is in
+            # flight (outcome unknown, no run ID yet).
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(status="dispatch_lost")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 777,
+                "html_url": "https://github.com/x/y/actions/runs/777",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(777, github_run.github_run_id)
+        body = json.loads(result.content)
+        self.assertEqual("in_progress", body["status"])
+        self.assertEqual(777, body["workflow_run_id"])
+        self.assertIn("/runs/777", body["log_url"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_does_not_clobber_bound_run_or_mix_log_url(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review 04dcf086 P2-3: the task is already bound to run 82
+        # (claimed/recovered) when a LATE 200 for run 67 arrives. The DB must keep
+        # run 82 (no clobber), and the response must NOT mix run id 82 with the
+        # late payload's log link 67.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the task already being claimed/bound to run 82.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(github_run_id=82, status="in_progress")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 67,
+                "html_url": "https://github.com/x/y/actions/runs/67",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual(82, github_run.github_run_id)
+        self.assertEqual("in_progress", github_run.status)
+        body = json.loads(result.content)
+        self.assertEqual(82, body["workflow_run_id"])
+        self.assertIn("/runs/82", body["log_url"])
+        self.assertNotIn("/runs/67", body["log_url"])
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_run_id_conflict_with_another_task_is_not_a_success(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P2-3: two tasks receive the SAME run ID.
+        # Another task already holds run 67; this task's claim hits the unique
+        # constraint. It must NOT get a 202 success carrying an empty ID — instead
+        # it gets a clear conflict response (uuid + actual status) and a recoverable
+        # dispatch_lost state; the other task's binding is unchanged.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Another task claims run 67 first (before this task's write-back).
+            GithubRun.objects.create(
+                uuid="other-task-67",
+                status="in_progress",
+                github_run_id=67,
+                platform="android",
+            )
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 67,
+                "html_url": "https://github.com/x/y/actions/runs/67",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        # Not a success: conflict status (409) with the uuid + actual status.
+        self.assertEqual(409, result.status_code, result.content)
+        body = json.loads(result.content)
+        self.assertIn("uuid", body)
+        self.assertEqual("dispatch_lost", body["status"])
+        # The other task's binding is unchanged.
+        other = GithubRun.objects.get(uuid="other-task-67")
+        self.assertEqual(67, other.github_run_id)
+        self.assertEqual("in_progress", other.status)
+        # This task is unbound + dispatch_lost (recoverable), NOT an empty-ID success.
+        b = GithubRun.objects.get(uuid=body["uuid"])
+        self.assertIsNone(b.github_run_id)
+        self.assertEqual("dispatch_lost", b.status)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_5xx_after_binding_reports_bound_result(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P3: the task is already bound to run 82
+        # (claimed/recovered concurrently) when a LATE 503 arrives. The response
+        # must report the bound result — NOT "recorded as dispatch_lost" — because
+        # the conditional dispatch_lost update missed (the task was already bound).
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the task being bound to run 82 while the dispatch is in flight.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(github_run_id=82, status="in_progress")
+            return Mock(status_code=503)
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(200, result.status_code, result.content)
+        body = json.loads(result.content)
+        self.assertEqual(82, body["workflow_run_id"])
+        self.assertEqual("in_progress", body["status"])
+        self.assertNotIn("dispatch_lost", body["error"])
+        # The DB keeps run 82 (the 5xx neither unbound nor marked it lost).
+        github_run = GithubRun.objects.get()
+        self.assertEqual(82, github_run.github_run_id)
+        self.assertEqual("in_progress", github_run.status)
+
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_late_success_taking_over_lost_task_clears_last_error(self, upload_input_blob, post):
+        # Issue #30 re-review 9ce416e7 P3: a late success taking over an unbound
+        # dispatch_lost task clears the stale "outcome unknown" last_error — the
+        # run is now bound and the outcome is known.
+        upload_input_blob.return_value = "a" * 40
+
+        def dispatch_side_effect(*args, **kwargs):
+            # Simulate the poller having marked the task lost WITH a stale error.
+            GithubRun.objects.filter(
+                status="dispatching", github_run_id__isnull=True
+            ).update(status="dispatch_lost", last_error="dispatch outcome unknown")
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "workflow_run_id": 555,
+                "html_url": "https://github.com/x/y/actions/runs/555",
+            }
+            return response
+
+        post.side_effect = dispatch_side_effect
+        result = self._post_generator(self.client)
+        self.assertEqual(202, result.status_code, result.content)
+        github_run = GithubRun.objects.get()
+        self.assertEqual("in_progress", github_run.status)
+        self.assertEqual(555, github_run.github_run_id)
+        # The stale last_error is cleared.
+        self.assertEqual("", github_run.last_error)
 
     @patch("rdgenerator.views.requests.post")
     @patch("rdgenerator.views._upload_input_blob")
@@ -629,7 +880,7 @@ class BuildTaskPersistenceTests(TestCase):
         self.assertEqual("prepare_failed", response.context["status"])
 
 
-class BuildTaskConcurrencyTests(TransactionTestCase):
+class BuildTaskConcurrencyTests(_ResolveSourceShaMockMixin, TransactionTestCase):
     """Issue #30 re-review 1e6504d0 P2-4: 用独立数据库连接验证并发幂等。
 
     Django TestCase 把每个测试包在一个外层事务里：唯一键冲突后，败者的回查
@@ -1135,6 +1386,348 @@ class GitHubInputBlobTests(SimpleTestCase):
         self.assertNotIn(b"encrypted", str(request.kwargs).encode())
 
 
+class RecoverDispatchLostCommandTests(TestCase):
+    """Issue #30 re-review d2d12332 P1-3: eligibility (only dispatch_lost), run
+    ownership (the candidate run must belong to the task's platform workflow),
+    and duplicate-claim safety for the dispatch_lost recovery command."""
+
+    @staticmethod
+    def _run_and_workflows(workflow_filename, build_uuid=None):
+        def request_json(path):
+            if path.startswith("/actions/runs/"):
+                run = {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
+                }
+                if build_uuid is not None:
+                    # Issue #30 re-review 74288a16 P1: the API run object has no
+                    # inputs; the build uuid rides in the run-name (display_title).
+                    run["display_title"] = f"Custom Client Generator - {build_uuid}"
+                return run
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": f".github/workflows/{workflow_filename}"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        return request_json
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    def test_list_only_shows_dispatch_lost_tasks(self):
+        GithubRun.objects.create(uuid="lost-1", status="dispatch_lost", platform="android")
+        GithubRun.objects.create(uuid="dispatching-1", status="dispatching", platform="android")
+        GithubRun.objects.create(
+            uuid="prepare-failed-1", status="prepare_failed", platform="android"
+        )
+        out = io.StringIO()
+        call_command("recover_dispatch_lost", "--list", stdout=out)
+        output = out.getvalue()
+        self.assertIn("lost-1", output)
+        self.assertNotIn("dispatching-1", output)
+        self.assertNotIn("prepare-failed-1", output)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_dispatch_lost_task_with_matching_workflow(self, request_json):
+        GithubRun.objects.create(uuid="lost-2", status="dispatch_lost", platform="android")
+        request_json.side_effect = self._run_and_workflows(
+            "generator-android.yml", build_uuid="lost-2"
+        )
+        call_command("recover_dispatch_lost", "--uuid", "lost-2", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-2")
+        self.assertEqual(999, task.github_run_id)
+        self.assertEqual("dispatching", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_task_that_is_not_lost(self, request_json):
+        # A task still dispatching (or prepare_failed) is not lost; recovery must
+        # refuse it rather than attach a run to an in-flight/failed task.
+        GithubRun.objects.create(
+            uuid="dispatching-2", status="dispatching", platform="android"
+        )
+        request_json.side_effect = self._run_and_workflows("generator-android.yml")
+        with self.assertRaises(CommandError):
+            call_command(
+                "recover_dispatch_lost", "--uuid", "dispatching-2", "--run-id", "999"
+            )
+        request_json.assert_not_called()
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_from_a_different_platform_workflow(self, request_json):
+        GithubRun.objects.create(uuid="lost-3", status="dispatch_lost", platform="android")
+        # The run belongs to the linux workflow, but the task platform is android.
+        request_json.side_effect = self._run_and_workflows("generator-linux.yml")
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-3", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-3")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_duplicate_claim_is_refused(self, request_json):
+        GithubRun.objects.create(uuid="lost-4", status="dispatch_lost", platform="android")
+        request_json.side_effect = self._run_and_workflows(
+            "generator-android.yml", build_uuid="lost-4"
+        )
+        call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "999")
+        # A second claim must be refused: the task now carries a run ID and is no
+        # longer dispatch_lost.
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-4", "--run-id", "1000")
+        task = GithubRun.objects.get(uuid="lost-4")
+        self.assertEqual(999, task.github_run_id)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_from_a_different_build_on_the_same_platform(self, request_json):
+        # Issue #30 re-review bc961bc6 P1-2: the run's platform workflow matches
+        # (android), but its build uuid (the workflow_dispatch "uuid" input)
+        # belongs to a DIFFERENT build - recovery must refuse rather than
+        # mis-bind a same-platform run from another build to this task.
+        GithubRun.objects.create(uuid="lost-5", status="dispatch_lost", platform="android")
+
+        def run_with_other_build_uuid(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - some-other-build-uuid",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_other_build_uuid
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-5", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-5")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_when_run_build_uuid_matches(self, request_json):
+        # Issue #30 re-review bc961bc6 P1-2: a run whose dispatch "uuid" input
+        # matches the task passes the build-uuid check and is re-linked.
+        GithubRun.objects.create(uuid="lost-6", status="dispatch_lost", platform="android")
+
+        def run_with_matching_uuid(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - lost-6",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_matching_uuid
+        call_command("recover_dispatch_lost", "--uuid", "lost-6", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-6")
+        self.assertEqual(999, task.github_run_id)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_refuses_run_without_build_uuid(self, request_json):
+        # Issue #30 re-review 564f41f3 P1-1: a run with no build_uuid input is
+        # NO evidence it belongs to this task - recovery must refuse rather than
+        # pass through. The old code read the wrong "uuid" field, so a missing
+        # identifier slipped through and could mis-bind a same-platform run.
+        GithubRun.objects.create(uuid="lost-7", status="dispatch_lost", platform="android")
+
+        def run_without_build_uuid(path):
+            if path.endswith("/artifacts"):
+                # Issue #30 re-review 74288a16 P1: no build uuid in the run-name
+                # and no matching artifact -> no evidence -> refuse.
+                return {"artifacts": []}
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_without_build_uuid
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-7", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-7")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovers_historical_run_via_matching_artifact(self, request_json):
+        # Issue #30 re-review 74288a16 P1: a historical run (dispatched before the
+        # run-name carried the build uuid) has no build uuid in its display_title,
+        # but its completed artifacts are named with the exact build uuid. Recovery
+        # uses the artifact match as supplementary evidence and re-links.
+        GithubRun.objects.create(uuid="lost-9", status="dispatch_lost", platform="android")
+
+        def run_with_matching_artifact(path):
+            if path.endswith("/artifacts"):
+                return {"artifacts": [{"name": "rdgen-lost-9-android-x86_64"}]}
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_matching_artifact
+        call_command("recover_dispatch_lost", "--uuid", "lost-9", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-9")
+        self.assertEqual(999, task.github_run_id)
+        self.assertEqual("dispatching", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovery_refuses_lookalike_artifacts(self, request_json):
+        # Issue #30 re-review 04dcf086 P3: the historical-run artifact check must
+        # reuse the DOWNLOAD side's exact name boundary. Look-alikes that contain
+        # the uuid as a substring but are NOT this build's artifact
+        # (backup-<uuid>.txt, rdgen-<uuid>0) or are EXPIRED must NOT be claimed —
+        # the run is refused (no evidence), so the task is not mis-linked and
+        # stranded in artifact_pending by a download that would never select them.
+        GithubRun.objects.create(uuid="lost-10", status="dispatch_lost", platform="android")
+
+        def run_with_lookalikes(path):
+            if path.endswith("/artifacts"):
+                return {"artifacts": [
+                    {"name": "backup-lost-10.txt"},               # substring only
+                    {"name": "rdgen-lost-100"},                   # rdgen-<uuid> + extra char
+                    {"name": "rdgen-lost-10", "expired": True},   # right name, expired
+                ]}
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator",  # historical: no uuid
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_with_lookalikes
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-10", "--run-id", "999")
+        task = GithubRun.objects.get(uuid="lost-10")
+        self.assertIsNone(task.github_run_id)
+        self.assertEqual("dispatch_lost", task.status)
+
+    @override_settings(GHUSER="AllenMGu", REPONAME="rustdesk-api", GHBEARER="test-token")
+    @patch("rdgenerator.management.commands.recover_dispatch_lost._request_json")
+    def test_recovery_surfaces_clear_hint_when_run_already_claimed(self, request_json):
+        # Issue #30 re-review 564f41f3 P1-1: run IDs are unique. When another
+        # task already claimed the candidate run, the re-link must surface a
+        # clear operational hint (CommandError) instead of a raw traceback.
+        GithubRun.objects.create(uuid="other-task", status="dispatching", github_run_id=999)
+        GithubRun.objects.create(uuid="lost-8", status="dispatch_lost", platform="android")
+
+        def run_inputs(path):
+            if path.startswith("/actions/runs/"):
+                return {
+                    "id": 999,
+                    "workflow_id": 42,
+                    "status": "completed",
+                    "event": "workflow_dispatch",
+                    "display_title": "Custom Client Generator - lost-8",
+                }
+            if path.startswith("/actions/workflows"):
+                return {
+                    "workflows": [
+                        {"id": 42, "path": ".github/workflows/generator-android.yml"}
+                    ]
+                }
+            raise AssertionError(f"unexpected request path: {path}")
+
+        request_json.side_effect = run_inputs
+        with self.assertRaises(CommandError):
+            call_command("recover_dispatch_lost", "--uuid", "lost-8", "--run-id", "999")
+
+    def test_unique_nonempty_github_run_id_is_enforced(self):
+        # Issue #30 re-review bc961bc6 P1-2: run attribution - two tasks may not
+        # claim the same non-empty github_run_id (concurrent claiming), while
+        # many tasks may keep NULL (undispatched / dispatch lost).
+        GithubRun.objects.create(uuid="claim-1", status="dispatching", github_run_id=555)
+        GithubRun.objects.create(uuid="claim-2", status="dispatch_lost")
+        GithubRun.objects.create(uuid="claim-3", status="dispatch_lost")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                GithubRun.objects.create(
+                    uuid="claim-4", status="dispatching", github_run_id=555
+                )
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBEARER="test-token",
+        GITHUB_BUILD_TIMEOUT=21600,
+        GITHUB_POLL_INTERVAL=10,
+    )
+    @patch("rdgenerator.management.commands.poll_github_artifacts.sync_github_run")
+    def test_poller_does_not_clobber_a_relinked_task(self, sync):
+        # A recovered task (run ID recorded, status dispatching) must keep its run
+        # ID and not be marked dispatch_lost by a subsequent poll cycle.
+        task = GithubRun.objects.create(
+            uuid="lost-5",
+            status="dispatching",
+            platform="android",
+            github_run_id=999,
+        )
+        GithubRun.objects.filter(pk=task.pk).update(
+            created_at=timezone.now() - timedelta(minutes=10)
+        )
+        call_command("poll_github_artifacts", once=True)
+        task.refresh_from_db()
+        self.assertEqual(999, task.github_run_id)
+        self.assertNotEqual("dispatch_lost", task.status)
+
+
 class GitHubPollingCommandTests(TestCase):
     @override_settings(GITHUB_BUILD_TIMEOUT=600, GITHUB_POLL_INTERVAL=10)
     @patch(
@@ -1560,25 +2153,26 @@ class GitHubArtifactPollingTests(TestCase):
         delete_artifact.assert_not_called()
 
 
+@override_settings(ZIP_PASSWORD=TEST_ZIP_PASSWORD)
 class ArtifactCapacityTests(TestCase):
     """Issue #30 finding 28: download/extraction capacity limits, SHA-256
     verification, disk-space guarding, and the local retention policy."""
 
     build_id = "6b5d395f-2478-4ca9-8383-34c0057deab8"
 
-    def _windows_run(self, uuid_value=None):
+    def _windows_run(self, uuid_value=None, github_run_id=12345):
         return GithubRun.objects.create(
             uuid=uuid_value or self.build_id,
             status="in_progress",
-            github_run_id=12345,
+            github_run_id=github_run_id,
             platform="windows",
             filename="ExampleRustDesk",
         )
 
-    def _artifact_response(self, data, digest=None):
+    def _artifact_response(self, data, digest=None, name=None):
         artifact = {
             "id": 1,
-            "name": f"rdgen-{self.build_id}",
+            "name": name or f"rdgen-{self.build_id}",
             "expired": False,
             "archive_download_url": "https://api.github.test/artifact.zip",
         }
@@ -1601,10 +2195,10 @@ class ArtifactCapacityTests(TestCase):
     def test_download_size_limit_rejects_oversized_archive(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1630,10 +2224,10 @@ class ArtifactCapacityTests(TestCase):
     def test_extraction_limit_rejects_oversized_output(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1659,10 +2253,10 @@ class ArtifactCapacityTests(TestCase):
     def test_compression_ratio_rejects_zip_bomb(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe" * 100)
-        response, artifact = self._artifact_response(archive.getvalue())
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe" * 100}, self.build_id
+        )
+        response, artifact = self._artifact_response(data)
         get.return_value = response
         request_json.side_effect = [
             {"status": "completed", "conclusion": "success"},
@@ -1688,11 +2282,10 @@ class ArtifactCapacityTests(TestCase):
     def test_digest_verification_accepts_matching_sha256(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
-            output.writestr("ExampleRustDesk.msi", b"msi")
-        data = archive.getvalue()
+        data = _encrypted_github_artifact(
+            {"ExampleRustDesk.exe": b"exe", "ExampleRustDesk.msi": b"msi"},
+            self.build_id,
+        )
         digest = "sha256:" + hashlib.sha256(data).hexdigest()
         response, artifact = self._artifact_response(data, digest=digest)
         get.return_value = response
@@ -1719,24 +2312,30 @@ class ArtifactCapacityTests(TestCase):
     def test_digest_verification_rejects_mismatch_and_malformed(
         self, request_json, get, delete_artifact
     ):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as output:
-            output.writestr("ExampleRustDesk.exe", b"exe")
-            output.writestr("ExampleRustDesk.msi", b"msi")
-        data = archive.getvalue()
         cases = [
             ("sha256:" + "0" * 64, "SHA-256 integrity verification"),
             ("not-a-digest", "invalid artifact digest"),
         ]
         for index, (digest, expected) in enumerate(cases):
+            # Issue #30 re-review bc961bc6: unify the UUID across the task, the
+            # artifact name, and the encrypted archive. A random run uuid made the
+            # artifact name (rdgen-<build_id>) mismatch rdgen-<run uuid>, so no
+            # artifact matched and digest verification was never reached.
+            run_uuid = str(uuid.uuid4())
+            data = _encrypted_github_artifact(
+                {"ExampleRustDesk.exe": b"exe", "ExampleRustDesk.msi": b"msi"},
+                run_uuid,
+            )
             with self.subTest(digest=digest):
-                response, artifact = self._artifact_response(data, digest=digest)
+                response, artifact = self._artifact_response(
+                    data, digest=digest, name=f"rdgen-{run_uuid}"
+                )
                 get.return_value = response
                 request_json.side_effect = [
                     {"status": "completed", "conclusion": "success"},
                     {"artifacts": [artifact]},
                 ]
-                github_run = self._windows_run(uuid_value=str(uuid.uuid4()))
+                github_run = self._windows_run(uuid_value=run_uuid, github_run_id=900000 + index)
                 with TemporaryDirectory() as artifact_root, override_settings(
                     ARTIFACT_ROOT=Path(artifact_root)
                 ):

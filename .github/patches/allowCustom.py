@@ -17,6 +17,18 @@ LINES_TO_REMOVE_AFTER_START = 8
 OLD_CONFIG_NAME = "custom.txt"
 NEW_CONFIG_NAME = "custom_.txt"
 
+# Issue #30 re-review 3d77c1f8 #34: the fixed line count alone cannot detect an
+# upstream edit that changed the block's CONTENT while keeping the anchor and
+# line count plausible. Verify the key signatures of the custom-config
+# verification block so an altered upstream aborts for manual review instead of
+# silently removing the wrong lines.
+EXPECTED_BLOCK_SIGNATURES = (
+    "get_rs_pk(KEY)",
+    "sign::verify(&data, &pk)",
+    "Failed to parse public key of custom client",
+    "Failed to dec custom client config",
+)
+
 
 def fail(message):
     print(f"::error::allowCustom.py: {message}", file=sys.stderr)
@@ -48,6 +60,18 @@ def main():
         fail(
             f"not enough lines after the anchor in {FILE_PATH}: "
             f"{len(lines) - start} available, {total_to_remove} required"
+        )
+
+    # 2b. Verify the block content matches the expected upstream context
+    #     (per-segment check), not just the anchor and line count.
+    block = "".join(lines[start:start + total_to_remove])
+    missing = [sig for sig in EXPECTED_BLOCK_SIGNATURES if sig not in block]
+    if missing:
+        fail(
+            "upstream context changed: the block after the anchor no longer "
+            "matches the expected custom-config verification signatures "
+            f"(missing: {missing}); aborting so the patch is reviewed manually "
+            "instead of removing the wrong lines"
         )
     kept = lines[:start] + lines[start + total_to_remove:]
 

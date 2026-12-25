@@ -209,14 +209,21 @@ def _generator_form(request):
     return GenerateForm(payload), True
 
 
-def _workflow_url(platform, selfhosted):
-    workflow = {
+def _workflow_file(platform):
+    """Issue #30 re-review d2d12332 P1-3: the platform → generator workflow
+    filename mapping, shared by dispatch (_workflow_url) and the dispatch_lost
+    recovery command (run-ownership verification), so the two cannot drift."""
+    return {
         "windows": "generator-windows.yml",
         "windows-x86": "generator-windows-x86.yml",
         "linux": "generator-linux.yml",
         "android": "generator-android.yml",
         "macos": "generator-macos.yml",
     }.get(platform, "generator-windows.yml")
+
+
+def _workflow_url(platform, selfhosted):
+    workflow = _workflow_file(platform)
     return (
         f"https://api.github.com/repos/{_settings.GHUSER}/{_settings.REPONAME}"
         f"/actions/workflows/{workflow}/dispatches"
@@ -253,6 +260,46 @@ def _source_ref(version):
     return "master" if version == "master" else f"refs/tags/{version}"
 
 
+def _resolve_source_sha(repository, ref):
+    """Issue #30 re-review 3d77c1f8 #33: resolve a source ref (branch or tag)
+    to the concrete commit SHA so a release records the exact source used, not
+    just a mutable branch/tag name. Issue #30 re-review d2d12332 P1-1: reuse the
+    existing GITHUB_DISPATCH_TIMEOUT (connect, read) tuple — the two env-var
+    names are NOT standalone settings — and handle request failures, malformed
+    responses, and invalid SHAs. Returns "" when the ref cannot be resolved; the
+    caller decides whether to abort the dispatch."""
+    url = f"https://api.github.com/repos/{repository}/commits/{ref}"
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {_settings.GHBEARER}",
+            },
+            timeout=_settings.GITHUB_DISPATCH_TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning(
+            "RDGEN: could not resolve source SHA for %s@%s: %s", repository, ref, exc
+        )
+        return ""
+    if not isinstance(payload, dict):
+        logger.warning(
+            "RDGEN: GitHub returned a non-object response resolving %s@%s",
+            repository, ref,
+        )
+        return ""
+    sha = str(payload.get("sha") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        logger.warning(
+            "RDGEN: GitHub returned an invalid commit SHA for %s@%s", repository, ref
+        )
+        return ""
+    return sha
+
+
 def _server_public_key():
     key_file = _settings.RUSTDESK_PUBLIC_KEY_FILE.strip()
     if not key_file:
@@ -280,10 +327,50 @@ def _mark_dispatch_failed(gh_run, message):
     Failed dispatches must leave a trace: the task row already exists before
     the workflow is triggered, so the failure is recorded on it instead of
     vanishing with the HTTP response.
+
+    Issue #30 re-review 74288a16 P2-2: conditional update - only write while the
+    task is still dispatching with NO run ID, so a late write-back cannot clobber
+    a task that was already recovered/claimed (re-linked to a run). On a miss,
+    re-read so the in-memory object reflects the authoritative claimed result.
     """
-    gh_run.status = "dispatch_failed"
-    gh_run.last_error = str(message)[:2000]
-    gh_run.save(update_fields=["status", "last_error", "updated_at"])
+    updated = GithubRun.objects.filter(
+        pk=gh_run.pk, status="dispatching", github_run_id__isnull=True
+    ).update(
+        status="dispatch_failed",
+        last_error=str(message)[:2000],
+        updated_at=timezone.now(),
+    )
+    if not updated:
+        gh_run.refresh_from_db()
+
+
+def _mark_dispatch_lost(gh_run, message):
+    """Issue #30 re-review bc961bc6 P2-4: a dispatch whose outcome is UNKNOWN
+    (e.g. a connection error / timeout - GitHub may or may not have received the
+    request) is recorded as dispatch_lost, which recover_dispatch_lost can
+    reconcile against the real workflow run. This is distinct from an explicit
+    GitHub rejection, which stays the terminal dispatch_failed.
+
+    Issue #30 re-review 74288a16 P2-2: conditional update - only write while the
+    task is still dispatching with NO run ID, so a late write-back cannot clobber
+    a task that was already recovered/claimed (re-linked to a run); such a task
+    would otherwise be stranded as dispatch_lost-with-run-id (excluded from
+    polling and rejected by recovery). On a miss, re-read to keep the claimed
+    result.
+    """
+    GithubRun.objects.filter(
+        pk=gh_run.pk, status="dispatching", github_run_id__isnull=True
+    ).update(
+        status="dispatch_lost",
+        last_error=str(message)[:2000],
+        updated_at=timezone.now(),
+    )
+    # Issue #30 re-review 04dcf086 P2-3: ALWAYS re-read so callers build their
+    # response from the FINALLY persisted record. On a hit the in-memory status
+    # would otherwise stay "dispatching" while the DB says dispatch_lost (the
+    # review's 503 repro); on a miss the task was already claimed/recovered and
+    # that claim result must be kept, not overwritten.
+    gh_run.refresh_from_db()
 
 
 def _mark_prepare_failed(gh_run, message):
@@ -446,6 +533,35 @@ def generator_view(request):
             encodedCustom = base64_bytes.decode("ascii")
 
             url = _workflow_url(platform, selfhosted)
+            # Issue #30 re-review 3d77c1f8 #33 + d2d12332 P1-2: resolve the
+            # source ref to a concrete commit SHA and pin the build to it. The
+            # workflow checks out `source_ref`, so the resolved SHA is passed
+            # there (not as a separate, undeclared input). A build that cannot
+            # be resolved to a SHA is NOT dispatched — it would build a mutable,
+            # unpinned source — and the task lands in a terminal failed state.
+            source_ref = _source_ref(version)
+            source_sha = _resolve_source_sha(
+                _settings.RUSTDESK_REPOSITORY, source_ref
+            )
+            if not source_sha:
+                _mark_dispatch_failed(
+                    new_github_run,
+                    f"could not resolve source ref {source_ref!r} to a commit "
+                    "SHA; refusing to dispatch an unpinned source build",
+                )
+                return JsonResponse(
+                    {
+                        "error": (
+                            f"Could not resolve the rustdesk source ref to a "
+                            f"commit SHA: {source_ref}"
+                        )
+                    },
+                    status=502,
+                )
+            logger.info(
+                "RDGEN: source %s@%s pinned to commit %s for dispatch",
+                _settings.RUSTDESK_REPOSITORY, source_ref, source_sha,
+            )
             inputs_raw = {
                 "server":server,
                 "key":key,
@@ -471,7 +587,9 @@ def generator_view(request):
                 "androidappid":androidappid,
                 "filename":filename,
                 "source_repository": _settings.RUSTDESK_REPOSITORY,
-                "source_ref": _source_ref(version),
+                # Build record: keep the original ref AND the resolved SHA.
+                "source_ref": source_ref,
+                "source_sha": source_sha,
             }
             for field in PASSTHROUGH_FIELDS:
                 value = cleaned_data.get(field)
@@ -530,7 +648,10 @@ def generator_view(request):
                     "input_blob_sha": input_blob_sha,
                     "build_uuid": myuuid,
                     "source_repository": _settings.RUSTDESK_REPOSITORY,
-                    "source_ref": _source_ref(version),
+                    # Issue #30 re-review d2d12332 P1-2: pin the workflow checkout
+                    # to the resolved commit SHA via the existing `source_ref`
+                    # input (the undeclared `source_sha` input was removed).
+                    "source_ref": source_sha,
                 },
                 "return_run_details": True
             } 
@@ -547,15 +668,76 @@ def generator_view(request):
                     timeout=_settings.GITHUB_DISPATCH_TIMEOUT,
                 )
             except Exception as e:
-                _mark_dispatch_failed(new_github_run, f"Connection error: {e}")
+                _mark_dispatch_lost(new_github_run, f"Connection error: {e}")
                 Path(zip_path).unlink(missing_ok=True)
-                return JsonResponse({"error": f"Connection error: {str(e)}"}, status=500)
+                # Issue #30 re-review 9ce416e7 P3: prefer the ALREADY-BOUND result
+                # when this task already has a run (the conditional dispatch_lost
+                # update missed); a connection error does not unbind it.
+                if new_github_run.github_run_id is not None:
+                    return JsonResponse(
+                        {
+                            "error": f"Connection error: {str(e)}; the task is already bound to workflow run {new_github_run.github_run_id}, which this error does not change",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                            "workflow_run_id": new_github_run.github_run_id,
+                        },
+                        status=200,
+                    )
+                # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
+                # persisted status so the caller does not blindly re-dispatch a
+                # task whose outcome is unknown.
+                return JsonResponse(
+                    {
+                        "error": f"Connection error: {str(e)}",
+                        "uuid": new_github_run.uuid,
+                        "status": new_github_run.status,
+                    },
+                    status=500,
+                )
             if response.status_code != 200:
+                # Issue #30 re-review 564f41f3 P2-3: a 5xx server/gateway error leaves the
+                # dispatch outcome UNKNOWN (GitHub may or may not have created the run), so
+                # record dispatch_lost (recoverable via recover_dispatch_lost) instead of the
+                # terminal dispatch_failed. An explicit client rejection (4xx) stays failed.
+                Path(zip_path).unlink(missing_ok=True)
+                if response.status_code >= 500:
+                    _mark_dispatch_lost(
+                        new_github_run,
+                        f"GitHub server/gateway error (HTTP {response.status_code}); dispatch outcome unknown",
+                    )
+                    # Issue #30 re-review 9ce416e7 P3: after the re-read, prefer the
+                    # ALREADY-BOUND result when this task already has a run (the
+                    # conditional dispatch_lost update missed because the task was
+                    # bound/claimed concurrently) — a bound task is NOT "recorded as
+                    # dispatch_lost", so report the bound run instead.
+                    if new_github_run.github_run_id is not None:
+                        return JsonResponse(
+                            {
+                                "error": f"GitHub server/gateway error (HTTP {response.status_code}); the task is already bound to workflow run {new_github_run.github_run_id}, which this 5xx response does not change",
+                                "uuid": new_github_run.uuid,
+                                "status": new_github_run.status,
+                                "workflow_run_id": new_github_run.github_run_id,
+                                "github_status": response.status_code,
+                            },
+                            status=200,
+                        )
+                    # Issue #30 re-review 74288a16 P2-2: the outcome is UNKNOWN (not an
+                    # explicit rejection); say so + return the task uuid and recorded status
+                    # so the caller does not blindly re-dispatch a task that may already
+                    # exist on GitHub.
+                    return JsonResponse(
+                        {
+                            "error": "GitHub dispatch outcome unknown (server/gateway error); recorded as dispatch_lost and recoverable - do not re-dispatch blindly",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                            "github_status": response.status_code,
+                        },
+                        status=502,
+                    )
                 _mark_dispatch_failed(
                     new_github_run,
                     f"GitHub rejected the dispatch request (HTTP {response.status_code})",
                 )
-                Path(zip_path).unlink(missing_ok=True)
                 return JsonResponse(
                     {
                         "error": "GitHub rejected the start request",
@@ -567,30 +749,117 @@ def generator_view(request):
                 github_data = response.json()
             except ValueError:
                 github_data = {}
-            new_github_run.github_run_id = github_data.get('workflow_run_id')
-            if not new_github_run.github_run_id:
-                _mark_dispatch_failed(new_github_run, "GitHub did not return a workflow run ID")
+            # Issue #30 re-review 564f41f3 P2-3: a 200 whose body is not a JSON object
+            # leaves the outcome UNKNOWN; treat it as a missing run ID below.
+            if not isinstance(github_data, dict):
+                github_data = {}
+            run_id = github_data.get('workflow_run_id')
+            if not run_id:
+                # Issue #30 re-review 564f41f3 P2-3: the run may still exist, so record
+                # dispatch_lost (recoverable) instead of the terminal dispatch_failed.
+                _mark_dispatch_lost(new_github_run, "GitHub returned 200 without a workflow run ID; dispatch outcome unknown")
                 Path(zip_path).unlink(missing_ok=True)
+                # Issue #30 re-review 04dcf086 P2-3: return the task uuid + the
+                # persisted status (the outcome is unknown, not a clean failure).
                 return JsonResponse(
-                    {"error": "GitHub did not return a workflow run ID"},
+                    {
+                        "error": "GitHub did not return a workflow run ID",
+                        "uuid": new_github_run.uuid,
+                        "status": new_github_run.status,
+                    },
                     status=502,
                 )
-            new_github_run.status = "in_progress"
-            new_github_run.save(update_fields=["github_run_id", "status", "updated_at"])
+            # Issue #30 re-review 04dcf086 P2-3: conditional claim. Attach the run
+            # while the task is still UNBOUND — either dispatching (normal) or
+            # dispatch_lost with no run ID (the poller marked an outcome-unknown
+            # task lost before this late success arrived; the valid run ID is real
+            # evidence and must be accepted, not discarded as an empty 202). A task
+            # already bound to a run (claimed/recovered) is NOT clobbered. The
+            # unique constraint on github_run_id is preserved: if another task
+            # claimed this run ID first, the update raises IntegrityError (rolled
+            # back to the savepoint) and that claim wins instead.
+            try:
+                with transaction.atomic():
+                    GithubRun.objects.filter(
+                        pk=new_github_run.pk,
+                        status__in=["dispatching", "dispatch_lost"],
+                        github_run_id__isnull=True,
+                    ).update(
+                        github_run_id=run_id,
+                        status="in_progress",
+                        # Issue #30 re-review 9ce416e7 P3: a late success taking over
+                        # an unbound dispatch_lost task clears the stale "outcome
+                        # unknown" error — the run is now bound, the outcome known.
+                        last_error="",
+                        updated_at=timezone.now(),
+                    )
+            except IntegrityError:
+                # Issue #30 re-review 9ce416e7 P2-3: the unique constraint rejected
+                # this run ID — ANOTHER task already claims it. Re-read THIS task:
+                # the claim filter required run_id IS NULL, so it is still unbound.
+                # Record a recoverable state + reason and return a clear conflict
+                # response (uuid + actual status) instead of a 202 success carrying
+                # an empty ID. Any OTHER database error is NOT caught here and
+                # propagates as usual.
+                new_github_run.refresh_from_db()
+                if new_github_run.github_run_id is None:
+                    GithubRun.objects.filter(
+                        pk=new_github_run.pk,
+                        status__in=["dispatching", "dispatch_lost"],
+                        github_run_id__isnull=True,
+                    ).update(
+                        status="dispatch_lost",
+                        last_error=(
+                            f"workflow run {run_id} is already claimed by another "
+                            "task; the dispatch outcome cannot be linked"
+                        ),
+                        updated_at=timezone.now(),
+                    )
+                    new_github_run.refresh_from_db()
+                    Path(zip_path).unlink(missing_ok=True)
+                    return JsonResponse(
+                        {
+                            "error": f"workflow run {run_id} is already claimed by another task",
+                            "uuid": new_github_run.uuid,
+                            "status": new_github_run.status,
+                        },
+                        status=409,
+                    )
+                # Defensive: this task somehow already has a binding — fall through
+                # so the response below reports the persisted (bound) run.
+            # Always re-read: the response below is built from the FINALLY
+            # persisted record, so a late success for an already-bound task
+            # reports the bound run, not the late payload's run.
+            new_github_run.refresh_from_db()
             Path(zip_path).unlink(missing_ok=True)
 
             if is_json:
+                # Issue #30 re-review 04dcf086 P2-3: derive the log URL from the
+                # FINALLY persisted run id, NOT the (possibly late/mismatched)
+                # github payload — a late success for an already-bound task must
+                # not mix run id A with log link B.
+                persisted_run_id = new_github_run.github_run_id
+                log_url = ""
+                if persisted_run_id:
+                    log_url = (
+                        f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}"
+                        f"/actions/runs/{persisted_run_id}"
+                    )
                 return JsonResponse(
                     {
                         "uuid": myuuid,
                         "status": new_github_run.status,
-                        "workflow_run_id": new_github_run.github_run_id,
-                        "log_url": github_data.get('html_url'),
+                        "workflow_run_id": persisted_run_id,
+                        "log_url": log_url,
                         "artifacts_url": f"{full_url}/artifacts?build={myuuid}",
                     },
                     status=202,
                 )
-            return render(request, 'waiting.html', {'filename':filename, 'uuid':myuuid, 'status':"dispatching", 'platform':platform, 'log_url': github_data.get('html_url')})
+            # Issue #30 re-review 9ce416e7 P3: render the FINALLY persisted state
+            # (via the shared state renderer) instead of a hardcoded "dispatching"
+            # + the (possibly late/mismatched) github payload's log link — an
+            # already-bound task must show its bound run, not a stale waiting page.
+            return _render_build_state(request, new_github_run, filename, platform)
         elif is_json:
             return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
     else:

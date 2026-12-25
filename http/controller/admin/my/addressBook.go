@@ -2,6 +2,7 @@ package my
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/global"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/admin"
@@ -223,25 +224,63 @@ func (ct *AddressBook) BatchCreateFromPeers(c *gin.Context) {
 		return
 	}
 	pl := int64(len(f.PeerIds))
-	peers := service.AllService.PeerService.List(1, uint(pl), func(tx *gorm.DB) {
-		tx.Where("row_id in ?", f.PeerIds)
-		tx.Where("user_id = ?", u.Id)
-	})
-	if peers.Total == 0 || pl != peers.Total {
+	// Issue #30 re-review 3d77c1f8 #22: bound the batch size explicitly — the
+	// paginated peer load below saturates at MaxPageSize, and an unbounded list
+	// would be truncated, silently importing only part of the batch.
+	if pl > service.MaxPageSize {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	// Issue #30 re-review d2d12332 P2-6: load the peers in ONE consistent query
+	// and verify the actual ID set before writing. The old PeerService.List ran
+	// Count and Find as separate queries without propagating the Find error, so
+	// a device moving between the two reads (or a failed Find) could import
+	// fewer peers than requested while still reporting success. Requested IDs
+	// are de-duplicated; every unique ID must resolve to a peer owned by the user.
+	uniquePeerIds := make([]uint, 0, len(f.PeerIds))
+	seenPeerIds := make(map[uint]bool, len(f.PeerIds))
+	for _, id := range f.PeerIds {
+		if !seenPeerIds[id] {
+			seenPeerIds[id] = true
+			uniquePeerIds = append(uniquePeerIds, id)
+		}
+	}
+	peers, listErr := service.AllService.PeerService.ListByRowIdsForUser(uniquePeerIds, u.Id)
+	if listErr != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+listErr.Error())
+		return
+	}
+	if len(peers) != len(uniquePeerIds) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
 
 	tags, _ := json.Marshal(f.Tags)
-	for _, peer := range peers.Peers {
-		ab := service.AllService.AddressBookService.FromPeer(peer)
-		ab.Tags = tags
-		ab.CollectionId = f.CollectionId
-		ex := service.AllService.AddressBookService.InfoByUserIdAndIdAndCid(u.Id, ab.Id, ab.CollectionId)
-		if ex.RowId != 0 {
-			continue
+	// Issue #30 re-review 04dcf086 P2-2: pass the selected peer PRIMARY keys;
+	// the service re-locks those exact rows inside the write transaction (fixed
+	// order), verifies personal ownership, and builds the entries from the
+	// locked rows' CURRENT attributes — a deleted / recreated / transferred
+	// device is rejected instead of importing a same-business-id look-alike.
+	req := service.PeerImportRequest{
+		PeerRowIds:   uniquePeerIds,
+		UserId:       u.Id,
+		CollectionId: f.CollectionId,
+		Tags:         tags,
+	}
+	// Issue #30 re-review 3d77c1f8 #22: all-or-nothing transactional creation
+	// with error propagation (the old loop discarded Create errors, so a
+	// per-item failure could leave a partial import). Existing entries are
+	// skipped idempotently inside the transaction.
+	if err := service.AllService.AddressBookService.CreatePeerImportedAddressBooksInTx(req, true); err != nil {
+		// Issue #30 re-review bc961bc6 P2-5: an in-transaction re-verification
+		// failure (device transferred away, or collection no longer owned) rejected
+		// the batch - report it as not-found rather than a generic failure.
+		if errors.Is(err, service.ErrPeerNotFound) || errors.Is(err, service.ErrAddressBookCollectionNotFound) {
+			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		} else {
+			response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		}
-		service.AllService.AddressBookService.Create(ab)
+		return
 	}
 	response.Success(c, nil)
 }
@@ -261,17 +300,18 @@ func (ct *AddressBook) BatchUpdateTags(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
-	abs := service.AllService.AddressBookService.List(1, service.MaxPageSize, func(tx *gorm.DB) {
-		tx.Where("row_id in ?", f.RowIds)
-		tx.Where("user_id = ?", u.Id)
-	})
-	if abs.Total == 0 || int64(len(f.RowIds)) != abs.Total {
-		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
-		return
-	}
-	err := service.AllService.AddressBookService.BatchUpdateTagsForUser(u.Id, abs.AddressBooks, f.Tags)
+	// Issue #30 re-review bc961bc6 P2-6: pass the ORIGINAL requested ids to a
+	// transactional update that verifies the complete set per user inside the
+	// transaction. The previous flow trusted a List whose Find error was ignored:
+	// a Count that succeeded while the row load failed would pass the Total check
+	// and then update only part of the batch (or nothing) while reporting success.
+	err := service.AllService.AddressBookService.BatchUpdateTagsForUser(u.Id, f.RowIds, f.Tags)
 	if err != nil {
-		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		if errors.Is(err, service.ErrAddressBookNotFound) {
+			response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		} else {
+			response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		}
 		return
 	}
 	response.Success(c, nil)

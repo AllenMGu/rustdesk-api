@@ -1,5 +1,5 @@
 name: Custom Windows Client Generator
-run-name: Custom Windows Client Generator
+run-name: Custom Windows Client Generator - ${{ inputs.build_uuid }}
 on: 
   workflow_dispatch:
     inputs:

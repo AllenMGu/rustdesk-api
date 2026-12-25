@@ -42,23 +42,63 @@ class Command(BaseCommand):
                 if not github_run.github_run_id:
                     age = timezone.now() - github_run.created_at
                     if age.total_seconds() > settings.GITHUB_DISPATCH_STALE_SECONDS:
-                        github_run.status = "dispatch_lost"
-                        github_run.last_error = (
-                            "Dispatch attempt lost: no workflow run ID was recorded"
+                        # Issue #30 re-review d2d12332 P1-3: mark lost with a
+                        # conditional update — only if the run ID is STILL empty.
+                        # A concurrent recovery that just re-linked a run must
+                        # not be overwritten back to dispatch_lost.
+                        # Issue #30 re-review 564f41f3 P2-3: also restrict the write-back to the
+                        # state this snapshot read (github_run.status), so a stale poll cannot
+                        # revert a state a concurrent dispatch just wrote (dispatching ->
+                        # dispatch_failed must not become dispatch_lost). The updated-row count is
+                        # checked: 0 means the row changed concurrently, so this snapshot is stale.
+                        updated = GithubRun.objects.filter(
+                            pk=github_run.pk,
+                            github_run_id__isnull=True,
+                            status=github_run.status,
+                        ).update(
+                            status="dispatch_lost",
+                            last_error=(
+                                "Dispatch attempt lost: no workflow run ID was "
+                                "recorded"
+                            ),
+                            updated_at=timezone.now(),
                         )
-                        github_run.save(
-                            update_fields=["status", "last_error", "updated_at"]
-                        )
+                        if updated == 0:
+                            # State changed concurrently (a dispatch wrote a newer status or a
+                            # recovery re-linked it); this stale snapshot must not overwrite it.
+                            self.stdout.write(
+                                self.style.WARNING(
+                                    "poll: stale dispatch-lost write skipped "
+                                    "(task state changed concurrently)"
+                                )
+                            )
                     continue
-                age = timezone.now() - github_run.created_at
+                # Issue #30 re-review d2d12332 P2-5: measure the build timeout
+                # from the recovery time when the task was re-linked. A recovered
+                # task keeps its original created_at for records, but gets a
+                # bounded window from the recovery instead of timing out
+                # immediately on its age (which previously left 0 remote syncs).
+                timeout_baseline = github_run.recovered_at or github_run.created_at
+                age = timezone.now() - timeout_baseline
                 if age.total_seconds() > settings.GITHUB_BUILD_TIMEOUT:
-                    github_run.status = "timed_out"
-                    github_run.last_error = (
+                    # Issue #30 re-review bc961bc6 P2-4: conditional write-back -
+                    # only mark timed_out while the task is STILL in the state the
+                    # poller read (github_run.status), so a stale snapshot cannot
+                    # overwrite a result that changed concurrently (completed,
+                    # failed, or re-linked). The orphan-recovery write-back above
+                    # is likewise guarded by github_run_id__isnull=True.
+                    timeout_message = (
                         "Build exceeded the configured GitHub polling timeout"
                     )
-                    github_run.save(
-                        update_fields=["status", "last_error", "updated_at"]
-                    )
+                    if GithubRun.objects.filter(
+                        pk=github_run.pk, status=github_run.status
+                    ).update(
+                        status="timed_out",
+                        last_error=timeout_message,
+                        updated_at=timezone.now(),
+                    ):
+                        github_run.status = "timed_out"
+                        github_run.last_error = timeout_message
                     continue
                 try:
                     sync_github_run(github_run)

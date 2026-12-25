@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -366,32 +368,30 @@ func DatabaseAutoUpdate() error {
 	} else {
 		//查找最后一个version
 		var v model.Version
-		db.Last(&v)
+		// Issue #30 re-review 3d77c1f8 #13: 区分"版本表为空"（全新/未记录版本的
+		// 库，按 version=0 继续迁移）与"读取失败"（数据库错误，中止启动）。原代码
+		// 未检查 db.Last 的错误——读取失败时 v 保持零值，可能被误判为"需要迁移"
+		// 或静默跳过步骤。
+		if err := db.Last(&v).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("read database version: %w", err)
+			}
+			// 版本表为空：v.Version 保持 0，按未迁移处理。
+		}
+		// Issue #30 re-review 3d77c1f8 #13: 245/246 历史数据迁移已移入 Migrate，
+		// 在版本行提交**之前**执行并核验（错误向上传播、整体回滚、保持旧版本、
+		// 下次启动重试），不再在此处运行。
 		if v.Version < uint(version) {
 			if err := Migrate(uint(version)); err != nil {
 				return err
 			}
 		}
-
-		// 245迁移
-		if v.Version < 245 {
-			//oauths 表的 oauth_type 字段设置为 op同样的值
-			db.Exec("update oauths set oauth_type = op")
-			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google'")
-			db.Exec("update user_thirds set oauth_type = third_type, op = third_type")
-			//通过email迁移旧的google授权
-			uts := make([]model.UserThird, 0)
-			db.Where("oauth_type = ?", "google").Find(&uts)
-			for _, ut := range uts {
-				if ut.UserId > 0 {
-					db.Model(&model.User{}).Where("id = ?", ut.UserId).Update("email", ut.OpenId)
-				}
-			}
-		}
-		if v.Version < 246 {
-			db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and issuer is null")
-		}
 	}
+	// Issue #30 re-review d2d12332 P1-4: read-only residue check — runs on every
+	// startup (including databases that skip Migrate because they are already at
+	// the migrated version), so a database mislabeled by the old bug is flagged
+	// for controlled repair instead of silently keeping pre-245 format rows.
+	logLegacyFormatResidueWarning(db)
 	// Issue #30 re-review P1-8: initial admin creation runs on EVERY startup
 	// (idempotent, keyed on the absence of the "admin" account), so a restart
 	// after a failed first-run credential/admin write re-creates the admin
@@ -433,6 +433,135 @@ func deliverInitialAdminCredentials(path, username, password string) error {
 	return os.Chmod(path, 0600)
 }
 
+// legacyOAuthTypeMigration performs the pre-245 historical data migration:
+// sync oauths.oauth_type from op, backfill the google issuer, sync
+// user_thirds.oauth_type/op from third_type, and migrate legacy google
+// authorizations into the user email. Issue #30 re-review 3d77c1f8 #13: every
+// step checks and propagates its error, so a failed historical migration aborts
+// the whole version transaction — the schema version is not recorded, the
+// database stays on its old version, and the next startup retries.
+func legacyOAuthTypeMigration(db *gorm.DB) error {
+	// Issue #30 re-review d2d12332 P1-4: only backfill rows that are provably
+	// in the pre-245 format — the new column empty/NULL while the legacy column
+	// is set. Current-format rows already carry oauth_type/op (and the废弃的
+	// third_type is empty), so an unconditional `set oauth_type = third_type`
+	// would blank out their valid fields on a database whose version row is
+	// missing or was mislabeled. Scoping the UPDATE makes the migration safe for
+	// blank new databases, explicit historical databases, and databases with
+	// business data but an unknown version alike.
+	if err := db.Exec("update oauths set oauth_type = op where (oauth_type = '' or oauth_type is null) and op != ''").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and (issuer is null or issuer = '')").Error; err != nil {
+		return err
+	}
+	// Issue #30 re-review bc961bc6 P1-1 (mixed-data hardening): backfill
+	// users.email for the LEGACY Google email-flow bindings ONLY, and do it before
+	// the user_thirds oauth_type/op backfill below so a row is still identifiable
+	// as pre-245 (oauth_type empty while third_type='google'). Selecting by
+	// third_type='google' alone would also catch hybrid rows that already carry the
+	// new fields but kept the deprecated third_type: their OpenId is an OIDC sub
+	// (not an email) and would clobber the user's email. Require oauth_type empty
+	// (unambiguously old format), fill the email only while still empty, and skip
+	// + report hybrid rows instead of guessing.
+	uts := make([]model.UserThird, 0)
+	if err := db.Where("third_type = ? AND (oauth_type = '' OR oauth_type IS NULL)", "google").Find(&uts).Error; err != nil {
+		return err
+	}
+	// Issue #30 re-review 564f41f3 P1-2: only backfill records CONFIRMED to be the
+	// legacy Google email flow AND whose OpenId is a valid email. A custom-IdP op
+	// is not the legacy flow; an OIDC sub (e.g. "subject-3") is not an email and
+	// must never land in users.email. Such rows, and users with more than one
+	// candidate, are left untouched + reported for manual review instead of guessed.
+	candidatesByUser := make(map[uint][]string)
+	for _, ut := range uts {
+		if ut.UserId <= 0 || ut.OpenId == "" {
+			continue
+		}
+		if ut.Op != "" && ut.Op != "google" {
+			global.Logger.Warnf("user_thirds row for user %d has op=%q (not the legacy google email flow); email left untouched, review manually", ut.UserId, ut.Op)
+			continue
+		}
+		addr, err := mail.ParseAddress(ut.OpenId)
+		if err != nil {
+			global.Logger.Warnf("user_thirds row for user %d has a non-email OpenId; email left untouched, review manually", ut.UserId)
+			continue
+		}
+		// Issue #30 re-review 74288a16: store the PARSED bare email, not the raw
+		// OpenId. ParseAddress accepts display-name forms ("Name <a@b.c>"); only a
+		// bare address is ever written to users.email, so any display name is stripped.
+		candidatesByUser[ut.UserId] = append(candidatesByUser[ut.UserId], addr.Address)
+	}
+	for userId, emails := range candidatesByUser {
+		if len(emails) > 1 {
+			global.Logger.Warnf("user %d has %d candidate legacy-google emails; email left untouched, review manually", userId, len(emails))
+			continue
+		}
+		if err := db.Model(&model.User{}).
+			Where("id = ? AND (email = '' or email is null)", userId).
+			Update("email", emails[0]).Error; err != nil {
+			return err
+		}
+	}
+
+	var hybridUserThirds int64
+	if err := db.Raw("select count(*) from user_thirds where third_type = 'google' and oauth_type is not null and oauth_type != ''").Scan(&hybridUserThirds).Error; err != nil {
+		global.Logger.Warnf("legacy google hybrid-binding check skipped: %v", err)
+	} else if hybridUserThirds > 0 {
+		global.Logger.Warnf("skipped %d user_thirds row(s) keeping third_type='google' while already carrying oauth_type; their OpenId is not treated as an email source, review manually instead of backfilling the user email", hybridUserThirds)
+	}
+	// Issue #30 re-review bc961bc6 P1-1: fill oauth_type and op SEPARATELY, each
+	// only while empty. The previous combined update overwrote an already-set op
+	// (e.g. a custom IdP op) with third_type, breaking binding lookups that rely
+	// on the original op.
+	if err := db.Exec("update user_thirds set oauth_type = third_type where (oauth_type = '' or oauth_type is null) and third_type != ''").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("update user_thirds set op = third_type where (op = '' or op is null) and third_type != ''").Error; err != nil {
+		return err
+	}
+	return nil
+}
+
+// legacyGoogleIssuerMigration performs the pre-246 historical backfill of the
+// google OAuth issuer for rows that still have a null issuer. Issue #30
+// re-review 3d77c1f8 #13: error propagated so a failure aborts the migration.
+func legacyGoogleIssuerMigration(db *gorm.DB) error {
+	return db.Exec("update oauths set issuer = 'https://accounts.google.com' where op = 'google' and (issuer is null or issuer = '')").Error
+}
+
+// logLegacyFormatResidueWarning performs a READ-ONLY check for databases that
+// are at (or above) the migrated version yet still hold pre-245 format rows —
+// the signature of a database mislabeled by the old bug (the version was
+// recorded before the 245/246 data migrations completed, so startup now skips
+// them). It never mutates data; it logs guidance so an operator reviews those
+// rows and runs a controlled repair instead of a blind full-table re-run.
+// Issue #30 re-review d2d12332 P1-4.
+func logLegacyFormatResidueWarning(db *gorm.DB) {
+	var staleUserThirds, staleOauths int64
+	if err := db.Raw(
+		"select count(*) from user_thirds where (oauth_type = '' or oauth_type is null) and third_type != ''",
+	).Scan(&staleUserThirds).Error; err != nil {
+		global.Logger.Warnf("legacy-format residue check (user_thirds) skipped: %v", err)
+		return
+	}
+	if err := db.Raw(
+		"select count(*) from oauths where (oauth_type = '' or oauth_type is null) and op != ''",
+	).Scan(&staleOauths).Error; err != nil {
+		global.Logger.Warnf("legacy-format residue check (oauths) skipped: %v", err)
+		return
+	}
+	if staleUserThirds > 0 || staleOauths > 0 {
+		global.Logger.Warnf(
+			"database is at a migrated version but still holds pre-245 format rows "+
+				"(user_thirds=%d, oauths=%d); it may have been mislabeled by an older "+
+				"bug. Review those rows and run a controlled repair rather than a "+
+				"blind full-table migration.",
+			staleUserThirds, staleOauths,
+		)
+	}
+}
+
 func Migrate(version uint) error {
 	global.Logger.Info("Migrating....", version)
 	// Issue #30 finding 26: nag while the one-time initial-admin credentials
@@ -470,6 +599,11 @@ func Migrate(version uint) error {
 	if version >= peersUniqueIndexVersion && !ensurePeersIdUniqueIndex() {
 		return fmt.Errorf("peers.id unique index verification failed; repair the data and restart to retry migration")
 	}
+	// Issue #30 re-review d2d12332 #13/35: the schema DDL above (AutoMigrate)
+	// and the index verification run OUTSIDE the data transaction below. If a
+	// data migration fails, this transaction rolls back the data changes and the
+	// version row (so the next startup retries), but the already-applied DDL is
+	// NOT rolled back — do not claim every DDL statement is transactional.
 	if err := global.DB.Transaction(func(tx *gorm.DB) error {
 		if version >= deviceReleasePolicyVersion {
 			if err := migrateDeviceReleasePolicy(tx); err != nil {
@@ -554,6 +688,35 @@ func Migrate(version uint) error {
 						}
 					}
 				}
+			}
+		}
+		// Issue #30 re-review 3d77c1f8 #13: the historical 245/246 data
+		// migrations run here — after AutoMigrate (the schema they touch is
+		// ready) and BEFORE the version row is committed — with their errors
+		// propagated. Previously the version was recorded by Migrate first and
+		// 245/246 ran afterwards in DatabaseAutoUpdate with unchecked errors:
+		// a failed historical step left the version advanced, so the next
+		// startup skipped the incomplete step. Running them inside this
+		// transaction means any failure rolls the whole migration back, keeps
+		// the old version, and the next startup retries. Gated on the previous
+		// version so they only run when upgrading from below 245/246.
+		var prev model.Version
+		prevErr := tx.Last(&prev).Error
+		if prevErr != nil && !errors.Is(prevErr, gorm.ErrRecordNotFound) {
+			return prevErr
+		}
+		prevVersion := uint(0)
+		if prevErr == nil {
+			prevVersion = prev.Version
+		}
+		if prevVersion < 245 {
+			if err := legacyOAuthTypeMigration(tx); err != nil {
+				return fmt.Errorf("version 245 migration: %w", err)
+			}
+		}
+		if prevVersion < 246 {
+			if err := legacyGoogleIssuerMigration(tx); err != nil {
+				return fmt.Errorf("version 246 migration: %w", err)
 			}
 		}
 		return tx.Create(&model.Version{Version: version}).Error

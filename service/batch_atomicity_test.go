@@ -1,20 +1,31 @@
 package service
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
 )
 
-// TestCreateAddressBooksInTxIsAtomic 回归 Issue #30 22：批量创建是全成功
-// 契约——任一插入失败时整批回滚，不留下部分创建的状态；已存在的条目幂等
-// 跳过。
-func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
+// TestCreatePeerImportedAddressBooksIsAtomic 回归 Issue #30 22：批量设备导入是
+// 全成功契约——任一插入失败时整批回滚，不留下部分创建的状态；已存在的条目幂等
+// 跳过。Issue #30 re-review 04dcf086 P2-2：导入按 peer 主键（row_id）选择并在
+// 事务内锁定。
+func TestCreatePeerImportedAddressBooksIsAtomic(t *testing.T) {
 	setupABSycTestEnv(t, "file:batch_create_atomic?mode=memory&cache=shared")
 	user := model.User{Username: "batch-user", AuthSource: model.AuthSourceLocal}
 	if err := DB.Create(&user).Error; err != nil {
 		t.Fatal(err)
+	}
+	// Capture each peer's PRIMARY key (row_id) — the import selects by it.
+	rowIds := map[string]uint{}
+	for _, pid := range []string{"ok-peer", "fail-peer", "other-peer"} {
+		p := model.Peer{Id: pid, UserId: user.Id}
+		if err := DB.Create(&p).Error; err != nil {
+			t.Fatal(err)
+		}
+		rowIds[pid] = p.RowId
 	}
 	peers := &AddressBookService{}
 
@@ -22,11 +33,11 @@ func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
 	if err := DB.Exec(`CREATE TRIGGER reject_fail_peer BEFORE INSERT ON address_books WHEN NEW.id = 'fail-peer' BEGIN SELECT RAISE(ABORT, 'rejected'); END`).Error; err != nil {
 		t.Fatal(err)
 	}
-	batch := []*model.AddressBook{
-		{Id: "ok-peer", UserId: user.Id, CollectionId: 0, Username: "u1", Hostname: "h1"},
-		{Id: "fail-peer", UserId: user.Id, CollectionId: 0, Username: "u2", Hostname: "h2"},
+	req := PeerImportRequest{
+		PeerRowIds: []uint{rowIds["ok-peer"], rowIds["fail-peer"]},
+		UserId:     user.Id,
 	}
-	if err := peers.CreateAddressBooksInTx(batch); err == nil {
+	if err := peers.CreatePeerImportedAddressBooksInTx(req, false); err == nil {
 		t.Fatal("batch creation succeeded despite the mid-batch failure")
 	}
 	var count int64
@@ -45,11 +56,11 @@ func TestCreateAddressBooksInTxIsAtomic(t *testing.T) {
 	if err := DB.Create(&existing).Error; err != nil {
 		t.Fatal(err)
 	}
-	batch2 := []*model.AddressBook{
-		{Id: "ok-peer", UserId: user.Id, CollectionId: 0, Username: "new", Hostname: "new-host"},
-		{Id: "other-peer", UserId: user.Id, CollectionId: 0, Username: "u3", Hostname: "h3"},
+	req2 := PeerImportRequest{
+		PeerRowIds: []uint{rowIds["ok-peer"], rowIds["other-peer"]},
+		UserId:     user.Id,
 	}
-	if err := peers.CreateAddressBooksInTx(batch2); err != nil {
+	if err := peers.CreatePeerImportedAddressBooksInTx(req2, false); err != nil {
 		t.Fatal(err)
 	}
 	var stored model.AddressBook
@@ -89,9 +100,11 @@ func TestBatchUpdateTagsForUserIsScoped(t *testing.T) {
 	}
 	peers := &AddressBookService{}
 
-	// 混合批次（含 bob 的行）：只有 alice 的行被更新。
-	if err := peers.BatchUpdateTagsForUser(alice.Id, []*model.AddressBook{&aliceRow, &bobRow}, []string{"t1"}); err != nil {
-		t.Fatal(err)
+	// 混合批次（含 bob 的行）：事务内完整集合核对失败，返回 ErrAddressBookNotFound，
+	// 整批不写任何行（alice 的行也不更新）；bob 的行自然不受影响。控制器本就拒绝
+	// 含外部或缺失 ID 的批次，故对客户端仍是一致报错，但服务层不再做部分成功。
+	if err := peers.BatchUpdateTagsForUser(alice.Id, []uint{aliceRow.RowId, bobRow.RowId}, []string{"t1"}); !errors.Is(err, ErrAddressBookNotFound) {
+		t.Fatalf("mixed batch err = %v, want ErrAddressBookNotFound", err)
 	}
 	var storedAlice, storedBob model.AddressBook
 	if err := DB.First(&storedAlice, "id = ?", "alice-peer").Error; err != nil {
@@ -100,8 +113,8 @@ func TestBatchUpdateTagsForUserIsScoped(t *testing.T) {
 	if err := DB.First(&storedBob, "id = ?", "bob-peer").Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(storedAlice.Tags) == 0 || string(storedAlice.Tags) != `["t1"]` {
-		t.Fatalf("alice's row was not updated: %+v", storedAlice)
+	if strings.Contains(string(storedAlice.Tags), "t1") {
+		t.Fatalf("alice's row was written despite the failed mixed batch: %+v", storedAlice)
 	}
 	if strings.Contains(string(storedBob.Tags), "t1") {
 		t.Fatalf("bob's row was modified by alice's batch: %+v", storedBob)

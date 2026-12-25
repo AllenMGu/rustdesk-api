@@ -32,6 +32,39 @@ jobs:
     name: Go tests, vet, and race detection
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Issue #30 re-review d2d12332 #13/35: run the cross-database migration
+    # matrix (cmd/apimain_test.go — the 265/266 peer-ID guard) against real
+    # MySQL and PostgreSQL, not just SQLite. Issue #30 re-review 74288a16
+    # follow-up: the 244/245 historical failure-retry case
+    # (TestMigrate245HistoricalFailureKeepsOldVersion) now ALSO runs on
+    # MySQL/PostgreSQL, against a SEPARATE empty test database
+    # (rustdesk_migrate_test), because the matrix owns rustdesk_test and
+    # requires it to be empty.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rustdesk_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rustdesk_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -41,14 +74,36 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.10'
+          go-version: '1.26'
           cache: false
+
+      - name: Prepare separate migration test databases
+        # The cross-DB matrix owns rustdesk_test (empty); the 244/245
+        # failure-retry case and the dual-connection concurrency cases each
+        # need their own database (go test runs packages in parallel).
+        run: |
+          mysql -h 127.0.0.1 -u root -proot -e "CREATE DATABASE IF NOT EXISTS rustdesk_migrate_test; CREATE DATABASE IF NOT EXISTS rustdesk_concurrency_test"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_migrate_test"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE rustdesk_concurrency_test"
 
       - name: Vet
         run: go vet -mod=mod ./http/... ./service ./utils ./config ./cmd/...
 
       - name: Test
         # 不用 ./... ：lib/cache 的 Redis 测试依赖外部服务器。
+        # Issue #30 re-review d2d12332 #13/35: scope the cross-database DSNs to
+        # THIS step only. The migration matrix (TestMigrationAcrossDatabases)
+        # requires an EMPTY MySQL/PostgreSQL database, and the Race step below
+        # re-runs the same packages; sharing one database across both steps
+        # would fail the matrix's empty-DB precondition on the second run. Race
+        # detection still exercises the Go code on SQLite.
+        env:
+          RUSTDESK_TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_test?parseTime=true"
+          RUSTDESK_TEST_POSTGRES_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_test port=5432 sslmode=disable"
+          RUSTDESK_TEST_MYSQL_MIGRATE_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_migrate_test?parseTime=true"
+          RUSTDESK_TEST_POSTGRES_MIGRATE_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_migrate_test port=5432 sslmode=disable"
+          RUSTDESK_TEST_MYSQL_CONCURRENCY_DSN: "root:root@tcp(127.0.0.1:3306)/rustdesk_concurrency_test?parseTime=true"
+          RUSTDESK_TEST_POSTGRES_CONCURRENCY_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=rustdesk_concurrency_test port=5432 sslmode=disable"
         run: go test -mod=mod -count=1 ./http/... ./service ./utils ./config ./cmd/...
 
       - name: Race detection
@@ -65,7 +120,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.10'
+          go-version: '1.26'
           cache: false
 
       - name: Scan Go modules
@@ -73,15 +128,55 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$(go env GOPATH)/bin/govulncheck" ./...
 
+  python-dependency-scan:
+    name: RDGEN Python dependency scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
 
       - name: Scan RDGEN Python dependencies
+        # Issue #30 re-review bc961bc6: an INDEPENDENT job so the Python scan
+        # still runs (and is gated) even when the Go module scan fails.
         run: |
           pip install --disable-pip-version-check pip-audit==2.10.1
-          pip-audit -r rdgen/requirements.txt --strict
+          # Time-boxed exemption for CVE-2026-137940 (pillow ImageMath overflow):
+          # the fix is merged upstream (python-pillow/Pillow@f1d7ae17) but not yet
+          # released; pillow 13.1.0 ships 2027-01-02. Issue #30 re-review
+          # 74288a16: the ignore is now DATE-GATED so it stops applying on/after
+          # 2027-01-02 automatically - if pillow has not been bumped by then the
+          # scan fails loudly instead of silently staying exempt. A scheduled task
+          # bumps pillow to 13.1.0 on the expiry date. Every other advisory stays
+          # gated.
+          if [ "$(date -u +%Y%m%d)" -lt "20270102" ]; then
+            pip-audit -r rdgen/requirements.txt --strict --ignore-vuln CVE-2026-137940
+          else
+            pip-audit -r rdgen/requirements.txt --strict
+          fi
+
+  rdgen-patch-check:
+    name: RDGEN patch context check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify allowCustom.py context check
+        # Issue #30 re-review 75bd7097: an INDEPENDENT gate task so this patch
+        # verification still runs and is recorded even when an earlier
+        # dependency-scan step (e.g. the Go module scan) fails. It checks that
+        # allowCustom.py applies cleanly to the expected upstream src/common.rs
+        # (the supported-version normal build) and ABORTS on upstream context
+        # drift instead of removing the wrong lines. Standalone: no Django/Go
+        # runtime needed (ubuntu-latest ships python3).
+        run: python3 .github/patches/allowCustom_test.py
 
   rdgen-tests:
     name: RDGEN Django tests
@@ -100,6 +195,8 @@ jobs:
     needs:
       - go-tests
       - dependency-scan
+      - python-dependency-scan
+      - rdgen-patch-check
       - rdgen-tests
       - webclient-v1
       - full-s6-integration
