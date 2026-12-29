@@ -19,12 +19,18 @@ CONFIG="$REPO/.gitleaks.toml"
   --redact --exit-code 0 --no-banner >/dev/null
 echo "verify-secret-scan: [1/2] repo clean with .gitleaks.toml — OK"
 
-# [2/2] 新增模拟敏感信息须被拦。用一个不在白名单内的伪造 OPENSSH 私钥
+# [2/2] 新增模拟敏感信息须被拦。运行时构造一个不在白名单内的伪造 OPENSSH 私钥
 # （private-key 规则稳定命中；白名单只豁免了具体的 JWT 测试 RSA 密钥特征）。
+# 注意：PEM 头/尾用变量拼接、而非字面写入本脚本——否则 gitleaks 扫描本脚本自身
+# 就会命中 private-key 规则（PR #41 CI 曾因此失败）。
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZWtleWRhdGFmb3JyZWdyZXNzaW9udGVzdG9ubHk=\n-----END OPENSSH PRIVATE KEY-----\n' \
-  > "$TMP/sim_secret.txt"
+_gl_b='-----BEGIN'; _gl_e='-----END'; _gl_t='OPENSSH PRIVATE KEY'
+{
+  printf '%s %s-----\n' "$_gl_b" "$_gl_t"
+  printf '%s\n' 'ZmFrZWtleWRhdGFmb3JyZWdyZXNzaW9udGVzdG9ubHk='
+  printf '%s %s-----\n' "$_gl_e" "$_gl_t"
+} > "$TMP/sim_secret.txt"
 
 if "$GL" detect --no-git --source "$TMP" --config "$CONFIG" \
      --redact --exit-code 1 --no-banner >/dev/null 2>&1; then
