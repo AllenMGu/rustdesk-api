@@ -1,20 +1,24 @@
 # 敏感信息扫描配置（Issue #38 第 35 项 / 部署清单"依赖/敏感信息扫描"）。
 #
 # 与依赖漏洞扫描（govulncheck + pip-audit）互补：本扫描针对"机密/凭证"泄露。
-# 扩展 gitleaks 默认规则集；下方 [allowlist] 仅覆盖已逐一核实为"测试夹具 /
-# RustDesk 公共密钥 / 打包 Web 前端资产"的命中。任何新增命中都会使门禁失败，
-# 须人工核实后再决定是否加白。
+# 扩展 gitleaks 默认规则集。
 #
-# 白名单依据（2026-12-29 本地 gitleaks v8.30.1 全量扫描，共 11 处，均良性）：
-#   - lib/jwt/jwt_test.go            测试用 RSA 私钥（_test.go 夹具）
-#   - service/ldap_tls_test.go      t.Setenv 测试键 "tls-verify-roundtrip-test-key-*"
-#   - service/ldap_settings_test.go t.Setenv 测试键 "environment-priority-test-key-*"
-#   - .github/workflows/full-s6-integration.yml
-#                                    集成测试占位值 "integration-test-*"
-#   - resources/web/**              打包的 Web 客户端产物（firebaseConfig / 压缩 JS /
-#                                    connection.ts 的 RS_PK），属第三方构建资产
-#   - RustDesk 公钥 RS_PK（views.py 默认回退 + Web 客户端）：公钥用于客户端校验，
-#                                    非机密，按值加白。
+# 设计原则（PR #41 审核 P1）：**只用值级豁免（regexes），不用路径/目录豁免。**
+# gitleaks 的 [allowlist] 各字段是 OR 判断——若按路径豁免，整个文件（含其中
+# 新增的敏感信息）都会被忽略。值级豁免只放过"这一个具体值"，同一文件里任何
+# 新增、不同的敏感信息仍会被拦下。下方每一条都对应一处已逐一核实的误报
+# （2026-12-29 本地 gitleaks v8.30.1 全量扫描，共 11 处，均良性）。
+#
+# 豁免清单依据：
+#   - 集成测试占位值        full-s6-integration.yml 的 integration-test-* 假值
+#   - JWT 测试夹具 RSA 私钥  lib/jwt/jwt_test.go 的测试密钥（按密钥体特征豁免）
+#   - Firebase Web apiKey   index.html + main.dart.js（Web 端按设计公开、域名受限）
+#   - RustDesk 公钥 RS_PK   views.py 默认回退 + Web 客户端 connection.ts（公钥非机密）
+#   - LDAP 设置测试键        ldap_tls_test.go / ldap_settings_test.go 的 t.Setenv 假值
+#   - libsodium 符号名       vendor.js 压缩产物里的加密库符号（非机密）
+#
+# 回归验证见 .github/scripts/verify-secret-scan.sh：已知误报须通过、新增模拟
+# 敏感信息须被拦。任何新增命中都会使门禁失败，须人工核实后再决定加白。
 
 title = "rustdesk-api sensitive information scan"
 
@@ -22,17 +26,27 @@ title = "rustdesk-api sensitive information scan"
 useDefault = true
 
 [allowlist]
-description = "已核实的误报：测试夹具 / RustDesk 公共密钥 / 打包 Web 前端资产"
-
-paths = [
-  '''lib/jwt/jwt_test\.go''',
-  '''service/ldap_tls_test\.go''',
-  '''service/ldap_settings_test\.go''',
-  '''\.github/workflows/full-s6-integration\.yml''',
-  '''resources/web/''',
-]
+description = "已逐一核实的误报值：测试夹具 / 公共密钥 / 打包资产符号名（仅按值豁免）"
 
 regexes = [
-  # RustDesk 默认公钥 RS_PK（公钥非机密）：rdgen/rdgenerator/views.py 回退值。
+  # --- 集成测试占位值（.github/workflows/full-s6-integration.yml）---
+  '''integration-test-jwt-key-0123456789abcdef''',
+  '''integration-test-secret-key-0123456789abcdef''',
+
+  # --- JWT 测试夹具 RSA 私钥（lib/jwt/jwt_test.go，按测试密钥体特征豁免）---
+  '''MIIEowIBAAKCAQEAnJpq2Sy91iGW3''',
+
+  # --- Firebase Web apiKey（resources/web/index.html + main.dart.js；Web 端公开、域名受限）---
+  '''AIzaSyCgehIZk1aFP0E7wZtYRRqrfvNiNAF39-A''',
+
+  # --- RustDesk 默认公钥 RS_PK（rdgen/rdgenerator/views.py 回退值；公钥非机密）---
   '''OeVuKk5nlHiXp\+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=''',
+
+  # --- LDAP 设置测试键（service/ldap_tls_test.go、service/ldap_settings_test.go）---
+  '''tls-verify-roundtrip-test-key-001''',
+  '''environment-priority-test-key-0001''',
+
+  # --- vendor.js 压缩产物中 libsodium 加密库符号名（非机密）---
+  '''crypto_aead_chacha20poly1305''',
+  '''crypto_kdf_blake2b_BYTES_MAX''',
 ]

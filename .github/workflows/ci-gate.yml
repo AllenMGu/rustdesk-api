@@ -171,6 +171,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # PR #41 审核 P2：与构建工作流一致，递归检出子模块，确保 Web Client
+          # 等子模块源码也纳入敏感信息扫描（此前只扫主仓库树）。
+          submodules: recursive
 
       - name: Run gitleaks sensitive-information scan
         # Issue #38 第 35 项 / 部署清单"依赖/敏感信息扫描"：机密/凭证泄露扫描，
@@ -189,6 +193,12 @@ jobs:
           tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
           ./gitleaks detect --no-git --source . \
             --config .gitleaks.toml --redact --exit-code 1 --no-banner
+
+      - name: Regression test (allowlist scoped, new secrets blocked)
+        # PR #41 审核 P1：回归验证 .gitleaks.toml 既不误伤也不漏报——已知误报
+        # 须通过、新增模拟敏感信息须被拦，防止白名单被误改成过宽（如目录级豁免）
+        # 而漏报真实敏感信息。
+        run: bash .github/scripts/verify-secret-scan.sh ./gitleaks .
 
   rdgen-patch-check:
     name: RDGEN patch context check
