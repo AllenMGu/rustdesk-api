@@ -29,8 +29,17 @@ WORKFLOW_UNSAFE_URL = RegexValidator(
 )
 
 
+# Keep in sync with the rustdesk/rustdesk release tags (newest first). Each
+# entry resolves to refs/tags/<version> for official builds; the generator
+# workflow applies the allowCustom patch on top, so upstream tags build
+# without needing the fork.
 RUSTDESK_VERSIONS = [
     ('master', 'nightly'),
+    ('1.5.5', '1.5.5'),
+    ('1.5.4', '1.5.4'),
+    ('1.5.3', '1.5.3'),
+    ('1.5.1', '1.5.1'),
+    ('1.5.0', '1.5.0'),
     ('1.4.9', '1.4.9'),
     ('1.4.8', '1.4.8'),
     ('1.4.7', '1.4.7'),
@@ -71,7 +80,7 @@ class GenerateForm(forms.Form):
 
     #Platform
     platform = forms.ChoiceField(choices=[('windows','Windows 64Bit'),('windows-x86','Windows 32Bit'),('linux','Linux'),('android','Android'),('macos','macOS')], initial='windows')
-    version = forms.ChoiceField(choices=RUSTDESK_VERSIONS, initial='1.4.9')
+    version = forms.ChoiceField(choices=RUSTDESK_VERSIONS, initial='1.5.5')
     help_text="'master' is the development version (nightly build) with the latest features but may be less stable"
     delayFix = forms.BooleanField(initial=True, required=False)
 
