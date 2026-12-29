@@ -331,6 +331,51 @@ class CustomConfigTests(SimpleTestCase):
         self.assertEqual("60", config["override-settings"]["custom-fps"])
         self.assertNotIn("custom-fps", config["default-settings"])
 
+    def test_manual_settings_cannot_inject_invalid_custom_fps(self):
+        """Issue #30 re-review (master 29ef0a7e) P2: the advanced manual
+        settings (defaultManual / overrideManual) are merged *after* the
+        form-bounded custom_fps, so an invalid custom-fps in the manual text
+        could overwrite or add a value the form never validates. The merged
+        custom-fps in each section must be an integer within 5-120, else
+        build_custom_config raises ValueError (the generator view surfaces the
+        prompt and stops the workflow dispatch — see
+        GeneratorPlatformDispatchTests.test_invalid_manual_custom_fps_is_not_dispatched).
+        """
+        # Boundary values are accepted and normalized to canonical strings.
+        for boundary in ("5", "120"):
+            with self.subTest(mode="default", boundary=boundary):
+                config = build_custom_config(
+                    {"custom_fps": 60, "defaultManual": f"custom-fps={boundary}"}
+                )
+                self.assertEqual(boundary, config["default-settings"]["custom-fps"])
+        # Out-of-range, non-integer, and empty values are rejected (default mode).
+        for invalid in ("4", "121", "abc", "5.9", ""):
+            with self.subTest(mode="default", invalid=invalid):
+                with self.assertRaises(ValueError):
+                    build_custom_config(
+                        {"custom_fps": 60, "defaultManual": f"custom-fps={invalid}"}
+                    )
+        # Override mode (overrideManual) is validated the same way.
+        with self.subTest(mode="override"):
+            config = build_custom_config(
+                {
+                    "permissionsDorO": "override",
+                    "custom_fps": 60,
+                    "overrideManual": "custom-fps=100",
+                }
+            )
+            self.assertEqual("100", config["override-settings"]["custom-fps"])
+        for invalid in ("4", "121", "abc", "5.9", ""):
+            with self.subTest(mode="override", invalid=invalid):
+                with self.assertRaises(ValueError):
+                    build_custom_config(
+                        {
+                            "permissionsDorO": "override",
+                            "custom_fps": 60,
+                            "overrideManual": f"custom-fps={invalid}",
+                        }
+                    )
+
 
 class _ResolveSourceShaMockMixin:
     """Issue #30 re-review d2d12332 P1-1: the generator dispatch resolves the
@@ -404,6 +449,50 @@ class GeneratorPlatformDispatchTests(_ResolveSourceShaMockMixin, TestCase):
         inputs = request.kwargs["json"]["inputs"]
         self.assertEqual("b" * 40, inputs["source_ref"])
         self.assertNotIn("source_sha", inputs)
+
+    @override_settings(
+        GHUSER="AllenMGu",
+        REPONAME="rustdesk-api",
+        GHBRANCH="master",
+        GHBEARER="test-token",
+        ZIP_PASSWORD="test-zip-password",
+        RDGEN_INTERNAL_TOKEN="",
+    )
+    @patch("rdgenerator.views.requests.post")
+    @patch("rdgenerator.views._upload_input_blob")
+    def test_invalid_manual_custom_fps_is_not_dispatched(
+        self, upload_input_blob, post
+    ):
+        # Issue #30 re-review (master 29ef0a7e) P2: an invalid custom-fps
+        # injected via the advanced manual settings must be rejected before any
+        # workflow dispatch. The view marks the run prepare_failed and returns
+        # 400 without uploading the input blob or triggering the build workflow.
+        result = self.client.post(
+            "/generator",
+            data=json.dumps(
+                {
+                    "platform": "android",
+                    "version": "1.4.9",
+                    "exename": "ExampleRustDesk",
+                    "appname": "ExampleRustDesk",
+                    "direction": "both",
+                    "installation": "installationY",
+                    "settings": "settingsY",
+                    "theme": "system",
+                    "themeDorO": "default",
+                    "passApproveMode": "password-click",
+                    "permissionsType": "custom",
+                    "image_quality": "balanced",
+                    "defaultManual": "custom-fps=4",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(400, result.status_code, result.content)
+        post.assert_not_called()
+        upload_input_blob.assert_not_called()
+        github_run = GithubRun.objects.get()
+        self.assertEqual("prepare_failed", github_run.status)
 
 
 class BuildTaskPersistenceTests(_ResolveSourceShaMockMixin, TestCase):

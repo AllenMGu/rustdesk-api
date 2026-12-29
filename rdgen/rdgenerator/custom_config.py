@@ -86,6 +86,36 @@ def _manual_settings(value: object) -> dict[str, str]:
     return settings
 
 
+def _validate_custom_fps(settings: dict[str, object]) -> None:
+    """Ensure a merged ``custom-fps`` is an integer within 5–120, else raise.
+
+    Issue #30 re-review (master 29ef0a7e) P2: the Django form bounds the
+    ``custom_fps`` *field* to 5–120, but the advanced manual settings
+    (``defaultManual`` / ``overrideManual``) are free-form key=value text
+    merged *after* the form value and can inject any ``custom-fps`` (e.g.
+    ``custom-fps=4`` / ``121`` / ``abc`` / ``5.9`` / empty). This validates the
+    merged result so an out-of-range or non-integer value never reaches a
+    build. Raises ``ValueError`` with a clear message; the generator view
+    catches it, surfaces the prompt, and stops the workflow dispatch.
+    """
+    if "custom-fps" not in settings:
+        return
+    raw = settings["custom-fps"]
+    try:
+        fps = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Invalid custom-fps {raw!r}: must be an integer between 5 and 120."
+        ) from None
+    if not 5 <= fps <= 120:
+        raise ValueError(
+            f"Invalid custom-fps {fps}: must be between 5 and 120."
+        )
+    # Normalize to a canonical integer string so the written value is
+    # consistent regardless of how it was entered (e.g. "060" -> "60").
+    settings["custom-fps"] = str(fps)
+
+
 def build_custom_config(data: Mapping[str, object]) -> dict[str, object]:
     """Build the decoded RustDesk custom client configuration."""
 
@@ -172,4 +202,11 @@ def build_custom_config(data: Mapping[str, object]) -> dict[str, object]:
 
     default_settings.update(_manual_settings(data.get("defaultManual")))
     override_settings.update(_manual_settings(data.get("overrideManual")))
+
+    # Issue #30 re-review (master 29ef0a7e) P2: the manual settings above are
+    # merged *after* the form-bounded custom_fps and can overwrite or add an
+    # invalid custom-fps that the form never validates. Re-check the merged
+    # value in both sections so only integers within 5–120 reach a build.
+    _validate_custom_fps(default_settings)
+    _validate_custom_fps(override_settings)
     return result
