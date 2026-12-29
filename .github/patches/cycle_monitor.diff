@@ -1,41 +1,68 @@
 diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
-index 210cc8571..7c7bd5b44 100644
+index 75fdbe1..aa38619 100644
 --- a/flutter/lib/desktop/widgets/remote_toolbar.dart
 +++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
-@@ -779,6 +779,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
-           borderRadius: borderRadius,
-           child: _DraggableShowHide(
-             id: widget.id,
-+            ffi: widget.ffi,
-             sessionId: widget.ffi.sessionId,
-             dragging: _dragging,
-             fraction: _fraction,
-@@ -2970,6 +2971,7 @@ class RdoMenuButton<T> extends StatelessWidget {
+@@ -3329,40 +3329,41 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
+       return TextButton(
+         onPressed: onPressed,
+         child: child,
+         style: buttonStyle.copyWith(
+           backgroundColor: MaterialStateProperty.resolveWith((states) {
+             if (states.contains(MaterialState.hovered)) {
+               return (bgColor ?? hoverColor).withOpacity(0.15);
+             }
+             return bgColor;
+           }),
+         ),
+       );
+     }
  
- class _DraggableShowHide extends StatefulWidget {
-   final String id;
-+  final FFI ffi;
-   final SessionID sessionId;
-   final RxDouble fraction;
-   final Rx<_ToolbarEdge> edge;
-@@ -2993,6 +2995,7 @@ class _DraggableShowHide extends StatefulWidget {
-   const _DraggableShowHide({
-     Key? key,
-     required this.id,
-+    required this.ffi,
-     required this.sessionId,
-     required this.fraction,
-     required this.edge,
-@@ -3249,6 +3252,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
+     final axis = widget.isHorizontal ? Axis.horizontal : Axis.vertical;
+     final child = Flex(
+       direction: axis,
        mainAxisSize: MainAxisSize.min,
        children: [
          _buildDraggable(context),
 +        _CycleMonitorMenu(id: widget.id, ffi: widget.ffi),
+         Obx(() => collapse.isTrue
+             ? _MinimizedMonitorSwitchButton(id: widget.id, ffi: widget.ffi)
+             : const Offstage()),
          Obx(() => buttonWrapper(
                () {
                  widget.setFullscreen(!isFullscreen.value);
-@@ -3409,3 +3413,50 @@ class EdgeThicknessControl extends StatelessWidget {
-     return slider;
+               },
+               Tooltip(
+                 message: translate(
+                     isFullscreen.isTrue ? 'Exit Fullscreen' : 'Fullscreen'),
+                 child: Icon(
+                   isFullscreen.isTrue
+                       ? Icons.fullscreen_exit
+                       : Icons.fullscreen,
+                   size: iconSize,
+                 ),
+               ),
+             )),
+         if (!isMacOS && !isWebDesktop)
+           Obx(() => Offstage(
+@@ -3562,20 +3563,67 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
+                     ColorFilter.mode(_ToolbarTheme.blueColor, BlendMode.srcIn),
+                 width: iconSize,
+                 height: iconSize,
+               ),
+               Text(
+                 label,
+                 style: const TextStyle(
+                   color: Colors.white,
+                   fontSize: 9,
+                   height: 1,
+                   fontWeight: FontWeight.bold,
+                 ),
+               ),
+             ],
+           ),
+         ),
+       );
+     });
    }
  }
 +

@@ -563,7 +563,19 @@ jobs:
             #   sed -ie '/^%files$/i\\n' "$file"
             # done
 
-            python3 ./build.py --flutter --skip-cargo
+            # Issue #43 review P1: RustDesk >= 1.5.4 enables the DRM/KMS capture
+            # backend by default on the deb packaging path and then asserts the
+            # staged binary really carries it (assert_staged_binary_is_drm in
+            # build.py). The cargo line above does NOT compile the drm /
+            # drm-wake features, so pass --no-drm when this build.py knows the
+            # flag, keeping compile and packaging config consistent. Older tags
+            # (<= 1.5.3) default drm OFF (opt-in --drm) and do not know
+            # --no-drm, so they keep the plain invocation.
+            PKG_ARGS="--flutter --skip-cargo"
+            if python3 ./build.py --help 2>/dev/null | grep -q -- "--no-drm"; then
+              PKG_ARGS="$PKG_ARGS --no-drm"
+            fi
+            python3 ./build.py $PKG_ARGS
             for name in *.deb; do
               mv "$name" /workspace/output/"${{ env.filename }}-${{ matrix.job.arch }}.deb"
             done

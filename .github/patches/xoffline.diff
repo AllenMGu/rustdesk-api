@@ -1,9 +1,8 @@
 diff --git a/flutter/lib/common/widgets/peer_card.dart b/flutter/lib/common/widgets/peer_card.dart
-index 0a15eb45b..d776dd556 100644
+index 1f9f3ed..db4fa4e 100644
 --- a/flutter/lib/common/widgets/peer_card.dart
 +++ b/flutter/lib/common/widgets/peer_card.dart
-@@ -1328,8 +1328,13 @@ Widget getOnline(double rightPadding, bool online) {
-       waitDuration: const Duration(seconds: 1),
+@@ -1471,6 +1471,11 @@ Widget getOnline(double rightPadding, bool online) {
        child: Padding(
            padding: EdgeInsets.fromLTRB(0, 4, rightPadding, 4),
 -          child: CircleAvatar(
@@ -17,4 +16,3 @@ index 0a15eb45b..d776dd556 100644
 +                )));
  }
  
- Widget build_more(BuildContext context, {bool invert = false}) {
