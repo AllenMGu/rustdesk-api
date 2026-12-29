@@ -11,70 +11,102 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// setupLastAdminRaceEnv mirrors setupCrossDBTestEnv but also migrates every
-// table UserService.Delete cascades over (user_thirds, address book collection
-// rules, user tokens, peers, share records), so the REAL Delete path runs
-// against the external database.
+// allowedTestDatabases is the exact allowlist of database names the last-admin
+// race tests may run against. The check is an EXACT match, not a substring:
+// PR #39 review showed a loose `strings.Contains(name, "test")` accepted names
+// such as "rustdesk_latest" (its tail is literally "test") and
+// "rustdesk_test_shared", which are not dedicated test databases. Only the
+// dedicated concurrency test database is allowed; extend this set deliberately
+// if another dedicated test database is introduced.
+var allowedTestDatabases = map[string]struct{}{
+	"rustdesk_concurrency_test": {},
+}
+
+// raceAdminUsernamePrefixes are the username prefixes this test family gives the
+// admins it creates. Cleanup is scoped to these prefixes so the test never
+// deletes administrators it did not create (PR #39 review P1).
+var raceAdminUsernamePrefixes = []string{"race-admin-", "update-race-"}
+
+// assertDedicatedTestDatabase opens a short-lived probe connection and verifies
+// the target database is a dedicated test database BEFORE any migration or write
+// runs. PR #39 review P1: the check used to run after AutoMigrate, so a misrouted
+// DSN would already have been migrated/written by the time it was caught.
+func assertDedicatedTestDatabase(t *testing.T, tc crossDBCase) {
+	t.Helper()
+	probe, err := gorm.Open(tc.open(tc.dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open probe connection: %v", err)
+	}
+	probeSQL, err := probe.DB()
+	if err != nil {
+		t.Fatalf("probe db handle: %v", err)
+	}
+	defer probeSQL.Close()
+	var name string
+	switch probe.Dialector.Name() {
+	case "mysql":
+		if err := probe.Raw("SELECT DATABASE()").Scan(&name).Error; err != nil {
+			t.Fatalf("read database name: %v", err)
+		}
+	case "postgres":
+		if err := probe.Raw("SELECT current_database()").Scan(&name).Error; err != nil {
+			t.Fatalf("read database name: %v", err)
+		}
+	default:
+		t.Fatalf("unsupported dialector %q", probe.Dialector.Name())
+	}
+	if _, ok := allowedTestDatabases[name]; !ok {
+		t.Fatalf("refusing to run last-admin race tests against database %q: not a dedicated test database (allowed: rustdesk_concurrency_test)", name)
+	}
+}
+
+// setupLastAdminRaceEnv verifies the target database is a dedicated test DB
+// FIRST, then migrates the tables UserService.Delete cascades over (user_thirds,
+// address book collection rules, user tokens, peers, share records) so the REAL
+// Delete path runs against the external database.
 //
-// Issue #39 review P1-1: ShareRecord used to be missing here. UserService.Delete
-// deletes from share_records inside the same transaction, so with the table
-// absent the delete failed on the missing table and rolled back — and a test
-// that merely checks "delete returned an error" passed even when the last-admin
-// guard was broken (the reviewer reproduced this with a SQLite simulation). All
-// cascade tables must exist so that the guard — not an incidental error — is
-// what rejects the operation; the tests below additionally assert the guard's
-// exact error message.
+// Issue #39 review P1-1 (earlier round): ShareRecord used to be missing — the
+// delete transaction failed on the missing table and rolled back, so a test that
+// merely checked "delete returned an error" passed even with a broken guard. All
+// cascade tables must exist so the guard — not an incidental error — rejects the
+// operation; the tests assert the guard's exact error message.
 func setupLastAdminRaceEnv(t *testing.T, tc crossDBCase) {
 	t.Helper()
+	assertDedicatedTestDatabase(t, tc) // before any migrate/write
 	setupCrossDBTestEnv(t, tc.dsn, tc.open(tc.dsn))
 	if err := DB.AutoMigrate(&model.UserThird{}, &model.AddressBookCollectionRule{}, &model.UserToken{}, &model.Peer{}, &model.ShareRecord{}); err != nil {
 		t.Fatalf("migrate delete-cascade tables: %v", err)
 	}
 }
 
-// assertTestDatabase verifies the connected database name looks like a test
-// database before any destructive cleanup. Issue #39 review P1-2: these tests
-// wipe enabled admins to get a deterministic slate; if a concurrency DSN ever
-// pointed at a production database, that would delete real administrators. Abort
-// instead of cleaning a database whose name does not contain "test".
-func assertTestDatabase(t *testing.T) {
+// cleanRaceTestAdmins deletes ONLY the administrators this test family created
+// (matched by the test's own username prefixes), including leftovers from a
+// previous or crashed run. It never deletes administrators created by other
+// tests, migrations, or humans. PR #39 review P1: the old cleanup deleted ALL
+// enabled admins, which was unsafe on any database it was not meant to touch;
+// a dedicated per-run database was considered but rejected because it requires
+// CREATE/DROP DATABASE privileges that not every concurrency DSN user holds,
+// while prefix-scoped cleanup achieves the same "touch only what this test
+// created" guarantee with no extra privileges.
+func cleanRaceTestAdmins(t *testing.T) {
 	t.Helper()
-	var name string
-	switch DB.Dialector.Name() {
-	case "mysql":
-		if err := DB.Raw("SELECT DATABASE()").Scan(&name).Error; err != nil {
-			t.Fatalf("read database name: %v", err)
-		}
-	case "postgres":
-		if err := DB.Raw("SELECT current_database()").Scan(&name).Error; err != nil {
-			t.Fatalf("read database name: %v", err)
-		}
-	default:
-		t.Fatalf("unsupported dialector %q", DB.Dialector.Name())
+	conds := make([]string, 0, len(raceAdminUsernamePrefixes))
+	args := make([]any, 0, len(raceAdminUsernamePrefixes))
+	for _, p := range raceAdminUsernamePrefixes {
+		conds = append(conds, "username LIKE ?")
+		args = append(args, p+"%")
 	}
-	if !strings.Contains(strings.ToLower(name), "test") {
-		t.Fatalf("refusing to clean admins on non-test database %q: the concurrency DSNs must point at test databases", name)
-	}
-}
-
-// cleanEnabledAdmins removes leftover ENABLED admins so a race starts from a
-// deterministic two-admin slate. The test database persists across runs and the
-// guard keeps a previous run's surviving admin from being deleted; a leftover
-// enabled admin would break both the lock count and the "becomes the last
-// admin" premise. Other leftover rows (non-admin users with peers, etc.) are
-// FK-referenced and do not affect these tests, so they are left alone.
-func cleanEnabledAdmins(t *testing.T) {
-	t.Helper()
-	assertTestDatabase(t)
-	if err := DB.Where("is_admin = ? AND status = ?", true, model.COMMON_STATUS_ENABLE).Delete(&model.User{}).Error; err != nil {
-		t.Fatalf("clean enabled-admin slate: %v", err)
+	if err := DB.Where(strings.Join(conds, " OR "), args...).Delete(&model.User{}).Error; err != nil {
+		t.Fatalf("clean race-test admins: %v", err)
 	}
 }
 
 // lockEnabledAdminsForTest opens a second connection and locks ALL enabled
 // admins (replicating lockedEnabledAdminIDs) WITHOUT committing — the
 // "concurrent admin operation in progress" the guard must serialize against.
-// The caller performs the competing change on tx and commits it.
+// The competing transaction is rolled back on abnormal test exit (PR #39 review:
+// rollback cleanup when a transaction exits abnormally) so it can never hold the
+// admin-row locks past the test.
 func lockEnabledAdminsForTest(t *testing.T, tc crossDBCase) *gorm.DB {
 	t.Helper()
 	conn, err := gorm.Open(tc.open(tc.dsn), &gorm.Config{})
@@ -85,11 +117,14 @@ func lockEnabledAdminsForTest(t *testing.T, tc crossDBCase) *gorm.DB {
 	if err != nil {
 		t.Fatalf("competing db handle: %v", err)
 	}
-	t.Cleanup(func() { sqlConn.Close() })
 	tx := conn.Begin()
 	if tx.Error != nil {
 		t.Fatalf("competing begin: %v", tx.Error)
 	}
+	t.Cleanup(func() {
+		_ = tx.Rollback().Error // no-op (error ignored) if the test already committed
+		sqlConn.Close()
+	})
 	var locked []model.User
 	if err := tx.Model(&model.User{}).
 		Where("is_admin = ? AND status = ?", true, model.COMMON_STATUS_ENABLE).
@@ -103,7 +138,9 @@ func lockEnabledAdminsForTest(t *testing.T, tc crossDBCase) *gorm.DB {
 	return tx
 }
 
-// createTwoEnabledAdmins creates the two enabled admins every race needs.
+// createTwoEnabledAdmins creates the two enabled admins every race needs and
+// registers cleanup that removes them (by id) even if the test fails, so no
+// state is left behind for the next run.
 func createTwoEnabledAdmins(t *testing.T, prefix string) (model.User, model.User) {
 	t.Helper()
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
@@ -116,6 +153,9 @@ func createTwoEnabledAdmins(t *testing.T, prefix string) (model.User, model.User
 	if err := DB.Create(&b).Error; err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		DB.Where("id IN ?", []uint{a.Id, b.Id}).Delete(&model.User{})
+	})
 	return a, b
 }
 
@@ -131,7 +171,7 @@ func TestLastAdminDeleteRaceDualConnection(t *testing.T) {
 	for _, tc := range crossDBCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			setupLastAdminRaceEnv(t, tc)
-			cleanEnabledAdmins(t)
+			cleanRaceTestAdmins(t)
 			a, b := createTwoEnabledAdmins(t, "race-admin")
 			tx2 := lockEnabledAdminsForTest(t, tc)
 
@@ -217,7 +257,7 @@ func TestLastAdminDemoteOrDisableRaceDualConnection(t *testing.T) {
 func runAdminUpdateRace(t *testing.T, tc crossDBCase, op string) {
 	t.Helper()
 	setupLastAdminRaceEnv(t, tc)
-	cleanEnabledAdmins(t)
+	cleanRaceTestAdmins(t)
 	a, b := createTwoEnabledAdmins(t, "update-race")
 	tx2 := lockEnabledAdminsForTest(t, tc)
 
