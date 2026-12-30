@@ -330,8 +330,19 @@ jobs:
           shell: bash
           command: |
             set -euo pipefail
-            wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor.diff
-            git apply cycle_monitor.diff
+            # Issue #43 review P2-01/P2-02: pick the patch matching this source.
+            # >=1.4.8 ships the upstream _MonitorCycle/_MainMonitorSwitchButton:
+            # cycle_monitor.diff forces that button on while keeping the upstream
+            # privacy / multi-monitor / individual-window gating (no duplicate
+            # custom button). Older sources (1.4.7) need the legacy self-contained
+            # patch.
+            if grep -q "class _MonitorCycle" flutter/lib/desktop/widgets/remote_toolbar.dart; then
+              wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor.diff
+              git apply cycle_monitor.diff
+            else
+              wget https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/.github/patches/cycle_monitor_legacy.diff
+              git apply cycle_monitor_legacy.diff
+            fi
 
       - name: use X for offline display instead of orange circle
         if: env.xOffline == 'true'
@@ -563,7 +574,19 @@ jobs:
             #   sed -ie '/^%files$/i\\n' "$file"
             # done
 
-            python3 ./build.py --flutter --skip-cargo
+            # Issue #43 review P1: RustDesk >= 1.5.4 enables the DRM/KMS capture
+            # backend by default on the deb packaging path and then asserts the
+            # staged binary really carries it (assert_staged_binary_is_drm in
+            # build.py). The cargo line above does NOT compile the drm /
+            # drm-wake features, so pass --no-drm when this build.py knows the
+            # flag, keeping compile and packaging config consistent. Older tags
+            # (<= 1.5.3) default drm OFF (opt-in --drm) and do not know
+            # --no-drm, so they keep the plain invocation.
+            PKG_ARGS="--flutter --skip-cargo"
+            if python3 ./build.py --help 2>/dev/null | grep -q -- "--no-drm"; then
+              PKG_ARGS="$PKG_ARGS --no-drm"
+            fi
+            python3 ./build.py $PKG_ARGS
             for name in *.deb; do
               mv "$name" /workspace/output/"${{ env.filename }}-${{ matrix.job.arch }}.deb"
             done

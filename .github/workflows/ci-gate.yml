@@ -218,6 +218,17 @@ jobs:
         # runtime needed (ubuntu-latest ships python3).
         run: python3 .github/patches/allowCustom_test.py
 
+      - name: Verify optional patch compatibility (official sources)
+        # Issue #43 review P1/P2: removeSetupServerTip.diff (always applied) and
+        # the conditional xoffline.diff / cycle_monitor.diff must apply cleanly
+        # to EVERY selectable official rustdesk release, not just the tag they
+        # were generated against — a drifted patch aborts the client build
+        # (`git apply` under `set -euo pipefail`). Downloads the official source
+        # tarballs and runs `git apply --check` per version; ABORTS on upstream
+        # context drift. `master` is excluded (mutable, would make the gate
+        # flaky); release tags are the supported build targets.
+        run: python3 .github/patches/patch_compatibility_test.py
+
   rdgen-tests:
     name: RDGEN Django tests
     uses: ./.github/workflows/rdgen-test.yml
