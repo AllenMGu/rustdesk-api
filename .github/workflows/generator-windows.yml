@@ -390,7 +390,17 @@ jobs:
           command: |
             # Issue #30 finding 34: a failed patch must end the build.
             $ErrorActionPreference = 'Stop'
-            git apply .rdgen-workflow/.github/patches/cycle_monitor.diff
+            # Issue #43 review P2-01/P2-02: pick the patch matching this source.
+            # >=1.4.8 ships the upstream _MonitorCycle/_MainMonitorSwitchButton:
+            # cycle_monitor.diff forces that button on while keeping the upstream
+            # privacy / multi-monitor / individual-window gating (no duplicate
+            # custom button). Older sources (1.4.7) need the legacy self-contained
+            # patch.
+            if (Select-String -Path 'flutter/lib/desktop/widgets/remote_toolbar.dart' -Pattern 'class _MonitorCycle' -Quiet) {
+              git apply .rdgen-workflow/.github/patches/cycle_monitor.diff
+            } else {
+              git apply .rdgen-workflow/.github/patches/cycle_monitor_legacy.diff
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: use X for offline display instead of orange circle

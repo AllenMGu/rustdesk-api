@@ -1,114 +1,14 @@
 diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
-index 75fdbe1..aa38619 100644
+index 34879e5..3b83b66 100644
 --- a/flutter/lib/desktop/widgets/remote_toolbar.dart
 +++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
-@@ -3329,40 +3329,41 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
-       return TextButton(
-         onPressed: onPressed,
-         child: child,
-         style: buttonStyle.copyWith(
-           backgroundColor: MaterialStateProperty.resolveWith((states) {
-             if (states.contains(MaterialState.hovered)) {
-               return (bgColor ?? hoverColor).withOpacity(0.15);
-             }
-             return bgColor;
-           }),
-         ),
-       );
-     }
- 
-     final axis = widget.isHorizontal ? Axis.horizontal : Axis.vertical;
-     final child = Flex(
-       direction: axis,
-       mainAxisSize: MainAxisSize.min,
-       children: [
-         _buildDraggable(context),
-+        _CycleMonitorMenu(id: widget.id, ffi: widget.ffi),
-         Obx(() => collapse.isTrue
-             ? _MinimizedMonitorSwitchButton(id: widget.id, ffi: widget.ffi)
-             : const Offstage()),
-         Obx(() => buttonWrapper(
-               () {
-                 widget.setFullscreen(!isFullscreen.value);
-               },
-               Tooltip(
-                 message: translate(
-                     isFullscreen.isTrue ? 'Exit Fullscreen' : 'Fullscreen'),
-                 child: Icon(
-                   isFullscreen.isTrue
-                       ? Icons.fullscreen_exit
-                       : Icons.fullscreen,
-                   size: iconSize,
-                 ),
-               ),
-             )),
-         if (!isMacOS && !isWebDesktop)
-           Obx(() => Offstage(
-@@ -3562,20 +3563,67 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
-                     ColorFilter.mode(_ToolbarTheme.blueColor, BlendMode.srcIn),
-                 width: iconSize,
-                 height: iconSize,
-               ),
-               Text(
-                 label,
-                 style: const TextStyle(
-                   color: Colors.white,
-                   fontSize: 9,
-                   height: 1,
-                   fontWeight: FontWeight.bold,
-                 ),
-               ),
-             ],
-           ),
-         ),
-       );
-     });
-   }
- }
-+
-+class _CycleMonitorMenu extends StatelessWidget {
-+  final String id;
-+  final FFI ffi;
-+
-+  const _CycleMonitorMenu({
-+    Key? key,
-+    required this.id,
-+    required this.ffi,
-+  }) : super(key: key);
-+
-+  @override
-+  Widget build(BuildContext context) {
-+    final pi = ffi.ffiModel.pi;
-+
-+    //for (int i = 0; i < pi.displays.length; i++) {
-+    return TextButton(
-+      onPressed: () {
-+        RxInt display = CurrentDisplayState.find(id);
-+        display.value = display.value + 1;
-+        if (display.value >= pi.displays.length) {
-+          display.value = 0;
-+        }
-+        openMonitorInTheSameTab(display.value, ffi, pi);
-+        pi.currentDisplay = display.value;
-+      },
-+      child: Stack(children: [
-+        Container(
-+            child: Align(
-+                alignment: Alignment.center,
-+                child: const Icon(
-+                  Icons.personal_video,
-+                  color: _ToolbarTheme.blueColor,
-+                  size: 20.0,
-+                ))),
-+        Container(
-+            child: Align(
-+                alignment: Alignment(0.0, -0.4),
-+                child: Text(
-+                  '  ${CurrentDisplayState.find(id).value + 1}/${pi.displays.length}',
-+                  style: const TextStyle(
-+                      color: _ToolbarTheme.blueColor, fontSize: 8),
-+                ))),
-+      ]),
-+    );
-+  }
-+}
+@@ -810,8 +810,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+       final privacyModeState = PrivacyModeState.find(widget.id);
+       if ((privacyModeState.isEmpty ||
+               allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value)) &&
+-          pi.displaysCount.value > 1 &&
+-          mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar)) {
++          pi.displaysCount.value > 1) {
+         return _MainMonitorSwitchButton(id: widget.id, ffi: widget.ffi);
+       } else {
+         return const Offstage();

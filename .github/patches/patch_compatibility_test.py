@@ -6,9 +6,14 @@ with `git apply` under `set -euo pipefail`, so a patch whose context has
 drifted against an official rustdesk release ABORTS the client build:
 
 - removeSetupServerTip.diff — applied on every build;
-- xoffline.diff / cycle_monitor.diff — applied when the user enables the
-  matching generator option (cycleMonitor / xOffline reach the workflow as
-  env vars via the encrypted build config).
+- xoffline.diff — applied when the user enables xOffline (reaches the workflow
+  as an env var via the encrypted build config);
+- cycle_monitor.diff / cycle_monitor_legacy.diff — applied when the user
+  enables cycleMonitor; the workflows pick the variant by source feature
+  (`class _MonitorCycle` present => the >=1.4.8 force-on patch that reuses the
+  upstream _MainMonitorSwitchButton and keeps its privacy / multi-monitor /
+  individual-window gating; absent => the legacy self-contained patch for
+  1.4.7). This script mirrors that selection (Issue #43 review P2-01/P2-02).
 
 This script downloads the official source tarball for every GATED version and
 verifies each patch applies cleanly (`git apply --check`). It ABORTS on
@@ -46,18 +51,28 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 FORMS_PY = os.path.join(REPO_ROOT, "rdgen", "rdgenerator", "forms.py")
 
-# Patches the workflows apply to the rustdesk source (git apply, -p1 from the
-# source root). Keep in sync with the `git apply` steps in
-# .github/workflows/generator-*.yml.
-PATCHES = [
+# Patches the workflows apply unconditionally or by a fixed option (git apply,
+# -p1 from the source root). Keep in sync with the `git apply` steps in
+# .github/workflows/generator-*.yml. The cycle_monitor variant is selected per
+# source by cycle_monitor_patch() below.
+ALWAYS_PATCHES = [
     "removeSetupServerTip.diff",
     "xoffline.diff",
-    "cycle_monitor.diff",
 ]
 
-# Releases verified for this change (review matrix + default). Keep in sync
-# with RUSTDESK_VERSIONS when new releases are added.
-GATED_VERSIONS = ["1.4.9", "1.5.0", "1.5.1", "1.5.3", "1.5.4", "1.5.5"]
+# Feature marker of the upstream monitor-switch implementation (>=1.4.8). The
+# workflows' `class _MonitorCycle` grep selects cycle_monitor.diff (force-on,
+# reuses _MainMonitorSwitchButton) vs cycle_monitor_legacy.diff (1.4.7).
+CYCLE_FEATURE_MARKER = "class _MonitorCycle"
+CYCLE_PATCH_MODERN = "cycle_monitor.diff"
+CYCLE_PATCH_LEGACY = "cycle_monitor_legacy.diff"
+
+# Releases verified for this change (review matrix incl. the 1.4.7 legacy
+# variant + default). Keep in sync with RUSTDESK_VERSIONS when new releases
+# are added.
+GATED_VERSIONS = [
+    "1.4.7", "1.4.8", "1.4.9", "1.5.0", "1.5.1", "1.5.3", "1.5.4", "1.5.5",
+]
 
 TARBALL_URL = "https://api.github.com/repos/rustdesk/rustdesk/tarball/{}"
 USER_AGENT = "rustdesk-api-patch-compatibility-check"
@@ -123,6 +138,18 @@ def resolve_source(version, tmp):
     return src
 
 
+def cycle_monitor_patch(src_dir):
+    """Mirror the workflows' feature detection for the cycle_monitor variant."""
+    path = os.path.join(
+        src_dir, "flutter", "lib", "desktop", "widgets", "remote_toolbar.dart"
+    )
+    with open(path, encoding="utf-8") as f:
+        content = f.read()
+    if CYCLE_FEATURE_MARKER in content:
+        return CYCLE_PATCH_MODERN
+    return CYCLE_PATCH_LEGACY
+
+
 def check_version(version):
     """git apply --check every patch against one official release."""
     failures = []
@@ -133,7 +160,9 @@ def check_version(version):
         # downloaded trees (pre-extracted dirs are used in place).
         if not os.environ.get("RDGEN_PATCH_SRC_DIR"):
             subprocess.run(["git", "init", "-q"], cwd=src, check=True)
-        for patch in PATCHES:
+        patches = ALWAYS_PATCHES + [cycle_monitor_patch(src)]
+        print(f"     ({version}: cycle variant = {patches[-1]})")
+        for patch in patches:
             proc = subprocess.run(
                 ["git", "apply", "--check", os.path.join(HERE, patch)],
                 cwd=src,
@@ -166,7 +195,7 @@ def main():
             file=sys.stderr,
         )
     mode = "offline (RDGEN_PATCH_SRC_DIR)" if os.environ.get("RDGEN_PATCH_SRC_DIR") else "download"
-    print(f"checking {len(PATCHES)} patches against {len(GATED_VERSIONS)} "
+    print(f"checking {len(ALWAYS_PATCHES) + 1} patches against {len(GATED_VERSIONS)} "
           f"releases [{mode}]: " + ", ".join(GATED_VERSIONS))
     all_failures = []
     for version in GATED_VERSIONS:
