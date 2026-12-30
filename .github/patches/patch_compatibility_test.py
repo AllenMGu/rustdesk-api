@@ -10,10 +10,14 @@ drifted against an official rustdesk release ABORTS the client build:
   as an env var via the encrypted build config);
 - cycle_monitor.diff / cycle_monitor_legacy.diff — applied when the user
   enables cycleMonitor; the workflows pick the variant by source feature
-  (`class _MonitorCycle` present => the >=1.4.8 force-on patch that reuses the
-  upstream _MainMonitorSwitchButton and keeps its privacy / multi-monitor /
-  individual-window gating; absent => the legacy self-contained patch for
-  1.4.7). This script mirrors that selection (Issue #43 review P2-01/P2-02).
+  (`class _MonitorCycle` present => the >=1.4.8 patch that enables the upstream
+  _MinimizedMonitorSwitchButton — the minimized-toolbar switch the generator
+  front-end promises — by dropping its option gate while keeping the privacy /
+  monitor-count / individual-window checks, and leaving the expanded main
+  toolbar untouched; absent => the legacy self-contained patch for 1.4.7).
+  This script mirrors that selection AND asserts the patched target code state
+  (Issue #43 review P2-01/P2-02/P2-03), so a patch that applies cleanly but
+  modifies the wrong location cannot pass.
 
 This script downloads the official source tarball for every GATED version and
 verifies each patch applies cleanly (`git apply --check`). It ABORTS on
@@ -150,6 +154,49 @@ def cycle_monitor_patch(src_dir):
     return CYCLE_PATCH_LEGACY
 
 
+def _assert_cycle_target(src_dir, patch_name):
+    """Apply the cycle_monitor patch to a throwaway copy of remote_toolbar.dart
+    and assert the TARGET code state (Issue #43 review P2-03). Returns None on
+    success or a failure description. The sandbox holds only the target file,
+    so it never touches the real source tree (offline mode uses it in place)."""
+    rel = os.path.join(
+        "flutter", "lib", "desktop", "widgets", "remote_toolbar.dart"
+    )
+    with tempfile.TemporaryDirectory(prefix="rdassert_") as tmp:
+        dst = os.path.join(tmp, os.path.dirname(rel))
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy(os.path.join(src_dir, rel), dst)
+        proc = subprocess.run(
+            ["git", "apply", os.path.join(HERE, patch_name)],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return f"{patch_name} failed to apply in the assertion sandbox"
+        with open(os.path.join(tmp, rel), encoding="utf-8") as f:
+            content = f.read()
+    if patch_name == CYCLE_PATCH_MODERN:
+        # The minimized-toolbar option gate must be gone (that is the feature).
+        if "kOptionAllowMonitorSwitchMinToolbar" in content:
+            return "minimized-toolbar option gate still present (wrong target?)"
+        # The expanded main toolbar must be untouched: its option check remains
+        # exactly once (the minimized-button copy was removed above).
+        if content.count(
+            "mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar)"
+        ) != 1:
+            return "main-toolbar option check not intact (expect exactly 1)"
+        # Upstream state checks must survive.
+        if "cycle.total < 2" not in content:
+            return "monitor-count check (total<2) missing"
+        if "allowDisplaySwitchInPrivacyMode" not in content:
+            return "privacy-mode check missing"
+    else:  # legacy: the self-contained _CycleMonitorMenu must be added
+        if "class _CycleMonitorMenu" not in content:
+            return "legacy _CycleMonitorMenu class not added"
+    return None
+
+
 def check_version(version):
     """git apply --check every patch against one official release."""
     failures = []
@@ -175,6 +222,11 @@ def check_version(version):
                     f"{version}: {patch} does NOT apply "
                     f"({detail[0] if detail else 'unknown error'})"
                 )
+        # P2-03: applicability alone is not enough — assert the patched target
+        # code state for the cycle_monitor variant.
+        cycle_problem = _assert_cycle_target(src, patches[-1])
+        if cycle_problem:
+            failures.append(f"{version}: {cycle_problem}")
     return failures
 
 

@@ -1,14 +1,15 @@
 diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
-index 34879e5..3b83b66 100644
+index 34879e5..7cb09b3 100644
 --- a/flutter/lib/desktop/widgets/remote_toolbar.dart
 +++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
-@@ -810,8 +810,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
-       final privacyModeState = PrivacyModeState.find(widget.id);
-       if ((privacyModeState.isEmpty ||
-               allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value)) &&
--          pi.displaysCount.value > 1 &&
--          mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar)) {
-+          pi.displaysCount.value > 1) {
-         return _MainMonitorSwitchButton(id: widget.id, ffi: widget.ffi);
-       } else {
-         return const Offstage();
+@@ -3527,10 +3527,6 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
+ 
+     return Obx(() {
+       final label = cycle.label;
+-      if (!mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar) ||
+-          !mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMinToolbar)) {
+-        return const Offstage();
+-      }
+       if (cycle.total < 2) return const Offstage();
+       final privacyModeState = PrivacyModeState.find(id);
+       if (privacyModeState.isNotEmpty &&
