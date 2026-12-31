@@ -32,9 +32,10 @@ jobs:
 
     env:
       # Musl cross toolchains for the arm legs (kept in sync with
-      # .github/workflows/build.yml): pinned mirror + SHA256 anchors verified
-      # on every build; the cache stores only the tarball.
-      MUSL_TOOLS_BASE: https://media.githubusercontent.com/media/BitHostDev/toolchain/31a3e3a2eaf44c87c3a591d6fa78ec59a478803c
+      # .github/workflows/build.yml): self-hosted in this repo's
+      # build-tools-v1 Release; SHA256 anchors verified on every build, the
+      # cache stores only the tarball.
+      MUSL_TOOLS_BASE: https://github.com/AllenMGu/rustdesk-api/releases/download/build-tools-v1
       AARCH64_MUSL_SHA256: c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38
       ARMV7L_MUSL_SHA256: f49f1a15ec62364ef5e4edb4e3990c0e1d2d1a54c90153b8f3869dad63328a10
 
@@ -96,14 +97,14 @@ jobs:
         uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: .musl-toolchain-cache
-          key: musl-cross-arm64-${{ env.AARCH64_MUSL_SHA256 }}
+          key: musl-cross-arm64-v2-${{ env.AARCH64_MUSL_SHA256 }}
 
       - name: Cache musl cross toolchain tarball (armv7l)
         if: ${{ matrix.job.platform == 'armv7l' }}
         uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: .musl-toolchain-cache
-          key: musl-cross-armv7l-${{ env.ARMV7L_MUSL_SHA256 }}
+          key: musl-cross-armv7l-v2-${{ env.ARMV7L_MUSL_SHA256 }}
 
       - name: Build for ${{ matrix.job.goos }}-${{ matrix.job.platform }}
         run: |
