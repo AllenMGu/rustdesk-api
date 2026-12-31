@@ -84,16 +84,14 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      # Musl cross toolchains for the arm legs. The old source musl.ljw.red is
-      # unreachable; download from the BitHostDev/toolchain mirror of musl.cc
-      # (canonical source), pinned to the exact commit the SHA256 pins below
-      # were verified against. The pins are the tamper-evident anchor, the
-      # cache key, and are verified on EVERY build: the cache stores only the
-      # tarball, each run re-verifies it and extracts fresh (review P2-1).
-      # The toolchains are also staged in this repo's Release build-tools-v1;
-      # once its assets are uploaded, switching MUSL_TOOLS_BASE back to the
-      # Release URL is a one-line change.
-      MUSL_TOOLS_BASE: https://media.githubusercontent.com/media/BitHostDev/toolchain/31a3e3a2eaf44c87c3a591d6fa78ec59a478803c
+      # Musl cross toolchains for the arm legs, self-hosted in this repo's
+      # build-tools-v1 Release (no third-party mirror dependency). The SHA256
+      # pins are the tamper-evident anchor, the cache key, and are verified on
+      # EVERY build: the cache stores only the tarball, each run re-verifies
+      # it and extracts fresh. The assets were populated from the pinned
+      # BitHostDev mirror commit and match the historical build toolchains
+      # (sizes + SHA256 == upstream PR #579 pins == musl.cc mirror SHA512s).
+      MUSL_TOOLS_BASE: https://github.com/AllenMGu/rustdesk-api/releases/download/build-tools-v1
       AARCH64_MUSL_SHA256: c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38
       ARMV7L_MUSL_SHA256: f49f1a15ec62364ef5e4edb4e3990c0e1d2d1a54c90153b8f3869dad63328a10
 
@@ -178,14 +176,14 @@ jobs:
         uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: .musl-toolchain-cache
-          key: musl-cross-arm64-${{ env.AARCH64_MUSL_SHA256 }}
+          key: musl-cross-arm64-v2-${{ env.AARCH64_MUSL_SHA256 }}
 
       - name: Cache musl cross toolchain tarball (armv7l)
         if: ${{ matrix.job.platform == 'armv7l' }}
         uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
         with:
           path: .musl-toolchain-cache
-          key: musl-cross-armv7l-${{ env.ARMV7L_MUSL_SHA256 }}
+          key: musl-cross-armv7l-v2-${{ env.ARMV7L_MUSL_SHA256 }}
 
       - name: Build for ${{ matrix.job.goos }}-${{ matrix.job.platform }}
         run: |
