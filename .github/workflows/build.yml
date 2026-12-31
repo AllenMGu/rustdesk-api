@@ -83,6 +83,20 @@ jobs:
     needs: [ci-gate, resolve_webclient_ref]
     runs-on: ubuntu-latest
 
+    env:
+      # Musl cross toolchains for the arm legs. The old source musl.ljw.red is
+      # unreachable; download from the BitHostDev/toolchain mirror of musl.cc
+      # (canonical source), pinned to the exact commit the SHA256 pins below
+      # were verified against. The pins are the tamper-evident anchor, the
+      # cache key, and are verified on EVERY build: the cache stores only the
+      # tarball, each run re-verifies it and extracts fresh (review P2-1).
+      # The toolchains are also staged in this repo's Release build-tools-v1;
+      # once its assets are uploaded, switching MUSL_TOOLS_BASE back to the
+      # Release URL is a one-line change.
+      MUSL_TOOLS_BASE: https://media.githubusercontent.com/media/BitHostDev/toolchain/31a3e3a2eaf44c87c3a591d6fa78ec59a478803c
+      AARCH64_MUSL_SHA256: c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38
+      ARMV7L_MUSL_SHA256: f49f1a15ec62364ef5e4edb4e3990c0e1d2d1a54c90153b8f3869dad63328a10
+
     strategy:
       fail-fast: false
       matrix:
@@ -159,6 +173,20 @@ jobs:
           swag init -g cmd/apimain.go --output docs/api --instanceName api --exclude http/controller/admin
           swag init -g cmd/apimain.go --output docs/admin --instanceName admin --exclude http/controller/api
 
+      - name: Cache musl cross toolchain tarball (arm64)
+        if: ${{ matrix.job.platform == 'arm64' }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
+        with:
+          path: .musl-toolchain-cache
+          key: musl-cross-arm64-${{ env.AARCH64_MUSL_SHA256 }}
+
+      - name: Cache musl cross toolchain tarball (armv7l)
+        if: ${{ matrix.job.platform == 'armv7l' }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
+        with:
+          path: .musl-toolchain-cache
+          key: musl-cross-armv7l-${{ env.ARMV7L_MUSL_SHA256 }}
+
       - name: Build for ${{ matrix.job.goos }}-${{ matrix.job.platform }}
         run: |
           mkdir release -p
@@ -178,14 +206,44 @@ jobs:
             zip -r ${{ matrix.job.goos}}-${{ matrix.job.platform }}.${{matrix.job.file_ext}} ./release
           else
             if [ "${{ matrix.job.platform }}" = "arm64" ]; then
-                wget https://musl.ljw.red/aarch64-linux-musl-cross.tgz
-                tar -xf aarch64-linux-musl-cross.tgz
-                export PATH=$PATH:$PWD/aarch64-linux-musl-cross/bin
+                # Pinned mirror toolchain: the cache holds only the .tgz;
+                # every build verifies the SHA256 pin and extracts afresh, so
+                # tampered cache contents cannot reach the compiler (review
+                # P2-1). wget bounds retries/timeouts (P2-2); bash -e aborts
+                # the step on download or checksum failure.
+                MUSL_CACHE="$GITHUB_WORKSPACE/.musl-toolchain-cache"
+                MUSL_EXTRACT="$GITHUB_WORKSPACE/.musl-toolchain"
+                if [ ! -f "$MUSL_CACHE/aarch64-linux-musl-cross.tgz" ]; then
+                    mkdir -p "$MUSL_CACHE"
+                    wget --timeout=30 --tries=3 --retry-connrefused -q \
+                        "$MUSL_TOOLS_BASE/aarch64-linux-musl-cross.tgz" \
+                        -O "$MUSL_CACHE/aarch64-linux-musl-cross.tgz"
+                fi
+                echo "$AARCH64_MUSL_SHA256  $MUSL_CACHE/aarch64-linux-musl-cross.tgz" | sha256sum -c -
+                rm -rf "$MUSL_EXTRACT/aarch64-linux-musl-cross"
+                mkdir -p "$MUSL_EXTRACT"
+                tar -xzf "$MUSL_CACHE/aarch64-linux-musl-cross.tgz" -C "$MUSL_EXTRACT"
+                export PATH=$PATH:$MUSL_EXTRACT/aarch64-linux-musl-cross/bin
                 GOOS=${{ matrix.job.goos }} GOARCH=${{ matrix.job.platform }} CC=aarch64-linux-musl-gcc CGO_LDFLAGS="-static" CGO_ENABLED=1 go build -ldflags "-s -w" -o ./release/apimain ./cmd/apimain.go
             elif [ "${{ matrix.job.platform }}" = "armv7l" ]; then
-                wget https://musl.ljw.red/armv7l-linux-musleabihf-cross.tgz
-                tar -xf armv7l-linux-musleabihf-cross.tgz
-                export PATH=$PATH:$PWD/armv7l-linux-musleabihf-cross/bin
+                # Pinned mirror toolchain: the cache holds only the .tgz;
+                # every build verifies the SHA256 pin and extracts afresh, so
+                # tampered cache contents cannot reach the compiler (review
+                # P2-1). wget bounds retries/timeouts (P2-2); bash -e aborts
+                # the step on download or checksum failure.
+                MUSL_CACHE="$GITHUB_WORKSPACE/.musl-toolchain-cache"
+                MUSL_EXTRACT="$GITHUB_WORKSPACE/.musl-toolchain"
+                if [ ! -f "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" ]; then
+                    mkdir -p "$MUSL_CACHE"
+                    wget --timeout=30 --tries=3 --retry-connrefused -q \
+                        "$MUSL_TOOLS_BASE/armv7l-linux-musleabihf-cross.tgz" \
+                        -O "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz"
+                fi
+                echo "$ARMV7L_MUSL_SHA256  $MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" | sha256sum -c -
+                rm -rf "$MUSL_EXTRACT/armv7l-linux-musleabihf-cross"
+                mkdir -p "$MUSL_EXTRACT"
+                tar -xzf "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" -C "$MUSL_EXTRACT"
+                export PATH=$PATH:$MUSL_EXTRACT/armv7l-linux-musleabihf-cross/bin
                 GOOS=${{ matrix.job.goos }} GOARCH=arm GOARM=7 CC=armv7l-linux-musleabihf-gcc CGO_LDFLAGS="-static" CGO_ENABLED=1 go build -ldflags "-s -w" -o ./release/apimain ./cmd/apimain.go
             else
               sudo apt-get install musl musl-dev musl-tools -y
