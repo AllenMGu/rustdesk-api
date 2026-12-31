@@ -7,18 +7,10 @@ on:
         description: 'Base image namespace (Default: Your Github username)'
         required: false
         default: ''
-      DOCKERHUB_IMAGE_NAMESPACE:
-        description: 'Docker Hub image namespace (Default: Your Github username)'
-        required: false
-        default: ''
       GHCR_IMAGE_NAMESPACE:
         description: 'GitHub Container Registry image namespace (Default: Your Github username)'
         required: false
         default: ''
-      SKIP_DOCKER_HUB:
-        description: 'Set to true to skip pushing to Docker Hub (default: false)'
-        required: false
-        default: 'false'
       SKIP_GHCR:
         description: 'Set to true to skip pushing to GHCR (default: false)'
         required: false
@@ -32,13 +24,19 @@ env:
   LATEST_TAG: latest
   WEBCLIENT_SOURCE_LOCATION: ${{ github.event.inputs.WEBCLIENT_SOURCE_LOCATION || 'https://github.com/lejianwen/rustdesk-api-web' }}
   BASE_IMAGE_NAMESPACE: ${{ github.event.inputs.BASE_IMAGE_NAMESPACE || github.actor }}
-  DOCKERHUB_IMAGE_NAMESPACE: ${{ github.event.inputs.DOCKERHUB_IMAGE_NAMESPACE || github.actor }}
   GHCR_IMAGE_NAMESPACE: ${{ github.event.inputs.GHCR_IMAGE_NAMESPACE || github.actor }}
-  SKIP_DOCKER_HUB: ${{ github.event.inputs.SKIP_DOCKER_HUB || 'false' }}
   SKIP_GHCR: ${{ github.event.inputs.SKIP_GHCR || 'false' }}
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    env:
+      # Musl cross toolchains for the arm legs (kept in sync with
+      # .github/workflows/build.yml): pinned mirror + SHA256 anchors verified
+      # on every build; the cache stores only the tarball.
+      MUSL_TOOLS_BASE: https://media.githubusercontent.com/media/BitHostDev/toolchain/31a3e3a2eaf44c87c3a591d6fa78ec59a478803c
+      AARCH64_MUSL_SHA256: c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38
+      ARMV7L_MUSL_SHA256: f49f1a15ec62364ef5e4edb4e3990c0e1d2d1a54c90153b8f3869dad63328a10
 
     strategy:
       fail-fast: false
@@ -93,6 +91,20 @@ jobs:
           swag init -g cmd/apimain.go --output docs/api --instanceName api --exclude http/controller/admin
           swag init -g cmd/apimain.go --output docs/admin --instanceName admin --exclude http/controller/api
 
+      - name: Cache musl cross toolchain tarball (arm64)
+        if: ${{ matrix.job.platform == 'arm64' }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
+        with:
+          path: .musl-toolchain-cache
+          key: musl-cross-arm64-${{ env.AARCH64_MUSL_SHA256 }}
+
+      - name: Cache musl cross toolchain tarball (armv7l)
+        if: ${{ matrix.job.platform == 'armv7l' }}
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3.5.0
+        with:
+          path: .musl-toolchain-cache
+          key: musl-cross-armv7l-${{ env.ARMV7L_MUSL_SHA256 }}
+
       - name: Build for ${{ matrix.job.goos }}-${{ matrix.job.platform }}
         run: |
           mkdir release -p
@@ -112,14 +124,40 @@ jobs:
             zip -r ${{ matrix.job.goos}}-${{ matrix.job.platform }}.${{matrix.job.file_ext}} ./release
           else
             if [ "${{ matrix.job.platform }}" = "arm64" ]; then
-                wget https://musl.ljw.red/aarch64-linux-musl-cross.tgz
-                tar -xf aarch64-linux-musl-cross.tgz
-                export PATH=$PATH:$PWD/aarch64-linux-musl-cross/bin
+                # Pinned mirror toolchain: the cache holds only the .tgz;
+                # every build verifies the SHA256 pin and extracts afresh.
+                # wget bounds retries/timeouts; bash -e aborts on failure.
+                MUSL_CACHE="$GITHUB_WORKSPACE/.musl-toolchain-cache"
+                MUSL_EXTRACT="$GITHUB_WORKSPACE/.musl-toolchain"
+                if [ ! -f "$MUSL_CACHE/aarch64-linux-musl-cross.tgz" ]; then
+                    mkdir -p "$MUSL_CACHE"
+                    wget --timeout=30 --tries=3 --retry-connrefused -q \
+                        "$MUSL_TOOLS_BASE/aarch64-linux-musl-cross.tgz" \
+                        -O "$MUSL_CACHE/aarch64-linux-musl-cross.tgz"
+                fi
+                echo "$AARCH64_MUSL_SHA256  $MUSL_CACHE/aarch64-linux-musl-cross.tgz" | sha256sum -c -
+                rm -rf "$MUSL_EXTRACT/aarch64-linux-musl-cross"
+                mkdir -p "$MUSL_EXTRACT"
+                tar -xzf "$MUSL_CACHE/aarch64-linux-musl-cross.tgz" -C "$MUSL_EXTRACT"
+                export PATH=$PATH:$MUSL_EXTRACT/aarch64-linux-musl-cross/bin
                 GOOS=${{ matrix.job.goos }} GOARCH=${{ matrix.job.platform }} CC=aarch64-linux-musl-gcc CGO_LDFLAGS="-static" CGO_ENABLED=1 go build -ldflags "-s -w" -o ./release/apimain ./cmd/apimain.go
             elif [ "${{ matrix.job.platform }}" = "armv7l" ]; then
-                wget https://musl.ljw.red/armv7l-linux-musleabihf-cross.tgz
-                tar -xf armv7l-linux-musleabihf-cross.tgz
-                export PATH=$PATH:$PWD/armv7l-linux-musleabihf-cross/bin
+                # Pinned mirror toolchain: the cache holds only the .tgz;
+                # every build verifies the SHA256 pin and extracts afresh.
+                # wget bounds retries/timeouts; bash -e aborts on failure.
+                MUSL_CACHE="$GITHUB_WORKSPACE/.musl-toolchain-cache"
+                MUSL_EXTRACT="$GITHUB_WORKSPACE/.musl-toolchain"
+                if [ ! -f "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" ]; then
+                    mkdir -p "$MUSL_CACHE"
+                    wget --timeout=30 --tries=3 --retry-connrefused -q \
+                        "$MUSL_TOOLS_BASE/armv7l-linux-musleabihf-cross.tgz" \
+                        -O "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz"
+                fi
+                echo "$ARMV7L_MUSL_SHA256  $MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" | sha256sum -c -
+                rm -rf "$MUSL_EXTRACT/armv7l-linux-musleabihf-cross"
+                mkdir -p "$MUSL_EXTRACT"
+                tar -xzf "$MUSL_CACHE/armv7l-linux-musleabihf-cross.tgz" -C "$MUSL_EXTRACT"
+                export PATH=$PATH:$MUSL_EXTRACT/armv7l-linux-musleabihf-cross/bin
                 GOOS=${{ matrix.job.goos }} GOARCH=arm GOARM=7 CC=armv7l-linux-musleabihf-gcc CGO_LDFLAGS="-static" CGO_ENABLED=1 go build -ldflags "-s -w" -o ./release/apimain ./cmd/apimain.go
             else
               sudo apt-get install musl musl-dev musl-tools -y
@@ -232,13 +270,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@885d1462b80bc1c1c7f0b00334ad271f09369c55 # v2.10.0
 
-      - name: Log in to Docker Hub
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only log in if SKIP_DOCKER_HUB is false
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
-
       - name: Log in to GitHub Container Registry
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only log in if GHCR push is enabled
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
@@ -273,21 +304,6 @@ jobs:
           mkdir -p ${{ matrix.job.platform }}
           tar -xzf ${{ matrix.job.goos }}-${{ matrix.job.platform }}.tar.gz -C ${{ matrix.job.platform }}
 
-      - name: Build and push Docker image to Docker Hub ${{ matrix.job.platform }}
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only run this step if SKIP_DOCKER_HUB is false
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
-        with:
-          context: "."
-          file: ./Dockerfile
-          platforms: ${{ matrix.job.docker_platform }}
-          push: true
-          provenance: false
-          build-args: |
-            BUILDARCH=${{ matrix.job.platform }}
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-${{ matrix.job.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-
       - name: Build and push Docker image to GHCR ${{ matrix.job.platform }}
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only run this step if SKIP_GHCR is false
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
@@ -318,13 +334,6 @@ jobs:
             echo "TAG=test" >> $GITHUB_ENV  # Default to 'test' if not a tag
           fi
 
-      - name: Log in to Docker Hub
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only log in if Docker Hub push is enabled
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
-
       - name: Log in to GitHub Container Registry
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only log in if GHCR push is enabled
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
@@ -332,16 +341,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create and push manifest Docker Hub (:version)
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
-        with:
-          base-image: ${{ env.BASE_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}
-          extra-images: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-amd64,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-armv7l,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-arm64
-          push: true
 
       - name: Create and push manifest GHCR (:version)
         if: ${{ env.SKIP_GHCR == 'false' }}
