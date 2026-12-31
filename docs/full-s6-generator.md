@@ -196,8 +196,8 @@ The image always embeds the `rdgen/` source from the same checked-out API
 commit, so an API commit SHA now identifies both components reproducibly.
 
 After the single-repository change is merged, run the `Build` workflow manually.
-If Docker Hub credentials are not configured, set `SKIP_DOCKER_HUB=true` and
-leave `SKIP_GHCR=false`. The resulting image is
+The workflow publishes to GHCR only (the Docker Hub push path was removed);
+leave `SKIP_GHCR=false` to push. The resulting image is
 `ghcr.io/allenmgu/rustdesk-api:full-s6-generator`.
 
 ## Security notes

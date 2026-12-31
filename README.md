@@ -770,11 +770,10 @@ V1 源码快照。它只更新顶栏、连接卡片、最近会话和菜单视�
 运行时可通过
 `/webclient/SOURCE.html` 或 `/webclient-source/` 获取。
 
-发布工作流会生成 amd64、arm64 和 armv7l 镜像并创建多架构 manifest。若只发布到 GHCR，可在手动运行 `Build` 工作流时设置：
+发布工作流会生成 amd64、arm64 和 armv7l 镜像并创建多架构 manifest，仅发布到 GHCR（Docker Hub 推送路径已随 `DOCKER_USERNAME` / `DOCKER_ACCESS_TOKEN` 凭据清理移除）。若只想构建不发布，可在手动运行 `Build` 工作流时设置：
 
 ```text
-SKIP_DOCKER_HUB=true
-SKIP_GHCR=false
+SKIP_GHCR=true
 ```
 
 RDGEN 的开发与测试说明见 [rdgen/README.md](rdgen/README.md)，完整生产部署细节见 [docs/full-s6-generator.md](docs/full-s6-generator.md)。
