@@ -7,18 +7,10 @@ on:
         description: 'Base image namespace (Default: Your Github username)'
         required: false
         default: ''
-      DOCKERHUB_IMAGE_NAMESPACE:
-        description: 'Docker Hub image namespace (Default: Your Github username)'
-        required: false
-        default: ''
       GHCR_IMAGE_NAMESPACE:
         description: 'GitHub Container Registry image namespace (Default: Your Github username)'
         required: false
         default: ''
-      SKIP_DOCKER_HUB:
-        description: 'Set to true to skip pushing to Docker Hub (default: false)'
-        required: false
-        default: 'false'
       SKIP_GHCR:
         description: 'Set to true to skip pushing to GHCR (default: false)'
         required: false
@@ -41,9 +33,7 @@ env:
   WEBCLIENT_SOURCE_LOCATION: ${{ github.event.inputs.WEBCLIENT_SOURCE_LOCATION || 'https://github.com/lejianwen/rustdesk-api-web' }}
   WEBCLIENT_REF: ${{ github.event.inputs.WEBCLIENT_REF || 'master' }}
   BASE_IMAGE_NAMESPACE: ${{ github.event.inputs.BASE_IMAGE_NAMESPACE || github.actor }}
-  DOCKERHUB_IMAGE_NAMESPACE: ${{ github.event.inputs.DOCKERHUB_IMAGE_NAMESPACE || github.actor }}
   GHCR_IMAGE_NAMESPACE: ${{ github.event.inputs.GHCR_IMAGE_NAMESPACE || github.actor }}
-  SKIP_DOCKER_HUB: ${{ github.event.inputs.SKIP_DOCKER_HUB || 'false' }}
   SKIP_GHCR: ${{ github.event.inputs.SKIP_GHCR || 'false' }}
 jobs:
   # Issue #30 re-review P1-7: run the full CI release gate (the same check
@@ -335,7 +325,6 @@ jobs:
         shell: bash
         run: |
           echo "BASE_IMAGE_NAMESPACE=$(printf '%s' "$BASE_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-          echo "DOCKERHUB_IMAGE_NAMESPACE=$(printf '%s' "$DOCKERHUB_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
           echo "GHCR_IMAGE_NAMESPACE=$(printf '%s' "$GHCR_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
@@ -343,13 +332,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@885d1462b80bc1c1c7f0b00334ad271f09369c55 # v2.10.0
-
-      - name: Log in to Docker Hub
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only log in if SKIP_DOCKER_HUB is false
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
 
       - name: Log in to GitHub Container Registry
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only log in if GHCR push is enabled
@@ -384,59 +366,6 @@ jobs:
         run: |
           mkdir -p ${{ matrix.job.platform }}
           tar -xzf ${{ matrix.job.goos }}-${{ matrix.job.platform }}.tar.gz -C ${{ matrix.job.platform }}
-
-      - name: Build and push Docker image to Docker Hub ${{ matrix.job.platform }}
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only run this step if SKIP_DOCKER_HUB is false
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
-        with:
-          context: "."
-          file: ./Dockerfile
-          platforms: ${{ matrix.job.docker_platform }}
-          push: true
-          provenance: false
-          build-args: |
-            BUILDARCH=${{ matrix.job.platform }}
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.LATEST_TAG }}-${{ matrix.job.platform }},
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-${{ matrix.job.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Build and push Docker Full S6 image to Docker Hub ${{ matrix.job.platform }}
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only run this step if SKIP_DOCKER_HUB is false
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
-        with:
-          context: "."
-          file: ./Dockerfile_full_s6
-          platforms: ${{ matrix.job.docker_platform }}
-          push: true
-          provenance: false
-          build-args: |
-            BUILDARCH=${{ matrix.job.platform }}
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-${{ matrix.job.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Build and push Docker Full S6 Generator image to Docker Hub ${{ matrix.job.platform }}
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
-        with:
-          context: "."
-          file: ./Dockerfile_full_s6_generator
-          platforms: ${{ matrix.job.docker_platform }}
-          push: true
-          provenance: false
-          # Issue #30 re-review P2-4: also pin the web client ref (finding 33).
-          # The generator Dockerfile defaults WEBCLIENT_REF to master, so
-          # omitting it made these images build from a moving ref.
-          # b3b7138e P2-4 follow-up: use the SHA resolved once by
-          # resolve_webclient_ref so this matches the bundled web client.
-          build-args: |
-            BUILDARCH=${{ matrix.job.platform }}
-            WEBCLIENT_REPOSITORY=${{ env.WEBCLIENT_SOURCE_LOCATION }}
-            WEBCLIENT_REF=${{ needs.resolve_webclient_ref.outputs.webclient_ref }}
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-${{ matrix.job.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
 
       - name: Build and push Docker image to GHCR ${{ matrix.job.platform }}
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only run this step if SKIP_GHCR is false
@@ -478,7 +407,7 @@ jobs:
           platforms: ${{ matrix.job.docker_platform }}
           push: true
           provenance: false
-          # Issue #30 re-review P2-4: pin WEBCLIENT_REF like the Docker Hub step.
+          # Issue #30 re-review P2-4: pin WEBCLIENT_REF for reproducible builds.
           # b3b7138e P2-4 follow-up: use the SHA resolved once by
           # resolve_webclient_ref so this matches the bundled web client.
           build-args: |
@@ -499,7 +428,6 @@ jobs:
         shell: bash
         run: |
           echo "BASE_IMAGE_NAMESPACE=$(printf '%s' "$BASE_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-          echo "DOCKERHUB_IMAGE_NAMESPACE=$(printf '%s' "$DOCKERHUB_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
           echo "GHCR_IMAGE_NAMESPACE=$(printf '%s' "$GHCR_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Extract version from tag
@@ -511,13 +439,6 @@ jobs:
             echo "TAG=latest" >> $GITHUB_ENV  # Default to 'latest' if not a tag
           fi
 
-      - name: Log in to Docker Hub
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}  # Only log in if Docker Hub push is enabled
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
-
       - name: Log in to GitHub Container Registry
         if: ${{ env.SKIP_GHCR == 'false' }}  # Only log in if GHCR push is enabled
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
@@ -525,16 +446,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create and push manifest Docker Hub (:version)
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
-        with:
-          base-image: ${{ env.BASE_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}
-          extra-images: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-amd64,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-armv7l,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:${{ env.TAG }}-arm64
-          push: true
 
       - name: Create and push manifest GHCR (:version)
         if: ${{ env.SKIP_GHCR == 'false' }}
@@ -547,16 +458,6 @@ jobs:
           push: true
           amend: true
 
-      - name: Create and push manifest Docker Hub (:latest)
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
-        with:
-          base-image: ${{ env.BASE_IMAGE_NAMESPACE }}/rustdesk-api:latest
-          extra-images: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:latest-amd64,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:latest-armv7l,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:latest-arm64
-          push: true
-
       - name: Create and push manifest GHCR (:latest)
         if: ${{ env.SKIP_GHCR == 'false' }}
         uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
@@ -568,17 +469,6 @@ jobs:
           push: true
           amend: true
 
-      - name: Create and push Full S6 manifest Docker Hub (:version)
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
-        with:
-          base-image: ${{ env.BASE_IMAGE_NAMESPACE }}/rustdesk-api:full-s6
-          extra-images: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-amd64,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-armv7l,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-arm64
-          push: true
-          amend: true
-
       - name: Create and push Full S6 manifest GHCR (:latest)
         if: ${{ env.SKIP_GHCR == 'false' }}
         uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
@@ -587,17 +477,6 @@ jobs:
           extra-images: ghcr.io/${{ env.GHCR_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-amd64,
             ghcr.io/${{ env.GHCR_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-armv7l,
             ghcr.io/${{ env.GHCR_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-arm64
-          push: true
-          amend: true
-
-      - name: Create and push Full S6 Generator manifest Docker Hub
-        if: ${{ env.SKIP_DOCKER_HUB == 'false' }}
-        uses: Noelware/docker-manifest-action@92a554e17b079daa053a15d4f996b625727ab6d4 # v0.2.3
-        with:
-          base-image: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator
-          extra-images: ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-amd64,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-armv7l,
-            ${{ env.DOCKERHUB_IMAGE_NAMESPACE }}/rustdesk-api:full-s6-generator-arm64
           push: true
           amend: true
 
