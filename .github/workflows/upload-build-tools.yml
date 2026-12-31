@@ -1,0 +1,47 @@
+name: Upload Build Tools Release
+
+# One-shot helper: populate the build-tools-v1 Release with the musl cross
+# toolchains that .github/workflows/build.yml (and build_test.yml) consume.
+# The toolchains are downloaded from the pinned BitHostDev mirror commit,
+# verified against the SHA256 pins baked into the build workflows, and uploaded
+# to the existing build-tools-v1 Release with the workflow's GITHUB_TOKEN (the
+# connected personal OAuth token cannot upload release assets — endpoint-level
+# 404). Safe to re-run (idempotent asset replacement). Delete this workflow
+# once the assets are in place.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify toolchains
+        run: |
+          set -euo pipefail
+          BASE="https://media.githubusercontent.com/media/BitHostDev/toolchain/31a3e3a2eaf44c87c3a591d6fa78ec59a478803c"
+          wget --timeout=30 --tries=3 --retry-connrefused -q \
+            "$BASE/aarch64-linux-musl-cross.tgz" -O aarch64-linux-musl-cross.tgz
+          wget --timeout=30 --tries=3 --retry-connrefused -q \
+            "$BASE/armv7l-linux-musleabihf-cross.tgz" -O armv7l-linux-musleabihf-cross.tgz
+          # Same pins as .github/workflows/build.yml — the uploaded assets must
+          # match exactly what the arm builds verify against.
+          echo "c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38  aarch64-linux-musl-cross.tgz" | sha256sum -c -
+          echo "f49f1a15ec62364ef5e4edb4e3990c0e1d2d1a54c90153b8f3869dad63328a10  armv7l-linux-musleabihf-cross.tgz" | sha256sum -c -
+          sha256sum aarch64-linux-musl-cross.tgz armv7l-linux-musleabihf-cross.tgz > SHA256SUMS
+          ls -la
+
+      - name: Upload assets to build-tools-v1 Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: build-tools-v1
+          files: |
+            aarch64-linux-musl-cross.tgz
+            armv7l-linux-musleabihf-cross.tgz
+            SHA256SUMS
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
