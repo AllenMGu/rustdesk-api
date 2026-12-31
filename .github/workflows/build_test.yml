@@ -264,6 +264,12 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Normalize container image namespaces
+        shell: bash
+        run: |
+          echo "BASE_IMAGE_NAMESPACE=$(printf '%s' "$BASE_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          echo "GHCR_IMAGE_NAMESPACE=$(printf '%s' "$GHCR_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@2b82ce82d56a2a04d2637cd93a637ae1b359c0a7 # v2.2.0
 
@@ -325,6 +331,12 @@ jobs:
     needs: docker
     runs-on: ubuntu-latest
     steps:
+      - name: Normalize container image namespaces
+        shell: bash
+        run: |
+          echo "BASE_IMAGE_NAMESPACE=$(printf '%s' "$BASE_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          echo "GHCR_IMAGE_NAMESPACE=$(printf '%s' "$GHCR_IMAGE_NAMESPACE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
       - name: Extract version from tag
         id: vars
         run: |
